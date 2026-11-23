@@ -72,6 +72,7 @@ pub(super) fn run(report: &mut Report, home: &Home, binary: &Path, state: &State
         lock.as_ref(),
         COMMAND,
         state.accept_widening,
+        false,
         &mut report.out,
     )?;
     let accepted = match review {

@@ -81,12 +81,15 @@ pub(super) fn changed(home: &Home, lock: Option<&Lock>) -> bool {
 
 /// Show what a re-pin under `lock` (`None`: missing or unreadable) would accept of the
 /// policy and ask `command`'s person; `accept_widening` is the person's
-/// `--accept-widening`.
+/// `--accept-widening`. `control_plane`: the control plane the release was
+/// built for asked (`installer.rs`, ADR-104); the change is still shown and a
+/// loosening still needs `--accept-widening`, but nobody is asked `[y/N]`.
 pub(super) fn policy(
     home: &Home,
     lock: Option<&Lock>,
     command: &str,
     accept_widening: bool,
+    control_plane: bool,
     out: &mut Deferred,
 ) -> Result<Review> {
     if !changed(home, lock) {
@@ -112,7 +115,7 @@ pub(super) fn policy(
     } else {
         "\nAccept this policy and re-pin the lock? [y/N] "
     };
-    if !confirm(out, question)? {
+    if !control_plane && !confirm(out, question)? {
         writeln!(out, "the lock was not changed")?;
         return Ok(Review::Declined);
     }

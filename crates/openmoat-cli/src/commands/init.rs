@@ -18,6 +18,7 @@ use crate::cli::InitArgs;
 use crate::exit::Code;
 use crate::home::Home;
 use crate::install::{HookLayout, HostConfig, Outcome, Recorded, dir_variable, env_config_dir};
+use crate::installer;
 use crate::integrity;
 use crate::render::Deferred;
 use crate::report::Style;
@@ -83,6 +84,10 @@ pub fn run(args: &InitArgs) -> Result<Code> {
         )?;
     }
     // Whether a lock existed before this run; `repin` below always leaves one.
+    // The declared control plane installs the policy it rendered (ADR-104).
+    // It is written before the re-pin review, so the review shows it and a
+    // loosening in it still needs `--accept-widening`.
+    installer::install_declared_policy(&home, args.policy.as_deref(), dry_run, &mut detail)?;
     let repin = if dry_run {
         refuse::Repin::default()
     } else {
@@ -94,7 +99,10 @@ pub fn run(args: &InitArgs) -> Result<Code> {
     // to it is what `init` is for.
     let unattended =
         unattended::applies(lock_existed, crate::terminal::person_for("openmoat init"));
-    if unattended {
+    // The declared control plane installs an engine release, so moving the
+    // hooks to its binary is its job; every other unattended run keeps the
+    // recorded binary (ADR-104).
+    if unattended && !installer::authorized() {
         let recorded = crate::install::self_paths::recorded_binary(&home)?;
         unattended::refuse_other_binary(&recorded, &binary)?;
     }
@@ -281,10 +289,10 @@ struct RepinChecks {
 /// script, CI, or a process detached from the agent that started it) drift
 /// is refused too, while a person at a terminal re-pins over it as
 /// documented, shown what drifted.
-fn repin_checks(lock_exists: bool, interactive: bool) -> RepinChecks {
+fn repin_checks(lock_exists: bool, interactive: bool, control_plane: bool) -> RepinChecks {
     RepinChecks {
-        agent: lock_exists,
-        drift: lock_exists && !interactive,
+        agent: lock_exists && !control_plane,
+        drift: lock_exists && !interactive && !control_plane,
     }
 }
 

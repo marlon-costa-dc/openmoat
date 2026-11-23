@@ -37,7 +37,10 @@ pub(super) fn refuse_repin(
 ) -> Result<Repin> {
     let lock_path = home.lock_path();
     let lock_exists = lock_path.exists();
-    let checks = repin_checks(lock_exists, crate::terminal::interactive());
+    // The control plane the release was built for re-pins without a person
+    // (`installer.rs`, ADR-104); a loosening still needs `--accept-widening`.
+    let control_plane = crate::installer::authorized();
+    let checks = repin_checks(lock_exists, crate::terminal::interactive(), control_plane);
     let lock = lock_exists.then(|| integrity::Lock::load(&lock_path));
     let drift: Vec<String> = match &lock {
         Some(Ok(lock)) => lock.verify().iter().map(ToString::to_string).collect(),
@@ -65,7 +68,14 @@ pub(super) fn refuse_repin(
                  change: run `openmoat init` without it to see what changed"
             );
         }
-        match repin_review::policy(home, pinned, "openmoat init", accept_widening, out)? {
+        match repin_review::policy(
+            home,
+            pinned,
+            "openmoat init",
+            accept_widening,
+            control_plane,
+            out,
+        )? {
             Review::Unchanged => {}
             Review::Accepted(accepted) => policy = Some(accepted),
             Review::Declined => {

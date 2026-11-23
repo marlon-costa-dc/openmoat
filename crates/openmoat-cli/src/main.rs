@@ -37,6 +37,7 @@ mod heartbeat;
 mod home;
 mod hook_ledger;
 mod install;
+mod installer;
 mod integrity;
 mod json5;
 mod key_file;

@@ -15,6 +15,34 @@ fn default_policy() -> PathBuf {
     repo_root().join("crates/openmoat-core/policies/default-v1.yaml")
 }
 
+#[test]
+fn init_preview_validates_declared_policy_without_installing_it() {
+    let sb = Sandbox::bare(&[]);
+    let policy = sb.home.join("preview-policy.yaml");
+    let args = [
+        "init",
+        "--policy",
+        policy.to_str().unwrap(),
+        "--dry-run",
+        "--yes",
+    ];
+
+    let missing = sb.moat(&args);
+    assert_ne!(missing.status.code(), Some(OK), "{}", stdout(&missing));
+    assert!(stderr(&missing).contains("reading policy"));
+
+    std::fs::write(&policy, "rules: [").unwrap();
+    let malformed = sb.moat(&args);
+    assert_ne!(malformed.status.code(), Some(OK), "{}", stdout(&malformed));
+    assert!(stderr(&malformed).contains("does not lint"));
+
+    std::fs::copy(default_policy(), &policy).unwrap();
+    let valid = sb.moat(&args);
+    assert_eq!(valid.status.code(), Some(OK), "{}", stderr(&valid));
+    assert!(!sb.home.join(".moat/policy.yaml").exists());
+    assert!(!sb.home.join(".moat/policy.lock").exists());
+}
+
 fn check(sb: &Sandbox, action: &str, extra: &[&str]) -> Output {
     let policy = default_policy();
     let project = repo_root();
