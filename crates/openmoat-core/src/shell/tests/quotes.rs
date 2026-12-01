@@ -114,7 +114,10 @@ fn a_remaining_literal_self_named_path_keeps_the_conservative_outcome() {
 fn a_remaining_self_named_dollar_does_not_expand_other_output_again() {
     let command = "x='$x:$y'; y=replacement; printf %s \"$x\" \"$y\"";
     let atoms = parsed(command);
-    assert!(has_shell(&atoms, "printf %s $x:$y replacement"), "{atoms:?}");
+    assert!(
+        has_shell(&atoms, "printf %s $x:$y replacement"),
+        "{atoms:?}"
+    );
 }
 
 #[test]

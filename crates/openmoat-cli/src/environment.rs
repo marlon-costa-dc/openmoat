@@ -372,7 +372,9 @@ mod tests {
         assert!(!wrapped.has_pins());
         let dynamic = shell("\"$CMD\" --version");
         assert_eq!(
-            compiled.decide_with(&dynamic, &wrapped, &NoResolver).verdict,
+            compiled
+                .decide_with(&dynamic, &wrapped, &NoResolver)
+                .verdict,
             Verdict::Defer
         );
         let own = compiled.decide_with(
@@ -383,10 +385,9 @@ mod tests {
         assert_eq!(own.verdict, Verdict::Deny, "{own:?}");
         assert!(own.rules.contains(&"kernel-self".to_owned()));
 
-        let pinned = Policy::parse(
-            "version: 1\ndefaults: defer\nexecutables:\n  git: ['/usr/bin/git']\n",
-        )
-        .unwrap();
+        let pinned =
+            Policy::parse("version: 1\ndefaults: defer\nexecutables:\n  git: ['/usr/bin/git']\n")
+                .unwrap();
         let pinned = CompiledPolicy::compile(&pinned, &ctx).unwrap();
         assert_eq!(
             pinned.decide_with(&dynamic, &wrapped, &NoResolver).verdict,
@@ -401,7 +402,9 @@ mod tests {
             };
             assert!(wrapped.has_pins());
             assert_eq!(
-                compiled.decide_with(&dynamic, &wrapped, &NoResolver).verdict,
+                compiled
+                    .decide_with(&dynamic, &wrapped, &NoResolver)
+                    .verdict,
                 Verdict::Review
             );
             let changed = compiled.decide_with(

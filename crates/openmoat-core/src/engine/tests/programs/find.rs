@@ -69,7 +69,11 @@ fn find_generated_program_names_cannot_hide_pins() {
             &Projects,
         );
         assert_eq!(decision.verdict, Verdict::Review, "{command}: {decision:?}");
-        assert!(decision.rules.contains(&crate::rule_id::UNPARSEABLE.to_owned()));
+        assert!(
+            decision
+                .rules
+                .contains(&crate::rule_id::UNPARSEABLE.to_owned())
+        );
     }
     let decision = compiled.decide_with_projects(
         &shell("find . -execdir true {} \\; ; prefix{}suffix"),
@@ -95,4 +99,3 @@ fn find_names_run_as_code_reach_the_existing_opaque_code_rule() {
     assert_eq!(decision.verdict, Verdict::Review, "{decision:?}");
     assert!(decision.rules.contains(&"opaque-code".to_owned()));
 }
-
