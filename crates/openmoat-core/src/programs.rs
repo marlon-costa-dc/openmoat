@@ -47,6 +47,13 @@ pub trait ProgramResolver {
         None
     }
 
+    /// Whether this resolver may hold installation pins. A resolver with a
+    /// complete, empty inventory can return false; the default is conservative
+    /// for existing implementations that cannot enumerate their pins.
+    fn has_pins(&self) -> bool {
+        true
+    }
+
     /// Whether two absolute spellings name the same file on disk.
     ///
     /// Why: a pin records a path, and one file has many: a distribution may
@@ -97,6 +104,10 @@ impl ProgramResolver for NoResolver {
     fn resolve(&self, _program: &str) -> Option<String> {
         None
     }
+
+    fn has_pins(&self) -> bool {
+        false
+    }
 }
 
 /// In-memory resolver for tests and conformance fixtures.
@@ -115,6 +126,10 @@ impl ProgramResolver for MapResolver {
 
     fn pinned(&self, program: &str) -> Option<String> {
         self.pins.get(program).cloned()
+    }
+
+    fn has_pins(&self) -> bool {
+        !self.pins.is_empty()
     }
 }
 
@@ -166,6 +181,9 @@ pub(crate) fn decisions(
     resolver: &dyn ProgramResolver,
     projects: &dyn ProjectResolver,
 ) -> Vec<Decision> {
+    if policy_pins.values().all(Vec::is_empty) && !resolver.has_pins() {
+        return Vec::new();
+    }
     let commands = match action.shown() {
         Action::Shell { command } => std::slice::from_ref(command),
         Action::McpTool { commands, .. } | Action::UnknownTool { commands, .. } => commands,

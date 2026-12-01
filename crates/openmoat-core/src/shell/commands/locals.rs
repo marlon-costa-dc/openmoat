@@ -115,7 +115,13 @@ pub(super) fn assignment_value(word: &Word, home: &str) -> Option<String> {
         return None;
     }
     let start = name.len() + 1;
-    literal_value(value, start, word, home)
+    let value = literal_value(value, start, word, home)?;
+    // Self-references stay unknown under the classifier's existing contract;
+    // never follow them or expand the resulting text a second time.
+    if !references(&value, name, &[], &[]).is_empty() {
+        return None;
+    }
+    Some(value)
 }
 
 /// `export X=v`, `readonly X=v`, `local x=v`: the shell variables they set, as

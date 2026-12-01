@@ -1721,8 +1721,11 @@ conditional branch runs: a command can be refused if any possible directory viol
 pin, even when it would execute only in another one. An unknown directory cannot exempt
 a pinned relative program; it needs review. Separate command strings in a tool call each start
 in the call's working directory. Known shell variables are expanded once before
-checking their program names; a name still dependent on an unknown variable, command
-substitution or filename glob needs review instead of being treated as an unpinned name.
+checking their program names. When the policy or resolver may hold executable pins,
+a name still dependent on an unknown variable, command substitution or filename glob
+needs review instead of being treated as an unpinned name. If the policy has no pins and
+the resolver confirms its complete pin inventory is empty, ordinary policy decisions
+apply without an additional pin verdict. Resolvers without that evidence stay conservative.
 Project containment uses the caller's case sensitivity and preserves directory boundaries.
 
 On Windows the snapshot also records `PATHEXT`; a bare program name resolves as written, then with each recorded extension in order (default `.com`, `.exe`, `.bat`, `.cmd`).

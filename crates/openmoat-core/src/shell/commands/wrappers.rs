@@ -54,7 +54,11 @@ pub(super) fn classify(
             outer_words: Vec::new(),
             ..cmd.clone()
         };
-        let argv: Vec<String> = expanded.words.iter().map(|word| word.text.clone()).collect();
+        let argv: Vec<String> = expanded
+            .words
+            .iter()
+            .map(|word| word.text.clone())
+            .collect();
         let dirs = [dir.clone()];
         let here = ShellContext { cwd: &dirs, ..*ctx };
         if let Some(classified) = classify_inner(&expanded, &argv, program, &here, sink, depth) {

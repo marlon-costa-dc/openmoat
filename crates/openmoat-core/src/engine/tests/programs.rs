@@ -458,7 +458,8 @@ fn env_split_string_keeps_the_outer_shells_tilde_expansion() {
 
 #[test]
 fn env_expands_pwd_tilde_before_chdir_or_nested_wrappers() {
-    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/p/.venv/bin/python3']\n");
+    let p =
+        policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/p/.venv/bin/python3']\n");
     let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
     for command in [
         "env -C /elsewhere -S ~+/.venv/bin/python3",
@@ -486,5 +487,30 @@ fn env_expands_pwd_tilde_before_chdir_or_nested_wrappers() {
             &Projects,
         );
         assert_eq!(decision.verdict, Verdict::Deny, "{command}: {decision:?}");
+    }
+}
+
+#[test]
+fn unknown_programs_cannot_bypass_installation_pins() {
+    let p = policy("version: 1\ndefaults: defer\n");
+    let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
+    for (pins, expected) in [
+        (BTreeMap::new(), Verdict::Defer),
+        (
+            BTreeMap::from([("git".to_owned(), "/usr/bin/git".to_owned())]),
+            Verdict::Review,
+        ),
+    ] {
+        let resolver = MapResolver {
+            resolved: BTreeMap::new(),
+            pins,
+        };
+        let decision = compiled.decide_with_projects(
+            &shell("$CMD status"),
+            &resolver,
+            &NoResolver,
+            &Projects,
+        );
+        assert_eq!(decision.verdict, expected, "{decision:?}");
     }
 }

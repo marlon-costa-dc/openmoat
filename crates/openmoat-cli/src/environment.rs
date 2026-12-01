@@ -155,6 +155,10 @@ impl ProgramResolver for Snapshot {
         self.programs.get(program).map(|p| path_string(p))
     }
 
+    fn has_pins(&self) -> bool {
+        !self.programs.is_empty()
+    }
+
     fn same_file(&self, a: &str, b: &str) -> bool {
         same_file(a, b)
     }
