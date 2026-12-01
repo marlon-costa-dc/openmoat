@@ -294,3 +294,47 @@ fn literal_program_words_and_single_expansion_stay_literal() {
         assert_eq!(decision.verdict, Verdict::Allow, "{command}: {decision:?}");
     }
 }
+
+#[test]
+fn env_directory_options_scope_relative_executables_to_the_child() {
+    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
+    let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
+    for (command, expected) in [
+        ("env -C /elsewhere .venv/bin/python3", Verdict::Deny),
+        ("env --chdir=/elsewhere .venv/bin/python3", Verdict::Deny),
+        ("env -a named -C /elsewhere .venv/bin/python3", Verdict::Deny),
+        ("env --argv0=named -C /elsewhere env .venv/bin/python3", Verdict::Deny),
+        ("env -iC/elsewhere .venv/bin/python3", Verdict::Deny),
+        ("env -C /elsewhere env .venv/bin/python3", Verdict::Deny),
+        ("env -C /elsewhere sh -c '.venv/bin/python3'", Verdict::Deny),
+        ("env -C /p/sub -S '-C ../outside env' .venv/bin/python3", Verdict::Deny),
+        ("env -C /p/sub .venv/bin/python3", Verdict::Allow),
+        ("env -C -P .venv/bin/python3", Verdict::Allow),
+        ("env -C -- .venv/bin/python3", Verdict::Allow),
+        ("env -C - .venv/bin/python3", Verdict::Allow),
+        ("env -C +name .venv/bin/python3", Verdict::Allow),
+        ("env --chdir=/p/sub env .venv/bin/python3", Verdict::Allow),
+        ("env -C /elsewhere -C sub .venv/bin/python3", Verdict::Allow),
+        ("env -C /elsewhere -S '-C sub env' .venv/bin/python3", Verdict::Allow),
+        ("env --split-string='-C /p/sub env' .venv/bin/python3", Verdict::Allow),
+        ("env -C /elsewhere true; .venv/bin/python3", Verdict::Allow),
+        ("env -C /elsewhere /usr/bin/python3", Verdict::Allow),
+        ("env -C ~/.ssh -S 'env' .venv/bin/python3", Verdict::Deny),
+        ("env -C '~/.ssh' .venv/bin/python3", Verdict::Allow),
+        ("env --chdir=~/.ssh .venv/bin/python3", Verdict::Allow),
+        ("env -S '-C ~/.ssh env' .venv/bin/python3", Verdict::Allow),
+        ("env -S '--chdir=~/.ssh env' .venv/bin/python3", Verdict::Allow),
+        ("env -S '~/.venv/bin/python3'", Verdict::Allow),
+        ("'~/.venv/bin/python3'", Verdict::Allow),
+        ("env -C \"$TARGET\" .venv/bin/python3", Verdict::Review),
+        ("env -C \"$TARGET\" env .venv/bin/python3", Verdict::Review),
+    ] {
+        let decision = compiled.decide_with_projects(
+            &shell(command),
+            &MapResolver::default(),
+            &NoResolver,
+            &Projects,
+        );
+        assert_eq!(decision.verdict, expected, "{command}: {decision:?}");
+    }
+}

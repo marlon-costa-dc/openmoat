@@ -21,7 +21,11 @@ pub(super) fn note(
     sink: &mut Sink,
 ) -> Result<(), ClassifyError> {
     let invocation = Invocation {
-        word: word.text.clone(),
+        word: if word.literal_tilde() && word.text.contains(['/', '\\']) {
+            format!("./{}", word.text)
+        } else {
+            word.text.clone()
+        },
         dirs: ctx.cwd.to_vec(),
         unresolved: unresolved(word),
     };

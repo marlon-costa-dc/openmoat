@@ -317,17 +317,23 @@ fn submit(argv: &[String], words: &[Word]) -> Vec<Vec<Word>> {
 }
 
 /// A program attached to an option keeps its quoting and expansion spans.
-fn suffix(word: &Word, start: usize) -> Word {
+pub(super) fn suffix(word: &Word, start: usize) -> Word {
     let within = |spans: &[std::ops::Range<usize>]| {
         spans
             .iter()
             .filter(|span| span.end > start)
             .map(|span| span.start.saturating_sub(start)..span.end - start)
-            .collect()
+            .collect::<Vec<_>>()
     };
+    let mut literal = within(&word.literal);
+    // Removing an option prefix does not make its value eligible for shell
+    // tilde expansion (`--exec=~/bin/tool`, `-C~/work`).
+    if start > 0 && word.text[start..].starts_with('~') {
+        literal.push(0..1);
+    }
     Word {
         text: word.text[start..].to_owned(),
-        literal: within(&word.literal),
+        literal,
         unquoted: within(&word.unquoted),
         ..word.clone()
     }

@@ -8,6 +8,7 @@ mod payload;
 mod piped;
 mod pipelines;
 mod recover;
+mod simple;
 mod wrappers;
 
 use super::tables::{
@@ -30,6 +31,7 @@ use crate::paths;
 use atoms::{push_command, push_env_set, push_kill_substituted};
 use piped::Piped;
 use recover::lex_like_bash;
+use simple::{SimpleCommand, restore_env_words};
 pub(super) use wrappers::wrapped_command;
 
 /// A simple command, or the opening or closing parenthesis of a subshell.
@@ -38,74 +40,6 @@ enum Item {
     Command(SimpleCommand),
     Open,
     Close,
-}
-
-/// One simple command: words (assignments + argv), its redirection targets and
-/// its stdin data.
-#[derive(Debug, Default, Clone)]
-struct SimpleCommand {
-    words: Vec<Word>,
-    reads: Vec<String>,
-    writes: Vec<String>,
-    /// `<<<` here-strings and unquoted here-document bodies: expanded by the shell.
-    stdin: Vec<Word>,
-    /// Here-document bodies with a quoted delimiter: taken literally.
-    literal_stdin: Vec<String>,
-    /// Data the previous command of a pipe passes on (`piped.rs`).
-    piped: Vec<Piped>,
-    /// The words of the command this one pipes into, when there is one.
-    consumer: Option<Vec<String>>,
-    /// For a command a wrapper runs: the original expansion metadata of its
-    /// words. The outer shell has expanded them once; retain what remains
-    /// unknown for program pins and text a nested shell runs as its program.
-    outer_words: Vec<Word>,
-}
-
-impl SimpleCommand {
-    fn is_empty(&self) -> bool {
-        self.words.is_empty()
-            && self.reads.is_empty()
-            && self.writes.is_empty()
-            && self.stdin.is_empty()
-            && self.literal_stdin.is_empty()
-    }
-
-    fn stdin_texts(&self) -> impl Iterator<Item = &str> {
-        let expanded = self.stdin.iter().map(|w| w.text.as_str());
-        expanded.chain(self.literal_stdin.iter().map(String::as_str))
-    }
-
-    /// A wrapper keeps the source word's metadata when its text is unchanged.
-    /// Generated arguments (`xargs -I`) instead use the word that will run.
-    fn source_word(&self, at: usize) -> &Word {
-        let word = &self.words[at];
-        self.outer_words
-            .get(at)
-            .filter(|source| source.text == word.text)
-            .unwrap_or(word)
-    }
-
-    fn words_of_last(&self, n: usize) -> Vec<Word> {
-        let start = self.words.len().saturating_sub(n);
-        (start..self.words.len())
-            .map(|at| self.source_word(at).clone())
-            .collect()
-    }
-
-    /// The command substitutions the shell expands in each of the last `n`
-    /// words: the word's own, or those of the word a wrapper was handed.
-    fn substitutions_of_last(&self, n: usize) -> Vec<&[String]> {
-        let start = self.words.len().saturating_sub(n);
-        (start..self.words.len())
-            .map(|i| match &self.words[i].substitutions {
-                own if !own.is_empty() => own.as_slice(),
-                _ => self
-                    .outer_words
-                    .get(i)
-                    .map_or(&[][..], |word| word.substitutions.as_slice()),
-            })
-            .collect()
-    }
 }
 
 /// The names Codex applies a patch under when a shell command runs it.
@@ -117,7 +51,7 @@ pub(super) fn classify_into(
     sink: &mut Sink,
     depth: u8,
 ) -> Result<(), ClassifyError> {
-    classify_with_tail(command, &[], ctx, sink, depth)
+    classify_with_tail(command, None, None, ctx, sink, depth)
 }
 
 /// `env -S` parses its string but passes its remaining argv through unchanged.
@@ -125,7 +59,8 @@ pub(super) fn classify_into(
 /// metadata after lexing instead of turning an unknown runtime value literal.
 fn classify_with_tail(
     command: &str,
-    tail: &[Word],
+    tail: Option<&[Word]>,
+    directory: Option<&Word>,
     ctx: &ShellContext<'_>,
     sink: &mut Sink,
     depth: u8,
@@ -134,12 +69,8 @@ fn classify_with_tail(
         return Err(ClassifyError::TooDeep);
     }
     let (mut tokens, too_many) = lexer::expand_braces(lex_like_bash(command)?);
-    for (token, word) in tokens.iter_mut().rev().zip(tail.iter().rev()) {
-        if let Token::Word(parsed) = token
-            && parsed.text == word.text
-        {
-            *parsed = word.clone();
-        }
+    if let Some(tail) = tail {
+        restore_env_words(&mut tokens, tail, directory);
     }
     if let Some(e) = too_many {
         sink.skip(e.into());

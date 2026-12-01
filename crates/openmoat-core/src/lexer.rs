@@ -124,6 +124,15 @@ pub struct Word {
     pub substitutions: Vec<String>,
 }
 
+impl Word {
+    /// Quoting or an earlier expansion keeps a leading tilde literal.
+    pub(crate) fn literal_tilde(&self) -> bool {
+        self.text.starts_with('~')
+            && (self.literal.iter().any(|span| span.contains(&0))
+                || !self.unquoted.iter().any(|span| span.contains(&0)))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Token {
     Word(Word),

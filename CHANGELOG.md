@@ -13,6 +13,7 @@ view at the end of the file.
 - Revoking trust from a linked worktree removes both its local and validated main-root records without parsing either policy ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
 
 ### Security
+- Executable pins and relative file operands follow `env -C` / `--chdir` in the child, including nested wrappers and `-S`, while the parent shell retains its directory; unresolved targets require review ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
 - Unknown runtime program names need review, while literal words and known variables retain the shell's single expansion; project-path comparisons follow the context's case sensitivity ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
 - Worktree policy inheritance validates reciprocal Git metadata, reads bounded regular files and excludes bare or separate Git-directory parents; malformed metadata fails closed ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
 - Executable pins retain every possible working directory across conditional commands and restore it after subshells, so a program outside the project cannot gain the project's exemption from a `cd` that did not run there ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).

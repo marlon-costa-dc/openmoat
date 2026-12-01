@@ -21,6 +21,7 @@ use super::super::tokens::assignment_name;
 use super::super::{ClassifyError, ShellContext, Sink};
 use super::piped::Piped;
 use super::{SimpleCommand, classify_into, classify_with_tail, classify_wrapped};
+use crate::lexer::Word;
 
 /// Classify what the wrapper `program` runs; `None` when it is no wrapper or
 /// runs nothing.
@@ -33,12 +34,12 @@ pub(super) fn classify(
     depth: u8,
 ) -> Option<Result<(), ClassifyError>> {
     let source = cmd.words_of_last(argv.len());
-    if program == "env"
-        && let Some((line, start)) = split_string(argv)
-    {
+    let env = (program == "env").then(|| environment(argv, &source));
+    if let Some((line, start)) = env.as_ref().and_then(|env| env.split.as_ref()) {
         return Some(classify_with_tail(
-            &line,
-            &source[start..],
+            line,
+            Some(&source[*start..]),
+            env.as_ref().and_then(|env| env.directory.as_ref()),
             ctx,
             sink,
             depth + 1,
@@ -47,6 +48,17 @@ pub(super) fn classify(
     if matches!(program, "at" | "batch") {
         return Some(later(cmd, argv, ctx, sink, depth));
     }
+    let mut dirs = Vec::new();
+    let here = match env.as_ref().and_then(|env| env.directory.as_ref()) {
+        Some(word) => {
+            let moved = super::super::cwd::directory(word, ctx, true);
+            if let Err(error) = super::super::cwd::merge(&mut dirs, moved) {
+                return Some(Err(error));
+            }
+            ShellContext { cwd: &dirs, ..*ctx }
+        }
+        None => *ctx,
+    };
     let inner = wrapped_command(argv, program);
     let start = inner.map(|inner| argv.len() - inner.len());
     let more = launchers::runs(argv, &source, program, start);
@@ -60,7 +72,7 @@ pub(super) fn classify(
         }
         for run in &more {
             let inner: Vec<String> = run.iter().map(|word| word.text.clone()).collect();
-            classify_wrapped(&inner, run, ctx, sink, depth)?;
+            classify_wrapped(&inner, run, &here, sink, depth)?;
         }
         let Some(inner) = inner else {
             return Ok(());
@@ -72,10 +84,10 @@ pub(super) fn classify(
             // each run starts with `inner`'s words, so their substitutions
             // line up (`echo x | xargs sh -c "$(curl URL)"`)
             for run in xargs::runs(cmd, argv, inner)? {
-                classify_wrapped(&run, &outer, ctx, sink, depth)?;
+                classify_wrapped(&run, &outer, &here, sink, depth)?;
             }
         }
-        classify_wrapped(inner, &outer, ctx, sink, depth)
+        classify_wrapped(inner, &outer, &here, sink, depth)
     };
     Some(classify())
 }
@@ -115,61 +127,115 @@ fn later(
     options::classify(argv, &[], "at", ctx, sink, depth)
 }
 
-/// `env [OPTION]… -S STRING [ARG]…` as the command line env runs:
-/// `env STRING ARG…`, the words after the string quoted. `None` without `-S`.
-fn split_string(argv: &[String]) -> Option<(String, usize)> {
+/// The options already read for `env -S` also identify its child directory and
+/// the start of its argv. Directory resolution remains in `cwd`.
+struct Environment {
+    split: Option<(String, usize)>,
+    directory: Option<Word>,
+    start: usize,
+}
+
+fn environment(argv: &[String], words: &[Word]) -> Environment {
     let mut i = 1;
-    let mut value = None;
+    let mut split = None;
+    let mut directory = None;
     while let Some(arg) = argv.get(i) {
+        let at = i;
         i += 1;
+        if arg == "-" {
+            continue;
+        }
         if let Some(long) = arg.strip_prefix("--") {
             let (name, attached) = match long.split_once('=') {
-                Some((name, v)) => (name, Some(v.to_owned())),
+                Some((name, value)) => (name, Some(value)),
                 None => (long, None),
             };
-            // getopt takes any unambiguous prefix (`--split`)
+            // getopt takes any unambiguous prefix (`--split`, `--chdir`).
             let is = |option: &str| !name.is_empty() && option.starts_with(name);
             if name.is_empty() {
                 break;
             }
             if is("split-string") {
-                value = attached.or_else(|| argv.get(i).cloned());
-                i += 1;
+                split = env_value(argv, words, at, &mut i, attached).map(|word| word.text);
                 break;
             }
-            i += usize::from(attached.is_none() && (is("unset") || is("chdir")));
+            if is("unset") || is("chdir") || is("argv0") {
+                let value = env_value(argv, words, at, &mut i, attached);
+                if is("chdir") {
+                    directory = value;
+                }
+            }
             continue;
         }
         let Some(cluster) = arg.strip_prefix('-').filter(|c| !c.is_empty()) else {
+            i = at;
             break;
         };
         for (pos, c) in cluster.char_indices() {
-            let rest = &cluster[pos + c.len_utf8()..];
-            if matches!(c, 'S' | 'u' | 'C' | 'P') {
-                if rest.is_empty() {
-                    i += 1;
-                }
-                if c == 'S' {
-                    value = Some(rest.to_owned())
-                        .filter(|r| !r.is_empty())
-                        .or_else(|| argv.get(i - 1).cloned());
+            if matches!(c, 'S' | 'u' | 'C' | 'P' | 'a') {
+                let rest = &cluster[pos + c.len_utf8()..];
+                let attached = (!rest.is_empty()).then_some(rest);
+                let value = env_value(argv, words, at, &mut i, attached);
+                match c {
+                    'S' => split = value.map(|word| word.text),
+                    'C' => directory = value,
+                    _ => {}
                 }
                 break;
             }
         }
-        if value.is_some() {
+        if split.is_some() {
             break;
         }
     }
-    let value = value?;
-    let rest = argv.get(i..).unwrap_or_default().iter().map(|w| quote(w));
-    Some((
-        std::iter::once(format!("env {value}"))
+    let start = i.min(argv.len());
+    let split = split.map(|value| {
+        // env applies the last -C only after parsing every option, including
+        // those supplied by -S. Keep an earlier -C in that same parse; do not
+        // change cwd before a later relative -C overrides it.
+        let prefix = directory.as_ref().map_or_else(
+            || "env".to_owned(),
+            |word| format!("env -C {}", quote(&word.text)),
+        );
+        let rest = argv[start..].iter().map(|word| quote(word));
+        let line = std::iter::once(format!("{prefix} {value}"))
             .chain(rest)
             .collect::<Vec<_>>()
-            .join(" "),
-        i.min(argv.len()),
-    ))
+            .join(" ");
+        (line, start)
+    });
+    while argv.get(i).is_some_and(|word| assignment_name(word).is_some()) {
+        i += 1;
+    }
+    Environment {
+        split,
+        directory,
+        start: i.min(argv.len()),
+    }
+}
+
+/// The value of one existing env option, with its source word's spans. An
+/// attached value removes only the option prefix, just as launchers do.
+fn env_value(
+    argv: &[String],
+    words: &[Word],
+    at: usize,
+    next: &mut usize,
+    attached: Option<&str>,
+) -> Option<Word> {
+    let (at, start) = if let Some(value) = attached {
+        (at, argv.get(at)?.len() - value.len())
+    } else {
+        let at = *next;
+        *next += 1;
+        (at, 0)
+    };
+    let text = argv.get(at)?;
+    let word = words.get(at).cloned().unwrap_or_else(|| Word {
+        text: text.clone(),
+        ..Word::default()
+    });
+    Some(launchers::suffix(&word, start))
 }
 
 /// `word` in single quotes, so the shell reads it back as written.
@@ -235,6 +301,10 @@ pub(crate) fn wrapped_command<'a>(argv: &'a [String], program: &str) -> Option<&
     // without `-u`, runuser's first operand is a user, as in `su`
     if program == "runuser" && !argv.iter().any(|a| a == "-u" || a.starts_with("--user")) {
         return None;
+    }
+    if program == "env" {
+        let start = environment(argv, &[]).start;
+        return argv.get(start..).filter(|rest| !rest.is_empty());
     }
     let options_with_value = WRAPPER_OPTIONS_WITH_VALUE
         .iter()

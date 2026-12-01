@@ -1703,8 +1703,14 @@ canonical paths: symbolic links match, but a different hardlink name still fails
 A program named by a path inside the project root the caller resolves is the project's
 choice, not a search-path hijack. Relative programs are checked in every working directory
 the shell classifier considers possible: a failed or conditional `cd` keeps the earlier
-directory, and a subshell restores it when it closes. Every possible path must either
-belong to that directory's project or meet the pin. The classifier does not predict which
+directory, and a subshell restores it when it closes. `env -C` / `--chdir` changes
+only its child's directory, including nested wrappers and options supplied through `-S`;
+the parent shell keeps its directory. Its last directory option is resolved against the
+caller's directory, and an unknown target cannot exempt a relative program. A tilde
+inside the split string, in an attached option value or quoted by the outer shell stays
+literal; an unquoted outer-shell tilde keeps its ordinary expansion.
+Every possible path must either belong to that directory's project or meet the pin.
+The classifier does not predict which
 conditional branch runs: a command can be refused if any possible directory violates its
 pin, even when it would execute only in another one. An unknown directory cannot exempt
 a pinned relative program; it needs review. Separate command strings in a tool call each start
