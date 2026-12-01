@@ -463,7 +463,8 @@ fn substitute(
             }
             literal_start = at + 1;
         }
-        if literal_start < value.len() {
+        // An empty expansion still marks a boundary inside a tilde prefix.
+        if literal_start < value.len() || value.is_empty() {
             word.literal.push(pos + literal_start..pos + value.len());
         }
         if unquoted {
