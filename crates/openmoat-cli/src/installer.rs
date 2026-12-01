@@ -69,35 +69,21 @@ const LIFECYCLE: &[&str] = &[
     "openmoat sandbox sync",
 ];
 
-/// Install the policy `init` declares, if any, unless this is a dry run.
+/// Validate the policy `init` declares and install it only on an authorized apply.
 pub(crate) fn install_declared_policy(
     home: &crate::home::Home,
     file: Option<&std::path::Path>,
     dry_run: bool,
     detail: &mut crate::render::Deferred,
 ) -> anyhow::Result<()> {
-    if let Some(file) = file
-        && !dry_run
-    {
-        apply_policy(home, file, detail)?;
-    }
-    Ok(())
-}
-
-/// Install one policy file the control plane rendered, in the transaction that
-/// writes the hooks. A person at a terminal may do the same; every other agent
-/// is refused. `policy.base.yaml` is never touched, so `policy upgrade` keeps
-/// these edits as "ours" in the three-way merge.
-pub(crate) fn apply_policy(
-    home: &crate::home::Home,
-    file: &std::path::Path,
-    detail: &mut crate::render::Deferred,
-) -> anyhow::Result<()> {
     use std::io::Write as _;
 
     use anyhow::{Context, bail};
 
-    if !authorized() && !crate::terminal::interactive() {
+    let Some(file) = file else {
+        return Ok(());
+    };
+    if !dry_run && !authorized() && !crate::terminal::interactive() {
         bail!(
             "`openmoat init --policy` must be run by the control plane this \
              release was built for, or by a person at a terminal"
@@ -109,6 +95,9 @@ pub(crate) fn apply_policy(
         .with_context(|| format!("policy {} is not UTF-8", file.display()))?;
     openmoat_core::Policy::parse(text)
         .with_context(|| format!("policy {} does not lint", file.display()))?;
+    if dry_run {
+        return Ok(());
+    }
     if home.install_policy(&bytes)? {
         writeln!(
             detail,
