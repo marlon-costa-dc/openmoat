@@ -505,12 +505,8 @@ fn unknown_programs_cannot_bypass_installation_pins() {
             resolved: BTreeMap::new(),
             pins,
         };
-        let decision = compiled.decide_with_projects(
-            &shell("$CMD status"),
-            &resolver,
-            &NoResolver,
-            &Projects,
-        );
+        let decision =
+            compiled.decide_with_projects(&shell("$CMD status"), &resolver, &NoResolver, &Projects);
         assert_eq!(decision.verdict, expected, "{decision:?}");
     }
 }
