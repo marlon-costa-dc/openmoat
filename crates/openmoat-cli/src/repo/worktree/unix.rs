@@ -21,12 +21,11 @@ mod tests {
     fn a_fifo_never_blocks_or_becomes_metadata() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("commondir");
-        rustix::fs::mkfifoat(
-            rustix::fs::CWD,
-            &path,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        )
-        .unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
         let file = super::open(&path).unwrap();
         assert!(!file.metadata().unwrap().is_file());
         assert!(super::super::read(&path).is_err());

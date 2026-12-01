@@ -187,10 +187,7 @@ fn project_program_paths_follow_the_contexts_case_semantics() {
             ..ctx()
         };
         let compiled = CompiledPolicy::compile(&p, &context).unwrap();
-        for (command, inside) in [
-            ("/P/.venv/bin/python3", true),
-            ("/p-other/python3", false),
-        ] {
+        for (command, inside) in [("/P/.venv/bin/python3", true), ("/p-other/python3", false)] {
             let decision = compiled.decide_with_projects(
                 &shell(command),
                 &MapResolver::default(),

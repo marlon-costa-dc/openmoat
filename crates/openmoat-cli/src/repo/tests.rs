@@ -145,7 +145,11 @@ fn linked(home: &Home, main: &Path, root: &Path) -> PathBuf {
     fs::create_dir_all(root).unwrap();
     fs::write(root.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
     fs::write(admin.join("commondir"), "../..\n").unwrap();
-    fs::write(admin.join("gitdir"), format!("{}\n", root.join(".git").display())).unwrap();
+    fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", root.join(".git").display()),
+    )
+    .unwrap();
     fs::create_dir_all(home.root()).unwrap();
     crate::environment::Snapshot::capture()
         .save(&home.environment_path())
@@ -161,7 +165,13 @@ fn relative_worktree_back_pointers_preserve_the_main_identity() {
     fs::write(root.join(".git"), "gitdir: ../project/.git/worktrees/wt\n").unwrap();
     fs::write(admin.join("gitdir"), "../../../../worktree/.git\n").unwrap();
     let found = roots(&home, &root).unwrap();
-    assert_eq!(found, [fs::canonicalize(root).unwrap(), fs::canonicalize(main).unwrap()]);
+    assert_eq!(
+        found,
+        [
+            fs::canonicalize(root).unwrap(),
+            fs::canonicalize(main).unwrap()
+        ]
+    );
 }
 
 #[test]
@@ -181,7 +191,10 @@ fn a_gitfile_cannot_take_another_worktrees_identity() {
     fs::write(fake.join("gitdir"), other.join(".git").to_str().unwrap()).unwrap();
     fs::write(fake.join("commondir"), main.join(".git").to_str().unwrap()).unwrap();
     let error = find(&home, &other).err().unwrap();
-    assert!(error.to_string().contains("outside its common repository"), "{error:#}");
+    assert!(
+        error.to_string().contains("outside its common repository"),
+        "{error:#}"
+    );
 }
 
 #[test]
@@ -189,7 +202,11 @@ fn malformed_or_oversized_worktree_metadata_is_not_absence() {
     let (dir, home, main) = project();
     let root = dir.path().join("worktree");
     let admin = linked(&home, &main, &root);
-    for path in [root.join(".git"), admin.join("commondir"), admin.join("gitdir")] {
+    for path in [
+        root.join(".git"),
+        admin.join("commondir"),
+        admin.join("gitdir"),
+    ] {
         let original = fs::read(&path).unwrap();
         for invalid in [String::new(), "x".repeat(1024 * 1024 + 1)] {
             fs::write(&path, invalid).unwrap();
@@ -198,7 +215,10 @@ fn malformed_or_oversized_worktree_metadata_is_not_absence() {
         fs::write(&path, original).unwrap();
     }
     fs::remove_file(admin.join("commondir")).unwrap();
-    assert!(find(&home, &root).is_err(), "a broken linked record is not standalone");
+    assert!(
+        find(&home, &root).is_err(),
+        "a broken linked record is not standalone"
+    );
 }
 
 #[test]
@@ -230,7 +250,10 @@ fn a_bare_common_directory_has_no_parent_policy() {
         assert!(find(&home, &root).unwrap().is_none(), "{config}");
     }
     fs::write(common.join("config"), "[core]\n bare = maybe\n").unwrap();
-    assert!(find(&home, &root).is_err(), "an invalid boolean is not false");
+    assert!(
+        find(&home, &root).is_err(),
+        "an invalid boolean is not false"
+    );
 
     let separate = parent.join("repository.git");
     fs::rename(&common, &separate).unwrap();
@@ -239,7 +262,10 @@ fn a_bare_common_directory_has_no_parent_policy() {
         format!("gitdir: {}\n", separate.join("worktrees/wt").display()),
     )
     .unwrap();
-    assert!(find(&home, &root).unwrap().is_none(), "a separate store has no inferred parent");
+    assert!(
+        find(&home, &root).unwrap().is_none(),
+        "a separate store has no inferred parent"
+    );
 }
 
 #[test]

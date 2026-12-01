@@ -150,5 +150,10 @@ fn the_environment_report_agrees_with_the_snapshot_that_may_be_written() {
     )
     .unwrap();
     assert_eq!(Snapshot::load(&home.environment_path()).unwrap(), next);
-    assert!(!super::state::environment_changed(&home, Some(&next), true, true));
+    assert!(!super::state::environment_changed(
+        &home,
+        Some(&next),
+        true,
+        true
+    ));
 }

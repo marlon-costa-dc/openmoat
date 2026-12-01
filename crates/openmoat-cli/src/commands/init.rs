@@ -57,12 +57,8 @@ pub fn run(args: &InitArgs) -> Result<Code> {
     let trusted = person || control_plane;
     let snapshot = state::search_path(&home)?;
     let environment_unattended = unattended::applies(home.lock_path().exists(), person);
-    let environment_changed = state::environment_changed(
-        &home,
-        snapshot.as_ref(),
-        environment_unattended,
-        trusted,
-    );
+    let environment_changed =
+        state::environment_changed(&home, snapshot.as_ref(), environment_unattended, trusted);
     let mut out = if json {
         Deferred::quiet()
     } else {

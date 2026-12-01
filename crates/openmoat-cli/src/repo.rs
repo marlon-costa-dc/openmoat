@@ -133,7 +133,10 @@ pub fn roots(home: &Home, root: &Path) -> Result<Vec<PathBuf>> {
     loop {
         let real = fs::canonicalize(&current)?;
         if roots.contains(&real) {
-            bail!("cycle in repository worktree metadata at {}", real.display());
+            bail!(
+                "cycle in repository worktree metadata at {}",
+                real.display()
+            );
         }
         roots.push(real);
         let Some(main) = worktree::main(home, &current)? else {

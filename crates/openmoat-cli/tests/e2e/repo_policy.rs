@@ -121,9 +121,8 @@ fn linked_worktree(sb: &Sandbox, main: &std::path::Path) -> PathBuf {
 
 #[test]
 fn worktree_policy_keeps_its_denies_and_rejects_a_stolen_back_pointer() {
-    let (sb, main) = with_repo_policy(
-        "version: 1\ndeny:\n  - id: no-status\n    shell: ['git status']\n",
-    );
+    let (sb, main) =
+        with_repo_policy("version: 1\ndeny:\n  - id: no-status\n    shell: ['git status']\n");
     let linked = linked_worktree(&sb, &main);
     let (verdict, reason) = sb.guard_bash("linked", &linked, "git status");
     assert_eq!(verdict, "deny", "{reason}");
@@ -141,9 +140,8 @@ fn worktree_policy_keeps_its_denies_and_rejects_a_stolen_back_pointer() {
 fn environment_config_cannot_change_which_checkout_supplies_policy() {
     use crate::common::output;
 
-    let (sb, main) = with_repo_policy(
-        "version: 1\ndeny:\n  - id: no-status\n    shell: ['git status']\n",
-    );
+    let (sb, main) =
+        with_repo_policy("version: 1\ndeny:\n  - id: no-status\n    shell: ['git status']\n");
     let linked = linked_worktree(&sb, &main);
     let common = main.join(".git");
     let injected = sb.home.join("injected.cfg");
@@ -159,10 +157,18 @@ fn environment_config_cannot_change_which_checkout_supplies_policy() {
                 .env("GIT_CONFIG_COUNT", "1")
                 .env("GIT_CONFIG_KEY_0", "core.bare")
                 .env("GIT_CONFIG_VALUE_0", injected_value)
-                .env("GIT_CONFIG_PARAMETERS", format!("'core.bare={injected_value}'")),
+                .env(
+                    "GIT_CONFIG_PARAMETERS",
+                    format!("'core.bare={injected_value}'"),
+                ),
             None,
         );
         assert_eq!(out.status.code(), Some(expected), "{}", text(&out));
-        assert_eq!(stdout(&out).contains("repo:no-status"), !bare, "{}", text(&out));
+        assert_eq!(
+            stdout(&out).contains("repo:no-status"),
+            !bare,
+            "{}",
+            text(&out)
+        );
     }
 }

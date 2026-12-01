@@ -258,7 +258,11 @@ mod tests {
         std::fs::write(common.join("config"), "[core]\n bare = false\n").unwrap();
         std::fs::write(admin.join("commondir"), "../..\n").unwrap();
         std::fs::write(admin.join("gitdir"), linked.join(".git").to_str().unwrap()).unwrap();
-        std::fs::write(linked.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        std::fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
         std::fs::create_dir_all(home.root()).unwrap();
         crate::environment::Snapshot::capture()
             .save(&home.environment_path())
@@ -272,7 +276,9 @@ mod tests {
             }
             let mut records = Trust::default();
             for root in [&main, &linked] {
-                records.repos.insert(repo::root_key(root).unwrap(), "digest".to_owned());
+                records
+                    .repos
+                    .insert(repo::root_key(root).unwrap(), "digest".to_owned());
             }
             assert!(revoke(&home, &mut records, &linked).unwrap());
             assert!(records.repos.is_empty());

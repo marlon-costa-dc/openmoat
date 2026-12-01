@@ -53,14 +53,20 @@ pub(super) fn main(home: &Home, root: &Path) -> Result<Option<PathBuf>> {
             || !gitdir.join("refs").is_dir()
             || !gitdir.join("objects").is_dir()
         {
-            bail!("incomplete repository worktree metadata at {}", gitdir.display());
+            bail!(
+                "incomplete repository worktree metadata at {}",
+                gitdir.display()
+            );
         }
         return Ok(None);
     }
     let common = directory(&gitdir, &read(&common_path)?)?;
     let registered = fs::canonicalize(common.join("worktrees"))?;
     if gitdir.parent() != Some(registered.as_path()) {
-        bail!("worktree admin {} is outside its common repository", gitdir.display());
+        bail!(
+            "repository worktree metadata {} is outside its common repository",
+            gitdir.display()
+        );
     }
     let back = gitdir.join(read(&gitdir.join("gitdir"))?);
     let root = fs::canonicalize(root)?;
@@ -68,14 +74,20 @@ pub(super) fn main(home: &Home, root: &Path) -> Result<Option<PathBuf>> {
         || back.parent().map(fs::canonicalize).transpose()?.as_deref() != Some(root.as_path())
         || fs::canonicalize(&back)? != fs::canonicalize(&dot_git)?
     {
-        bail!("worktree back-pointer {} does not name {}", back.display(), dot_git.display());
+        bail!(
+            "worktree back-pointer {} does not name {}",
+            back.display(),
+            dot_git.display()
+        );
     }
     // A bare or separately stored common directory does not identify a
     // checkout at its parent. Git itself cannot infer that separate root.
     if common.file_name() != Some(std::ffi::OsStr::new(".git")) {
         return Ok(None);
     }
-    let main = common.parent().context("repository common directory has no parent")?;
+    let main = common
+        .parent()
+        .context("repository common directory has no parent")?;
     if is_bare(home, &common)? {
         return Ok(None);
     }
@@ -100,19 +112,26 @@ fn metadata(path: &Path) -> Result<Option<Metadata>> {
 
 fn directory(base: &Path, named: &str) -> Result<PathBuf> {
     if named.is_empty() {
-        bail!("empty path in repository worktree metadata at {}", base.display());
+        bail!(
+            "empty path in repository worktree metadata at {}",
+            base.display()
+        );
     }
     let path = base.join(named);
     let real = fs::canonicalize(&path)
         .with_context(|| format!("resolving repository worktree metadata {}", path.display()))?;
     if !real.is_dir() {
-        bail!("repository worktree metadata {} is not a directory", real.display());
+        bail!(
+            "repository worktree metadata {} is not a directory",
+            real.display()
+        );
     }
     Ok(real)
 }
 
 fn read(path: &Path) -> Result<String> {
-    let meta = metadata(path)?.with_context(|| format!("missing Git metadata {}", path.display()))?;
+    let meta =
+        metadata(path)?.with_context(|| format!("missing Git metadata {}", path.display()))?;
     if !meta.is_file() || meta.len() > MAX_BYTES {
         bail!(
             "Git metadata {} must be a regular file of at most {MAX_BYTES} bytes",
@@ -158,15 +177,27 @@ fn config_bool(git: &Git, common: &Path, config: &Path, key: &str) -> Result<boo
     // Reject a special or oversized file before Git opens it; its native
     // runner also bounds output and kills the child on the shared deadline.
     read(config)?;
-    common.to_str().context("Git common directory is not UTF-8")?;
-    config.to_str().context("Git configuration path is not UTF-8")?;
+    common
+        .to_str()
+        .context("Git common directory is not UTF-8")?;
+    config
+        .to_str()
+        .context("Git configuration path is not UTF-8")?;
     let common = crate::context::path_string(common);
     let config = crate::context::path_string(config);
     let out = git
         .run(
             &[
-                "--git-dir", &common, "config", "--file", &config, "--includes", "--type=bool",
-                "--default=false", "--get", key,
+                "--git-dir",
+                &common,
+                "config",
+                "--file",
+                &config,
+                "--includes",
+                "--type=bool",
+                "--default=false",
+                "--get",
+                key,
             ],
             16,
         )
