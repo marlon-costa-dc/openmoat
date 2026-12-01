@@ -55,11 +55,10 @@ struct SimpleCommand {
     piped: Vec<Piped>,
     /// The words of the command this one pipes into, when there is one.
     consumer: Option<Vec<String>>,
-    /// For a command a wrapper runs (`env sh -c "$(curl URL)"`): the command
-    /// substitutions of each of `words` as the wrapping command's shell
-    /// expands them, classified there already. Only used to find text a
-    /// shell runs as its program (`pipelines::push_substituted_code`).
-    outer_substitutions: Vec<Vec<String>>,
+    /// For a command a wrapper runs: the original expansion metadata of its
+    /// words. The outer shell has expanded them once; retain what remains
+    /// unknown for program pins and text a nested shell runs as its program.
+    outer_words: Vec<Word>,
 }
 
 impl SimpleCommand {
@@ -76,6 +75,23 @@ impl SimpleCommand {
         expanded.chain(self.literal_stdin.iter().map(String::as_str))
     }
 
+    /// A wrapper keeps the source word's metadata when its text is unchanged.
+    /// Generated arguments (`xargs -I`) instead use the word that will run.
+    fn source_word(&self, at: usize) -> &Word {
+        let word = &self.words[at];
+        self.outer_words
+            .get(at)
+            .filter(|source| source.text == word.text)
+            .unwrap_or(word)
+    }
+
+    fn words_of_last(&self, n: usize) -> Vec<Word> {
+        let start = self.words.len().saturating_sub(n);
+        (start..self.words.len())
+            .map(|at| self.source_word(at).clone())
+            .collect()
+    }
+
     /// The command substitutions the shell expands in each of the last `n`
     /// words: the word's own, or those of the word a wrapper was handed.
     fn substitutions_of_last(&self, n: usize) -> Vec<&[String]> {
@@ -84,9 +100,9 @@ impl SimpleCommand {
             .map(|i| match &self.words[i].substitutions {
                 own if !own.is_empty() => own.as_slice(),
                 _ => self
-                    .outer_substitutions
+                    .outer_words
                     .get(i)
-                    .map_or(&[][..], Vec::as_slice),
+                    .map_or(&[][..], |word| word.substitutions.as_slice()),
             })
             .collect()
     }
@@ -101,10 +117,30 @@ pub(super) fn classify_into(
     sink: &mut Sink,
     depth: u8,
 ) -> Result<(), ClassifyError> {
+    classify_with_tail(command, &[], ctx, sink, depth)
+}
+
+/// `env -S` parses its string but passes its remaining argv through unchanged.
+/// The quoted tail in `command` has exactly these words: keep their expansion
+/// metadata after lexing instead of turning an unknown runtime value literal.
+fn classify_with_tail(
+    command: &str,
+    tail: &[Word],
+    ctx: &ShellContext<'_>,
+    sink: &mut Sink,
+    depth: u8,
+) -> Result<(), ClassifyError> {
     if depth > MAX_DEPTH {
         return Err(ClassifyError::TooDeep);
     }
-    let (tokens, too_many) = lexer::expand_braces(lex_like_bash(command)?);
+    let (mut tokens, too_many) = lexer::expand_braces(lex_like_bash(command)?);
+    for (token, word) in tokens.iter_mut().rev().zip(tail.iter().rev()) {
+        if let Token::Word(parsed) = token
+            && parsed.text == word.text
+        {
+            *parsed = word.clone();
+        }
+    }
     if let Some(e) = too_many {
         sink.skip(e.into());
     }
@@ -305,7 +341,7 @@ fn classify_as_written(
     let argv: Vec<String> = words.iter().map(|w| w.text.clone()).collect();
     let program = program_name(&argv[0]);
     sink.refuse_dot_dirs(program);
-    super::programs::note(&words[0], ctx, sink)?;
+    super::programs::note(cmd.source_word(idx), ctx, sink)?;
     super::push::note(&argv, program, ctx, sink);
     super::executes::note(&argv, program, &cmd.reads, ctx, sink);
     super::installs::note(&argv, program, sink)?;
@@ -443,18 +479,24 @@ fn classify_as_written(
             payload::scan_payload(text, program, ctx, sink)?;
         }
     }
-    options::classify(&argv, &substituted, program, ctx, sink, depth)
+    options::classify(
+        &argv,
+        &cmd.words_of_last(argv.len()),
+        program,
+        ctx,
+        sink,
+        depth,
+    )
 }
 
 /// Classify a wrapper's inner argv (`sudo rm …` → `rm …`) as its own command.
 ///
-/// `outer` holds, aligned with `inner` when the wrapper was handed them, the
-/// command substitutions of each word ([`SimpleCommand::outer_substitutions`]),
-/// so `env sh -c "$(curl URL)"` still runs what curl prints; empty when the
-/// words were made up (`xargs` input, `find -exec`).
+/// `outer` holds the original words aligned with `inner`, so executable pins
+/// see their real expansion metadata and a nested shell still runs the text
+/// of outer substitutions. Words made up from `xargs` input have no source.
 pub(super) fn classify_wrapped(
     inner: &[String],
-    outer: &[Vec<String>],
+    outer: &[Word],
     ctx: &ShellContext<'_>,
     sink: &mut Sink,
     depth: u8,
@@ -473,7 +515,7 @@ pub(super) fn classify_wrapped(
                 ..Word::default()
             })
             .collect(),
-        outer_substitutions: outer.to_vec(),
+        outer_words: outer.to_vec(),
         ..SimpleCommand::default()
     };
     classify_simple(&cmd, ctx, sink, depth + 1)

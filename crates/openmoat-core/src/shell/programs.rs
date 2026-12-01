@@ -39,7 +39,7 @@ pub(super) fn note(
 /// already been expanded once. Never treat a remaining runtime program name
 /// as an unpinned literal. An incomplete bracket alone is not a shell glob.
 fn unresolved(word: &Word) -> bool {
-    if !word.substitutions.is_empty() || (word.glob && globset::Glob::new(&word.text).is_ok()) {
+    if !word.substitutions.is_empty() || has_glob(word) {
         return true;
     }
     let expanded: String = word
@@ -52,6 +52,23 @@ fn unresolved(word: &Word) -> bool {
         })
         .collect();
     crate::paths::has_unexpanded_variable(&expanded)
+}
+
+/// An incomplete bracket does not cancel another wildcard in the word.
+/// Use the lexer's unquoted spans; quoted wildcards remain ordinary text.
+fn has_glob(word: &Word) -> bool {
+    if !word.glob {
+        return false;
+    }
+    let unquoted: String = word
+        .unquoted
+        .iter()
+        .filter_map(|span| word.text.get(span.clone()))
+        .collect();
+    unquoted.contains(['*', '?'])
+        || unquoted
+            .split_once('[')
+            .is_some_and(|(_, rest)| rest.contains(']'))
 }
 
 /// The same classifier visits nested commands and both spellings of IFS.

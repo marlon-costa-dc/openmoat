@@ -20,7 +20,7 @@ use super::super::tables::{
 use super::super::tokens::assignment_name;
 use super::super::{ClassifyError, ShellContext, Sink};
 use super::piped::Piped;
-use super::{SimpleCommand, classify_into, classify_wrapped};
+use super::{SimpleCommand, classify_into, classify_with_tail, classify_wrapped};
 
 /// Classify what the wrapper `program` runs; `None` when it is no wrapper or
 /// runs nothing.
@@ -32,17 +32,24 @@ pub(super) fn classify(
     sink: &mut Sink,
     depth: u8,
 ) -> Option<Result<(), ClassifyError>> {
+    let source = cmd.words_of_last(argv.len());
     if program == "env"
-        && let Some(line) = split_string(argv)
+        && let Some((line, start)) = split_string(argv)
     {
-        return Some(classify_into(&line, ctx, sink, depth + 1));
+        return Some(classify_with_tail(
+            &line,
+            &source[start..],
+            ctx,
+            sink,
+            depth + 1,
+        ));
     }
     if matches!(program, "at" | "batch") {
         return Some(later(cmd, argv, ctx, sink, depth));
     }
     let inner = wrapped_command(argv, program);
     let start = inner.map(|inner| argv.len() - inner.len());
-    let more = launchers::runs(argv, program, start);
+    let more = launchers::runs(argv, &source, program, start);
     if inner.is_none() && more.is_empty() {
         return None;
     }
@@ -52,18 +59,15 @@ pub(super) fn classify(
             options::classify(argv, &[], program, ctx, sink, depth)?;
         }
         for run in &more {
-            classify_wrapped(run, &[], ctx, sink, depth)?;
+            let inner: Vec<String> = run.iter().map(|word| word.text.clone()).collect();
+            classify_wrapped(&inner, run, ctx, sink, depth)?;
         }
         let Some(inner) = inner else {
             return Ok(());
         };
         // `inner` is the tail of the command's words: their substitutions
         // still feed a shell the wrapper runs (`env sh -c "$(curl URL)"`)
-        let outer: Vec<Vec<String>> = cmd
-            .substitutions_of_last(inner.len())
-            .into_iter()
-            .map(<[String]>::to_vec)
-            .collect();
+        let outer = cmd.words_of_last(inner.len());
         if program == "xargs" {
             // each run starts with `inner`'s words, so their substitutions
             // line up (`echo x | xargs sh -c "$(curl URL)"`)
@@ -113,7 +117,7 @@ fn later(
 
 /// `env [OPTION]… -S STRING [ARG]…` as the command line env runs:
 /// `env STRING ARG…`, the words after the string quoted. `None` without `-S`.
-fn split_string(argv: &[String]) -> Option<String> {
+fn split_string(argv: &[String]) -> Option<(String, usize)> {
     let mut i = 1;
     let mut value = None;
     while let Some(arg) = argv.get(i) {
@@ -159,12 +163,13 @@ fn split_string(argv: &[String]) -> Option<String> {
     }
     let value = value?;
     let rest = argv.get(i..).unwrap_or_default().iter().map(|w| quote(w));
-    Some(
+    Some((
         std::iter::once(format!("env {value}"))
             .chain(rest)
             .collect::<Vec<_>>()
             .join(" "),
-    )
+        i.min(argv.len()),
+    ))
 }
 
 /// `word` in single quotes, so the shell reads it back as written.

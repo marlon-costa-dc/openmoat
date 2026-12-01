@@ -212,7 +212,13 @@ fn known_program_variables_still_meet_their_pins() {
         resolved: BTreeMap::from([("git".to_owned(), "/tmp/planted/git".to_owned())]),
         pins: BTreeMap::new(),
     };
-    for command in ["CMD=git; $CMD status", "cmd=git; \"$cmd\" status"] {
+    for command in [
+        "CMD=git; $CMD status",
+        "cmd=git; \"$cmd\" status",
+        "CMD=git; env timeout 1 \"$CMD\" status",
+        "CMD=git; gdb --args \"$CMD\" status",
+        "CMD=git; env -S 'env' \"$CMD\" status",
+    ] {
         let decision =
             compiled.decide_with_projects(&shell(command), &resolver, &NoResolver, &Projects);
         assert_eq!(decision.verdict, Verdict::Deny, "{command}");
@@ -233,6 +239,18 @@ fn a_runtime_program_name_cannot_hide_an_executable_pin() {
         "g?t status",
         "sh -c '$CMD status'",
         "env \"$CMD\" status",
+        "env timeout 1 \"$CMD\" status",
+        "env -S 'env' \"$CMD\" status",
+        "gdb --args \"$CMD\" status",
+        "start-stop-daemon --start --exec=\"$CMD\" -- status",
+        "launchctl submit -l job -p \"$CMD\" -- echo status",
+        "find . -exec \"$CMD\" {} \\;",
+        "printf x | xargs \"$CMD\" status",
+        "git*[ status",
+        "git?[ status",
+        "g[i]t[ status",
+        "env git*[ status",
+        "cmd='git*['; $cmd status",
     ] {
         let decision = compiled.decide_with_projects(
             &shell(command),
@@ -255,6 +273,17 @@ fn literal_program_words_and_single_expansion_stay_literal() {
         "cmd='$(printf git)'; \"$cmd\" status",
         "cmd='`printf git`'; \"$cmd\" status",
         "[ -n text ]",
+        "env '$CMD' status",
+        "env timeout 1 '$CMD' status",
+        "env -S 'env' '$CMD' status",
+        "gdb --args '$CMD' status",
+        "start-stop-daemon --start --exec='$CMD' -- status",
+        "launchctl submit -l job -p '$CMD' -- echo status",
+        "find . -exec '$CMD' {} \\;",
+        "'git*[' status",
+        "git'*'[ status",
+        "git[abc status",
+        "cmd='git*['; \"$cmd\" status",
     ] {
         let decision = compiled.decide_with_projects(
             &shell(command),

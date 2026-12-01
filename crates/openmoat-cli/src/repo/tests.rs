@@ -113,7 +113,7 @@ fn link_worktree(root: &Path, main: &Path) {
 }
 
 #[test]
-fn cyclic_worktree_metadata_is_an_error_instead_of_recursion() {
+fn forged_cyclic_worktree_metadata_is_rejected_before_recursion() {
     for self_cycle in [true, false] {
         let (dir, home, root) = project();
         let other = if self_cycle {
@@ -125,7 +125,9 @@ fn cyclic_worktree_metadata_is_an_error_instead_of_recursion() {
         if !self_cycle {
             link_worktree(&other, &root);
         }
-        let error = find(&home, &root).err().expect("cycle must fail closed");
+        let error = find(&home, &root)
+            .err()
+            .expect("forged cyclic metadata must fail closed");
         assert!(error.to_string().contains("metadata"), "{error:#}");
     }
 }
