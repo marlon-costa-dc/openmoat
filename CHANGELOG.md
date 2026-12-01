@@ -14,6 +14,7 @@ view at the end of the file.
 - Revoking trust from a linked worktree removes both its local and validated main-root records without parsing either policy ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
 
 ### Security
+- Hold for review code formed from `find` matches and scripts selected by `find`, including scripts sourced through shell arguments; keep matched names passed as data to `echo "$@"` benign. Correct the legacy benign fixture by preserving its unsafe command as an attack, following GNU findutils Security Considerations §11.2.1 ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
 - The guard and MCP resolver use the snapshot's actual executable-pin inventory; an empty inventory does not add pin reviews, while the locked binary's person-only aliases remain protected ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
 - `env -` ends option parsing, and shell tilde expansion is consumed before `env -C` or `-S`; empty word prefixes and quoted split strings keep literal tildes ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
 - `find -execdir` and `-okdir` cannot exempt a pinned relative executable using the caller's project; their child directory is unknown, while `-exec`, `-ok` and absolute program pins retain their behavior ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).

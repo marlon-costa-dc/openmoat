@@ -460,11 +460,22 @@ impl Sink {
     /// ([`executes`]), in every directory it may run in. A word whose value is
     /// not known names no file; the classifier holds it for review or defers it already.
     pub(crate) fn execute(&mut self, ctx: &ShellContext<'_>, word: &str) {
-        if word.is_empty()
-            || word.contains(['$', '`'])
-            || self.find_scope.expands(word)
-            || self.executed.len() >= MAX_ATOMS
+        if self.find_scope.expands(word)
+            || (self.find_scope != options::FindScope::Outside
+                && word.contains(['$', '`'])
+                && self.dollar_words.iter().any(|value| value.contains(word)))
         {
+            // The matched script cannot be checked against session writes by a
+            // made-up literal path. This is code the command line cannot show.
+            self.skip(ClassifyError::UnknownValue(word.to_owned()));
+            if let Err(full) = self.push(AtomicAction::Shell {
+                argv: vec!["@opaque-code".to_owned(), "find".to_owned()],
+            }) {
+                self.skip(full);
+            }
+            return;
+        }
+        if word.is_empty() || word.contains(['$', '`']) || self.executed.len() >= MAX_ATOMS {
             return;
         }
         let glob =

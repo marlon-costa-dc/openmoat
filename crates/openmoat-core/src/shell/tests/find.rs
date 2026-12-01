@@ -85,3 +85,42 @@ fn find_names_inserted_as_shell_code_are_opaque() {
         ParseOutcome::Unparseable { .. }
     ));
 }
+
+#[test]
+fn find_selected_scripts_are_opaque_without_inventing_executed_paths() {
+    for command in [
+        "find . -exec sh {} \\;",
+        "find . -exec python3 {} \\;",
+        "find . -execdir sh {} \\;",
+        "find . -exec env sh {} \\;",
+        "find . -exec sh prefix{}suffix \\;",
+        "find . -exec sh -c '. \"$1\"' sh {} \\;",
+        "find . -exec sh -c 'sh \"$1\"' sh {} \\;",
+    ] {
+        let ParseOutcome::Unparseable { atoms, .. } = classify(command, &ctx()) else {
+            panic!("the matched script is not a known file: {command}");
+        };
+        assert!(has_shell(&atoms, "@opaque-code find"), "{command}: {atoms:?}");
+        assert!(!has_read(&atoms, "/p/{}"), "{command}: {atoms:?}");
+        assert!(crate::shell::executes::executed(command, &ctx()).is_empty());
+    }
+}
+
+#[test]
+fn find_shell_arguments_do_not_hide_known_script_files() {
+    for (command, path) in [
+        ("find . -exec sh -c '. ./known.sh' sh {} \\;", "/p/known.sh"),
+        ("find . -exec sh -c '. ./\\{\\}' \\;", "/p/{}"),
+    ] {
+        let atoms = parsed(command);
+        assert!(!has_shell(&atoms, "@opaque-code find"), "{command}: {atoms:?}");
+        assert!(has_read(&atoms, path), "{command}: {atoms:?}");
+        assert!(crate::shell::executes::executed(command, &ctx()).contains(&(path.into(), false)));
+    }
+    let command = "find . -exec sh {} \\; ; . ./after.sh";
+    let (atoms, _) = classify(command, &ctx()).into_parts();
+    assert!(has_read(&atoms, "/p/after.sh"), "{atoms:?}");
+    assert!(
+        crate::shell::executes::executed(command, &ctx()).contains(&("/p/after.sh".into(), false))
+    );
+}

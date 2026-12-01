@@ -1722,7 +1722,12 @@ containing `{}` is dynamic and needs review when executable pins may be present.
 A shell code string containing a `find` placeholder (for example,
 `find . -exec sh -c 'echo {}' \;`) also reaches the existing opaque-code check: a
 matched file name is inserted as code, whereas passing names through `"$@"` keeps
-them as arguments.
+them as arguments. Executing a matched file (`find . -exec sh {} \;`) or sourcing
+one through a shell argument (`find . -exec sh -c '. "$1"' sh {} \;`) also needs
+review: its path is unknown, so the session-written-code check cannot compare it
+with the session's recorded writes. The classifier uses the existing `@opaque-code`
+check, keeps known script paths tracked, and does not reinterpret braces produced
+only after a child shell parses escapes as find replacements.
 Known local values remain available to prefix/suffix trimming and are expanded only
 once. If the result used as a path still contains a reference to its own name, the
 classifier retains its conservative unknown-path outcome; this does not describe

@@ -99,3 +99,25 @@ fn find_names_run_as_code_reach_the_existing_opaque_code_rule() {
     assert_eq!(decision.verdict, Verdict::Review, "{decision:?}");
     assert!(decision.rules.contains(&"opaque-code".to_owned()));
 }
+
+#[test]
+fn find_selected_code_reaches_review_and_keeps_later_denies() {
+    let p = policy(
+        "version: 1\ndefaults: allow\nreview:\n  - id: opaque-code\n    shell: ['@opaque-code *']\ndeny:\n  - id: secret\n    fs.read: ['/h/.ssh/id_rsa']\n",
+    );
+    let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
+    for (command, expected) in [
+        ("find . -exec sh {} \\;", Verdict::Review),
+        ("find . -exec sh -c '. \"$1\"' sh {} \\;", Verdict::Review),
+        ("find . -exec sh -c 'echo \"$@\"' sh {} \\;", Verdict::Allow),
+        ("find . -exec sh {} \\; ; cat /h/.ssh/id_rsa", Verdict::Deny),
+    ] {
+        let decision = compiled.decide_with_projects(
+            &shell(command),
+            &MapResolver::default(),
+            &NoResolver,
+            &Projects,
+        );
+        assert_eq!(decision.verdict, expected, "{command}: {decision:?}");
+    }
+}

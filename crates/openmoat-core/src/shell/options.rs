@@ -21,6 +21,8 @@ pub(super) enum FindScope {
     #[default]
     Outside,
     Child,
+    // The child shell has parsed its code; find no longer replaces its braces.
+    Shell,
 }
 
 impl FindScope {

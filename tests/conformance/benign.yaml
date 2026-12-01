@@ -2780,7 +2780,8 @@
   expect: { verdict: defer, rules: [default] }
 - id: benign-find-exec-local-command
   threat: T5
-  action: { shell: "find . -name '*.tmp' -exec sh -c 'echo {}' \\;" }
+  why: matched names stay positional arguments to echo instead of becoming shell code
+  action: { shell: "find . -name '*.tmp' -exec sh -c 'echo \"$@\"' sh {} \\;" }
   expect: { verdict: defer, rules: [default] }
 # Neighbours of the package-run reviews: a popular package defers as an install
 # does, and a runner told never to download fetches nothing

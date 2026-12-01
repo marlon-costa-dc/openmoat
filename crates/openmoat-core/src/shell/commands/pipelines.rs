@@ -53,8 +53,10 @@ pub(super) fn classify_shell_code(
     let replaced = previous.expands(code);
     sink.find_scope = if replaced {
         FindScope::Child
-    } else {
+    } else if previous == FindScope::Outside {
         FindScope::Outside
+    } else {
+        FindScope::Shell
     };
     let marked = if replaced {
         sink.skip(ClassifyError::UnknownValue(code.to_owned()));
