@@ -106,7 +106,10 @@ fn find_selected_scripts_are_opaque_without_inventing_executed_paths() {
             "{command}: {atoms:?}"
         );
         assert!(!has_read(&atoms, "/p/{}"), "{command}: {atoms:?}");
-        assert!(crate::shell::executes::executed(command, &ctx()).is_empty());
+        assert_eq!(
+            crate::shell::executes::executed(command, &ctx()),
+            [] as [(String, bool); 0]
+        );
     }
     let command = "find /elsewhere -execdir sh local.sh \\;";
     let ParseOutcome::Unparseable { reason, .. } = classify(command, &ctx()) else {
