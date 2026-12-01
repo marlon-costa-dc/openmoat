@@ -119,7 +119,10 @@ fn find_selected_scripts_are_opaque_without_inventing_executed_paths() {
 fn find_shell_arguments_do_not_hide_known_script_files() {
     for (command, path) in [
         ("find . -exec sh -c '. ./known.sh' sh {} \\;", "/p/known.sh"),
-        ("find /elsewhere -execdir sh /safe/known.sh \\;", "/safe/known.sh"),
+        (
+            "find /elsewhere -execdir sh /safe/known.sh \\;",
+            "/safe/known.sh",
+        ),
         ("find . -exec sh -c '. ./\\{\\}' \\;", "/p/{}"),
     ] {
         let atoms = parsed(command);
@@ -137,7 +140,8 @@ fn find_shell_arguments_do_not_hide_known_script_files() {
         let (atoms, _) = classify(command, &ctx()).into_parts();
         assert!(has_read(&atoms, "/p/after.sh"), "{atoms:?}");
         assert!(
-            crate::shell::executes::executed(command, &ctx()).contains(&("/p/after.sh".into(), false))
+            crate::shell::executes::executed(command, &ctx())
+                .contains(&("/p/after.sh".into(), false))
         );
     }
     let command = "cd \"$unknown\"; sh ./local.sh";
