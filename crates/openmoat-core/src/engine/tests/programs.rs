@@ -66,7 +66,10 @@ fn relative_program_pins_keep_subshell_scope_and_unexecuted_branches() {
         assert_eq!(decision.verdict, Verdict::Deny, "{command}");
         assert_eq!(decision.rules, [crate::rule_id::EXECUTABLES], "{command}");
         assert!(
-            decision.reasons.iter().any(|reason| reason.contains("/tmp/python3")),
+            decision
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("/tmp/python3")),
             "{command}: {decision:?}"
         );
     }
@@ -76,7 +79,11 @@ fn relative_program_pins_keep_subshell_scope_and_unexecuted_branches() {
 fn an_unknown_directory_cannot_exempt_a_relative_program() {
     let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
     let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
-    for command in ["cd \"$TARGET\"; ./python3", "cd -; ./python3", "popd; ./python3"] {
+    for command in [
+        "cd \"$TARGET\"; ./python3",
+        "cd -; ./python3",
+        "popd; ./python3",
+    ] {
         let decision = compiled.decide_with_projects(
             &shell(command),
             &MapResolver::default(),
@@ -99,7 +106,10 @@ fn an_unknown_directory_cannot_exempt_a_relative_program() {
 fn tool_command_arrays_do_not_share_directory_changes() {
     let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
     let compiled = CompiledPolicy::compile(&p, &outside()).unwrap();
-    let commands = vec!["cd /p/sub".to_owned(), "../python3 -c 'print(1)'".to_owned()];
+    let commands = vec![
+        "cd /p/sub".to_owned(),
+        "../python3 -c 'print(1)'".to_owned(),
+    ];
     let actions = [
         Action::UnknownTool {
             host: "test".to_owned(),
@@ -121,13 +131,47 @@ fn tool_command_arrays_do_not_share_directory_changes() {
         },
     ];
     for action in actions {
+        let decision =
+            compiled.decide_with_projects(&action, &MapResolver::default(), &NoResolver, &Projects);
+        assert_eq!(decision.verdict, Verdict::Deny);
+        assert_eq!(decision.rules, [crate::rule_id::EXECUTABLES]);
+    }
+}
+
+#[test]
+fn a_vendored_program_after_cd_between_projects_still_passes() {
+    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
+    let compiled = CompiledPolicy::compile(&p, &outside()).unwrap();
+    let decision = compiled.decide_with_projects(
+        &shell("cd /p/sub && .venv/bin/python3 -c 'print(1)'"),
+        &MapResolver::default(),
+        &NoResolver,
+        &Projects,
+    );
+    assert_eq!(decision.verdict, Verdict::Allow);
+}
+
+#[test]
+fn wrapped_and_embedded_programs_still_meet_their_pins() {
+    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
+    let compiled = CompiledPolicy::compile(&p, &outside()).unwrap();
+    for command in [
+        "env ../python3 --version",
+        "env -S '../python3 --version'",
+        "timeout 1 ../python3 --version",
+        "xargs ../python3 --version",
+        "sh -c '../python3 --version'",
+        "echo $(../python3 --version)",
+        "gdb --args ../python3 --version",
+        "make X!=../python3",
+    ] {
         let decision = compiled.decide_with_projects(
-            &action,
+            &shell(command),
             &MapResolver::default(),
             &NoResolver,
             &Projects,
         );
-        assert_eq!(decision.verdict, Verdict::Deny);
-        assert_eq!(decision.rules, [crate::rule_id::EXECUTABLES]);
+        assert_eq!(decision.verdict, Verdict::Deny, "{command}");
+        assert_eq!(decision.rules, [crate::rule_id::EXECUTABLES], "{command}");
     }
 }

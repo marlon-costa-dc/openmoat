@@ -82,12 +82,17 @@ pub fn find(home: &Home, root: &Path) -> Result<Option<Found>> {
                     return Ok(None);
                 };
                 if !visited.insert(main.clone()) {
-                    bail!("cycle in repository worktree metadata at {}", main.display());
+                    bail!(
+                        "cycle in repository worktree metadata at {}",
+                        main.display()
+                    );
                 }
                 root = main;
                 continue;
             }
-            meta => meta.with_context(|| format!("reading repository policy {}", path.display()))?,
+            meta => {
+                meta.with_context(|| format!("reading repository policy {}", path.display()))?
+            }
         };
         // `$MOAT_HOME` set to the project's `.moat`: that is OpenMoat's own state.
         let canonical = |p: &Path| fs::canonicalize(p).ok();

@@ -116,11 +116,7 @@ fn link_worktree(root: &Path, main: &Path) {
     fs::create_dir_all(&gitdir).unwrap();
     fs::create_dir_all(main.join("git")).unwrap();
     fs::write(root.join(".git"), "gitdir: git/worktrees/wt\n").unwrap();
-    fs::write(
-        gitdir.join("commondir"),
-        main.join("git").to_str().unwrap(),
-    )
-    .unwrap();
+    fs::write(gitdir.join("commondir"), main.join("git").to_str().unwrap()).unwrap();
 }
 
 #[test]

@@ -1701,7 +1701,7 @@ choice, not a search-path hijack. Relative programs are checked in every working
 the shell classifier considers possible: a failed or conditional `cd` keeps the earlier
 directory, and a subshell restores it when it closes. Every possible path must either
 belong to that directory's project or meet the pin. An unknown directory cannot exempt
-a relative program; it needs review. Separate command strings in a tool call each start
+a pinned relative program; it needs review. Separate command strings in a tool call each start
 in the call's working directory.
 
 On Windows the snapshot also records `PATHEXT`; a bare program name resolves as written, then with each recorded extension in order (default `.com`, `.exe`, `.bat`, `.cmd`).
