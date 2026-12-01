@@ -14,7 +14,6 @@ use openmoat_hosts::Host;
 use serde::Serialize;
 
 use crate::cli::{Format, InitArgs};
-use crate::environment::Snapshot;
 use crate::exit::Code;
 use crate::home::Home;
 use crate::install::{HookLayout, HostConfig, Outcome, Recorded};
@@ -57,9 +56,13 @@ pub fn run(args: &InitArgs) -> Result<Code> {
     let control_plane = installer::authorized();
     let trusted = person || control_plane;
     let snapshot = state::search_path(&home)?;
-    let environment_changed = snapshot.as_ref().is_some_and(|captured| {
-        Snapshot::load_in(&home).map_or(true, |stored| captured.differs(&stored))
-    });
+    let environment_unattended = unattended::applies(home.lock_path().exists(), person);
+    let environment_changed = state::environment_changed(
+        &home,
+        snapshot.as_ref(),
+        environment_unattended,
+        trusted,
+    );
     let mut out = if json {
         Deferred::quiet()
     } else {
@@ -114,7 +117,7 @@ pub fn run(args: &InitArgs) -> Result<Code> {
         update: state::state(
             &home,
             dry_run,
-            unattended,
+            environment_unattended,
             trusted,
             snapshot.as_ref(),
             &mut detail,

@@ -5,22 +5,25 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::{ClassifyError, MAX_ATOMS, ShellContext, Sink, commands};
+use crate::lexer::Word;
 
 /// One program word with the classifier's possible working directories.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Invocation {
     pub word: String,
     pub dirs: Vec<Option<String>>,
+    pub unresolved: bool,
 }
 
 pub(super) fn note(
-    word: &str,
+    word: &Word,
     ctx: &ShellContext<'_>,
     sink: &mut Sink,
 ) -> Result<(), ClassifyError> {
     let invocation = Invocation {
-        word: word.to_owned(),
+        word: word.text.clone(),
         dirs: ctx.cwd.to_vec(),
+        unresolved: unresolved(word),
     };
     if sink.programs.contains(&invocation) {
         return Ok(());
@@ -30,6 +33,25 @@ pub(super) fn note(
     }
     sink.programs.push(invocation);
     Ok(())
+}
+
+/// The lexer retains substitutions and literal spans; known locals have
+/// already been expanded once. Never treat a remaining runtime program name
+/// as an unpinned literal. An incomplete bracket alone is not a shell glob.
+fn unresolved(word: &Word) -> bool {
+    if !word.substitutions.is_empty() || (word.glob && globset::Glob::new(&word.text).is_ok()) {
+        return true;
+    }
+    let expanded: String = word
+        .text
+        .char_indices()
+        .map(|(at, c)| match c {
+            '`' => '_',
+            '$' if word.literal.iter().any(|span| span.contains(&at)) => '_',
+            _ => c,
+        })
+        .collect();
+    crate::paths::has_unexpanded_variable(&expanded)
 }
 
 /// The same classifier visits nested commands and both spellings of IFS.

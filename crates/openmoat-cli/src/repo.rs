@@ -6,6 +6,8 @@
 //! dropping the team's deny rules. Its allow rules apply only while the file
 //! is the one a person accepted with `moat trust`.
 
+mod worktree;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
@@ -78,7 +80,7 @@ pub fn find(home: &Home, root: &Path) -> Result<Option<Found>> {
                 // the repository's, not the checkout's. Reading it from the main
                 // worktree keeps one file authoritative and makes its rules apply
                 // inside every worktree, which is where the agents work.
-                let Some(main) = main_worktree(&root) else {
+                let Some(main) = worktree::main(home, &root)? else {
                     return Ok(None);
                 };
                 if !visited.insert(main.clone()) {
@@ -122,33 +124,23 @@ pub fn find(home: &Home, root: &Path) -> Result<Option<Found>> {
     }
 }
 
-/// The main worktree of the repository `root` is a linked worktree of, when
-/// `root` is one: `.git` is a file naming the worktree's git directory, whose
-/// `commondir` names the main checkout's `.git`.
-///
-/// A normal checkout (`root/.git` a directory) has no main worktree above it.
-fn main_worktree(root: &Path) -> Option<PathBuf> {
-    let dot_git = root.join(".git");
-    if !fs::symlink_metadata(&dot_git).ok()?.is_file() {
-        return None;
+/// Every validated checkout identity whose policy this worktree may use.
+/// Revocation reads these identities even when their policies were removed
+/// or cannot be parsed; revoking trust must never depend on policy contents.
+pub fn roots(home: &Home, root: &Path) -> Result<Vec<PathBuf>> {
+    let mut current = root.to_path_buf();
+    let mut roots = Vec::new();
+    loop {
+        let real = fs::canonicalize(&current)?;
+        if roots.contains(&real) {
+            bail!("cycle in repository worktree metadata at {}", real.display());
+        }
+        roots.push(real);
+        let Some(main) = worktree::main(home, &current)? else {
+            return Ok(roots);
+        };
+        current = main;
     }
-    let text = fs::read_to_string(&dot_git).ok()?;
-    let gitdir = text.strip_prefix("gitdir:")?.trim();
-    let gitdir = if Path::new(gitdir).is_absolute() {
-        PathBuf::from(gitdir)
-    } else {
-        root.join(gitdir)
-    };
-    let gitdir = fs::canonicalize(gitdir).ok()?;
-    let common = fs::read_to_string(gitdir.join("commondir")).ok()?;
-    let common = common.trim();
-    let common = if Path::new(common).is_absolute() {
-        PathBuf::from(common)
-    } else {
-        gitdir.join(common)
-    };
-    let main = fs::canonicalize(common).ok()?.parent()?.to_path_buf();
-    Some(main)
 }
 
 /// The person's trust records. Only a file the lock pins counts: `moat trust`

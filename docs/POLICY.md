@@ -1695,14 +1695,23 @@ in `/tmp`), the command is denied with rule `executables`. Unpinned programs are
 After installing a tool in a new location, re-run `openmoat init` or `openmoat doctor --accept`.
 The declared control plane records the PATH it renders as the snapshot in the same
 transaction as the policy and the lock; its plan reports the snapshot as changed when it
-differs, so a deploy converges it. A pin matches the file it names, not one spelling, and
-a program named by a path inside the project root the caller resolves is the project's
+differs and the caller may record it. An empty or broken PATH keeps an existing snapshot;
+without a recorded snapshot, `init` refuses the run. A change in `PATHEXT` counts too, while
+capture time alone does not. On Unix a pin compares device and inode, accepting symbolic
+links and hardlinks to the pinned file. Other platforms, including Windows, compare
+canonical paths: symbolic links match, but a different hardlink name still fails the pin.
+A program named by a path inside the project root the caller resolves is the project's
 choice, not a search-path hijack. Relative programs are checked in every working directory
 the shell classifier considers possible: a failed or conditional `cd` keeps the earlier
 directory, and a subshell restores it when it closes. Every possible path must either
-belong to that directory's project or meet the pin. An unknown directory cannot exempt
+belong to that directory's project or meet the pin. The classifier does not predict which
+conditional branch runs: a command can be refused if any possible directory violates its
+pin, even when it would execute only in another one. An unknown directory cannot exempt
 a pinned relative program; it needs review. Separate command strings in a tool call each start
-in the call's working directory.
+in the call's working directory. Known shell variables are expanded once before
+checking their program names; a name still dependent on an unknown variable, command
+substitution or filename glob needs review instead of being treated as an unpinned name.
+Project containment uses the caller's case sensitivity and preserves directory boundaries.
 
 On Windows the snapshot also records `PATHEXT`; a bare program name resolves as written, then with each recorded extension in order (default `.com`, `.exe`, `.bat`, `.cmd`).
 
@@ -2196,10 +2205,22 @@ where the project is the git root that `${project}` names (§3.2). A repository 
 you did not write, so by itself its policy can only make yours stricter. Its allow rules
 apply only after you trust that exact file with `openmoat trust` (ADR-022).
 
-A linked worktree without its own policy follows its `.git` file and `commondir` to the
-main checkout's policy; trust remains bound to that checkout's canonical root. Cyclic
-worktree metadata is an error: `guard` denies with `kernel-error` instead of following
-the cycle or dropping the repository's rules.
+A linked worktree inherits a main checkout's policy only after its `.git`, `commondir`
+and reverse `gitdir` pointer identify that same worktree under the common repository's
+`worktrees` directory. Metadata that is missing where required, malformed, oversized
+(over Git's 1 MiB gitfile limit), non-regular or inconsistent fails closed with
+`kernel-error`; it is never treated as the absence of repository policy. Relative
+pointers and a symlink spelling of the same checkout remain supported.
+
+A submodule or separate Git directory without linked-worktree metadata has no inferred
+main checkout. Neither does a bare repository. For a common `.git` directory, the CLI
+uses Git from the recorded environment snapshot to read the common configuration and
+its includes, plus `config.worktree` when enabled. The existing read-only Git runner
+bounds output and the total deadline; an unavailable Git or failed query is an error.
+No policy is inferred from an arbitrary parent of a bare or separate Git directory.
+
+`openmoat trust --revoke` inside a linked worktree removes trust for both its own root
+and every validated main root, even when either policy has been removed or is malformed.
 
 ```yaml
 version: 1

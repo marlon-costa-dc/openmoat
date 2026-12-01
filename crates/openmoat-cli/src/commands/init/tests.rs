@@ -104,3 +104,51 @@ fn the_declared_control_plane_may_re_pin_over_drift() {
         );
     }
 }
+
+#[test]
+fn the_environment_report_agrees_with_the_snapshot_that_may_be_written() {
+    use crate::environment::Snapshot;
+    use crate::render::Deferred;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::at(dir.path().join("state"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    let recorded = Snapshot::capture();
+    recorded.save(&home.environment_path()).unwrap();
+    let mut next = recorded.clone();
+    next.path.push(dir.path().join("next"));
+    for (unattended, trusted, changed) in [
+        (true, false, false),
+        (true, true, true),
+        (false, false, true),
+    ] {
+        assert_eq!(
+            super::state::environment_changed(&home, Some(&next), unattended, trusted),
+            changed
+        );
+    }
+    assert!(!super::state::environment_changed(&home, None, false, true));
+    for dry_run in [true, false] {
+        super::state::state(
+            &home,
+            dry_run,
+            true,
+            false,
+            Some(&next),
+            &mut Deferred::quiet(),
+        )
+        .unwrap();
+        assert_eq!(Snapshot::load(&home.environment_path()).unwrap(), recorded);
+    }
+    super::state::state(
+        &home,
+        false,
+        true,
+        true,
+        Some(&next),
+        &mut Deferred::quiet(),
+    )
+    .unwrap();
+    assert_eq!(Snapshot::load(&home.environment_path()).unwrap(), next);
+    assert!(!super::state::environment_changed(&home, Some(&next), true, true));
+}

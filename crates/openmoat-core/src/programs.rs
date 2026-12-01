@@ -179,11 +179,22 @@ pub(crate) fn decisions(
     let mut decisions = Vec::new();
     for command in commands {
         for invocation in shell::programs::in_command(command, &shell) {
+            if invocation.unresolved {
+                decisions.push(Decision::single(
+                    Verdict::Review,
+                    crate::rule_id::UNPARSEABLE,
+                    format!(
+                        "cannot resolve dynamically expanded program `{}`",
+                        invocation.word
+                    ),
+                ));
+                continue;
+            }
             for cwd in &invocation.dirs {
                 if let Some(decision) = in_directory(
                     &invocation.word,
                     cwd.as_deref(),
-                    &ctx.home,
+                    ctx,
                     policy_pins,
                     resolver,
                     projects,
@@ -201,28 +212,30 @@ pub(crate) fn decisions(
 fn in_directory(
     written: &str,
     cwd: Option<&str>,
-    home: &str,
+    ctx: &EvalContext,
     policy_pins: &BTreeMap<String, Vec<String>>,
     resolver: &dyn ProgramResolver,
     projects: &dyn ProjectResolver,
 ) -> Option<Decision> {
     let name = basename(written);
-    if !policy_pins.get(name).is_some_and(|pins| !pins.is_empty())
-        && resolver.pinned(name).is_none()
-    {
+    if policy_pins.get(name).is_none_or(Vec::is_empty) && resolver.pinned(name).is_none() {
         return None;
     }
     if !written.contains(['/', '\\']) {
         return check(written, policy_pins, resolver);
     }
-    let Some(program) = paths::resolve(written, home, None, cwd) else {
+    let Some(program) = paths::resolve(written, &ctx.home, None, cwd) else {
         return Some(Decision::single(
             Verdict::Review,
             crate::rule_id::UNPARSEABLE,
             format!("cannot resolve program `{written}` in an unknown working directory"),
         ));
     };
-    let under = |root: &str| program == root || program.starts_with(&format!("{root}/"));
+    let under = |root: &str| {
+        let pattern = format!("{}/**", globset::escape(root.trim_end_matches('/')));
+        crate::pattern::GlobPattern::compile(&pattern, ctx.case_insensitive_paths)
+            .is_ok_and(|pattern| pattern.is_match(&program))
+    };
     if cwd
         .and_then(|dir| projects.root_of(dir))
         .as_deref()

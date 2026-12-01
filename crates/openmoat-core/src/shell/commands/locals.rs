@@ -454,6 +454,9 @@ fn substitute(
         word.literal.iter_mut().for_each(shift);
         word.unquoted.iter_mut().for_each(shift);
         fields.iter_mut().for_each(shift);
+        // Expansion results are not expanded again, even when they contain
+        // a dollar sign. Field splitting and globs still use their own spans.
+        word.literal.push(pos..pos + value.len());
         if unquoted {
             fields.push(pos..pos + value.len());
         }

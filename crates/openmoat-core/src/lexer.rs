@@ -114,8 +114,8 @@ pub struct Word {
     /// True if an unquoted, unescaped `*`, `?` or `[` is part of the word: the
     /// shell replaces such a word with the file names it matches.
     pub glob: bool,
-    /// Byte ranges of `text` that came from single quotes or a backslash-escaped
-    /// `$` (`\$`): the shell does not expand a `$` there, so it names no variable.
+    /// Byte ranges of `text` from single quotes, a backslash-escaped `$` (`\$`)
+    /// or an already-expanded value: the shell does not expand a `$` there.
     pub literal: Vec<Range<usize>>,
     /// Byte ranges of `text` taken from unquoted, unescaped source: only there
     /// are `{`, `,` and `}` brace syntax (`brace.rs`).

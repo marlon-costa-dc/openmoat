@@ -1,5 +1,7 @@
 //! Program-resolution decisions for the engine.
 
+use std::collections::BTreeMap;
+
 use super::*;
 use crate::programs::{MapResolver, ProjectResolver};
 
@@ -173,5 +175,96 @@ fn wrapped_and_embedded_programs_still_meet_their_pins() {
         );
         assert_eq!(decision.verdict, Verdict::Deny, "{command}");
         assert_eq!(decision.rules, [crate::rule_id::EXECUTABLES], "{command}");
+    }
+}
+
+#[test]
+fn project_program_paths_follow_the_contexts_case_semantics() {
+    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
+    for case_insensitive_paths in [false, true] {
+        let context = EvalContext {
+            case_insensitive_paths,
+            ..ctx()
+        };
+        let compiled = CompiledPolicy::compile(&p, &context).unwrap();
+        for (command, inside) in [
+            ("/P/.venv/bin/python3", true),
+            ("/p-other/python3", false),
+        ] {
+            let decision = compiled.decide_with_projects(
+                &shell(command),
+                &MapResolver::default(),
+                &NoResolver,
+                &Projects,
+            );
+            let expected = if inside && case_insensitive_paths {
+                Verdict::Allow
+            } else {
+                Verdict::Deny
+            };
+            assert_eq!(decision.verdict, expected, "{command}");
+        }
+    }
+}
+
+#[test]
+fn known_program_variables_still_meet_their_pins() {
+    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  git: ['/usr/bin/git']\n");
+    let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
+    let resolver = MapResolver {
+        resolved: BTreeMap::from([("git".to_owned(), "/tmp/planted/git".to_owned())]),
+        pins: BTreeMap::new(),
+    };
+    for command in ["CMD=git; $CMD status", "cmd=git; \"$cmd\" status"] {
+        let decision =
+            compiled.decide_with_projects(&shell(command), &resolver, &NoResolver, &Projects);
+        assert_eq!(decision.verdict, Verdict::Deny, "{command}");
+        assert_eq!(decision.rules, [crate::rule_id::EXECUTABLES], "{command}");
+    }
+}
+
+#[test]
+fn a_runtime_program_name_cannot_hide_an_executable_pin() {
+    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  git: ['/usr/bin/git']\n");
+    let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
+    for command in [
+        "$CMD status",
+        "\"$CMD\" status",
+        "$(printf git) status",
+        "`printf git` status",
+        "CMD=$(printf git); $CMD status",
+        "g?t status",
+        "sh -c '$CMD status'",
+        "env \"$CMD\" status",
+    ] {
+        let decision = compiled.decide_with_projects(
+            &shell(command),
+            &MapResolver::default(),
+            &NoResolver,
+            &Projects,
+        );
+        assert_eq!(decision.verdict, Verdict::Review, "{command}: {decision:?}");
+    }
+}
+
+#[test]
+fn literal_program_words_and_single_expansion_stay_literal() {
+    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  git: ['/usr/bin/git']\n");
+    let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
+    for command in [
+        "'$CMD' status",
+        "\\$CMD status",
+        "cmd='$CMD'; \"$cmd\" status",
+        "cmd='$(printf git)'; \"$cmd\" status",
+        "cmd='`printf git`'; \"$cmd\" status",
+        "[ -n text ]",
+    ] {
+        let decision = compiled.decide_with_projects(
+            &shell(command),
+            &MapResolver::default(),
+            &NoResolver,
+            &Projects,
+        );
+        assert_eq!(decision.verdict, Verdict::Allow, "{command}: {decision:?}");
     }
 }
