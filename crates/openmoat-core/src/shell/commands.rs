@@ -374,20 +374,7 @@ fn classify_as_written(
         let runs_from_stdin = run.reads_stdin && run.code.is_empty();
         super::executes::shell_files(run.script, runs_from_stdin, &cmd.reads, ctx, sink);
         for code in run.code.into_iter().chain(stdin_code) {
-            let previous = sink.find_replacements;
-            sink.find_replacements &= code.contains("{}");
-            let marked = if sink.find_replacements {
-                // Find inserts file names before the shell parses this code.
-                sink.skip(ClassifyError::UnknownValue(code.to_owned()));
-                sink.push(AtomicAction::Shell {
-                    argv: vec![program.to_owned(), "@stdin".to_owned()],
-                })
-            } else {
-                Ok(())
-            };
-            let classified = marked.and_then(|()| classify_into(code, ctx, sink, depth + 1));
-            sink.find_replacements = previous;
-            classified?;
+            pipelines::classify_shell_code(code, program, ctx, sink, depth)?;
         }
         if let Some(script) = run.script {
             sink.read(ctx, script)?;

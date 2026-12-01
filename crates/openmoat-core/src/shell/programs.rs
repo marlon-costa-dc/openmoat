@@ -20,7 +20,7 @@ pub(super) fn note(
     ctx: &ShellContext<'_>,
     sink: &mut Sink,
 ) -> Result<(), ClassifyError> {
-    let replaced = sink.find_replacements && word.text.contains("{}");
+    let replaced = sink.find_scope.expands(&word.text);
     if replaced {
         sink.skip(ClassifyError::UnknownValue(word.text.clone()));
     }

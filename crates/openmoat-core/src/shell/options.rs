@@ -15,6 +15,20 @@ use crate::lexer::Word;
 /// `find` actions whose arguments, up to `;` or `+`, are a command to run.
 const FIND_EXEC: &[&str] = &["-exec", "-execdir", "-ok", "-okdir"];
 
+/// Whether find supplies matched names to the command currently being classified.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FindScope {
+    #[default]
+    Outside,
+    Child,
+}
+
+impl FindScope {
+    pub(super) fn expands(self, word: &str) -> bool {
+        self == Self::Child && word.contains("{}")
+    }
+}
+
 /// The child argv up to find's terminator. Its words belong to the child,
 /// not to find's search paths; both classification passes use these bounds.
 fn find_command_end(argv: &[String], start: usize) -> usize {
@@ -93,9 +107,9 @@ pub(super) fn classify(
                 } else {
                     *ctx
                 };
-                let previous = std::mem::replace(&mut sink.find_replacements, true);
+                let previous = std::mem::replace(&mut sink.find_scope, FindScope::Child);
                 let classified = classify_wrapped(&argv[i..end], source, &here, sink, depth);
-                sink.find_replacements = previous;
+                sink.find_scope = previous;
                 classified?;
             }
             i = end + 1;

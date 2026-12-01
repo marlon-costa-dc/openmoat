@@ -292,7 +292,7 @@ pub(crate) struct Sink {
     /// Program words with every directory the classifier may run them in.
     programs: Vec<programs::Invocation>,
     /// The current child command receives `find`'s matched paths in place of `{}`.
-    find_replacements: bool,
+    find_scope: options::FindScope,
     /// Commands that publish commits (`push.rs`).
     pushes: Vec<push::Push>,
     /// Files the command runs as code (`executes.rs`), each with whether its
@@ -392,7 +392,7 @@ impl Sink {
 
     /// Every path `word` may name, or none when one of them is not known (skipped).
     fn paths(&mut self, ctx: &ShellContext<'_>, word: &str) -> Vec<String> {
-        if self.find_replacements && word.contains("{}") {
+        if self.find_scope.expands(word) {
             // A whole match is supplied by find, not a file literally named `{}`.
             // A composed path still has an unknown value, even when absolute.
             if word == "{}" {
@@ -462,7 +462,7 @@ impl Sink {
     pub(crate) fn execute(&mut self, ctx: &ShellContext<'_>, word: &str) {
         if word.is_empty()
             || word.contains(['$', '`'])
-            || (self.find_replacements && word.contains("{}"))
+            || self.find_scope.expands(word)
             || self.executed.len() >= MAX_ATOMS
         {
             return;
