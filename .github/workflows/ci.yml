@@ -76,6 +76,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Test native core units
+        run: cargo test -p openmoat-core --lib --locked
       - name: Generate native threat coverage
         env:
           OPENMOAT_TEST_UPDATE_COVERAGE: "1"

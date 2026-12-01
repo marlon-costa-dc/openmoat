@@ -465,14 +465,7 @@ impl Sink {
                 && word.contains(['$', '`'])
                 && self.dollar_words.iter().any(|value| value.contains(word)))
         {
-            // The matched script cannot be checked against session writes by a
-            // made-up literal path. This is code the command line cannot show.
-            self.skip(ClassifyError::UnknownValue(word.to_owned()));
-            if let Err(full) = self.push(AtomicAction::Shell {
-                argv: vec!["@opaque-code".to_owned(), "find".to_owned()],
-            }) {
-                self.skip(full);
-            }
+            self.opaque_find_code(ClassifyError::UnknownValue(word.to_owned()));
             return;
         }
         if word.is_empty() || word.contains(['$', '`']) || self.executed.len() >= MAX_ATOMS {
@@ -480,14 +473,30 @@ impl Sink {
         }
         let glob =
             word.contains(['*', '?', '[']) && self.glob_words.iter().any(|w| w.ends_with(word));
-        let Ok(paths) = ctx.paths(word) else {
-            return;
+        let paths = match ctx.paths(word) {
+            Ok(paths) => paths,
+            Err(error) => {
+                if self.find_scope != options::FindScope::Outside {
+                    self.opaque_find_code(error);
+                }
+                return;
+            }
         };
         for path in paths.into_iter().chain(ctx.traversals(word)) {
             let entry = (path, glob);
             if !self.executed.contains(&entry) {
                 self.executed.push(entry);
             }
+        }
+    }
+
+    /// A script whose identity find chooses cannot be compared with session writes.
+    fn opaque_find_code(&mut self, error: ClassifyError) {
+        self.skip(error);
+        if let Err(full) = self.push(AtomicAction::Shell {
+            argv: vec!["@opaque-code".to_owned(), "find".to_owned()],
+        }) {
+            self.skip(full);
         }
     }
 

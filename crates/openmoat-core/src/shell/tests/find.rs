@@ -92,6 +92,7 @@ fn find_selected_scripts_are_opaque_without_inventing_executed_paths() {
         "find . -exec sh {} \\;",
         "find . -exec python3 {} \\;",
         "find . -execdir sh {} \\;",
+        "find /elsewhere -execdir sh local.sh \\;",
         "find . -exec env sh {} \\;",
         "find . -exec sh prefix{}suffix \\;",
         "find . -exec sh -c '. \"$1\"' sh {} \\;",
@@ -100,27 +101,48 @@ fn find_selected_scripts_are_opaque_without_inventing_executed_paths() {
         let ParseOutcome::Unparseable { atoms, .. } = classify(command, &ctx()) else {
             panic!("the matched script is not a known file: {command}");
         };
-        assert!(has_shell(&atoms, "@opaque-code find"), "{command}: {atoms:?}");
+        assert!(
+            has_shell(&atoms, "@opaque-code find"),
+            "{command}: {atoms:?}"
+        );
         assert!(!has_read(&atoms, "/p/{}"), "{command}: {atoms:?}");
         assert!(crate::shell::executes::executed(command, &ctx()).is_empty());
     }
+    let command = "find /elsewhere -execdir sh local.sh \\;";
+    let ParseOutcome::Unparseable { reason, .. } = classify(command, &ctx()) else {
+        panic!("the script's directory is not known");
+    };
+    assert!(reason.contains("directory that is not known"), "{reason}");
 }
 
 #[test]
 fn find_shell_arguments_do_not_hide_known_script_files() {
     for (command, path) in [
         ("find . -exec sh -c '. ./known.sh' sh {} \\;", "/p/known.sh"),
+        ("find /elsewhere -execdir sh /safe/known.sh \\;", "/safe/known.sh"),
         ("find . -exec sh -c '. ./\\{\\}' \\;", "/p/{}"),
     ] {
         let atoms = parsed(command);
-        assert!(!has_shell(&atoms, "@opaque-code find"), "{command}: {atoms:?}");
+        assert!(
+            !has_shell(&atoms, "@opaque-code find"),
+            "{command}: {atoms:?}"
+        );
         assert!(has_read(&atoms, path), "{command}: {atoms:?}");
         assert!(crate::shell::executes::executed(command, &ctx()).contains(&(path.into(), false)));
     }
-    let command = "find . -exec sh {} \\; ; . ./after.sh";
-    let (atoms, _) = classify(command, &ctx()).into_parts();
-    assert!(has_read(&atoms, "/p/after.sh"), "{atoms:?}");
-    assert!(
-        crate::shell::executes::executed(command, &ctx()).contains(&("/p/after.sh".into(), false))
-    );
+    for command in [
+        "find . -exec sh {} \\; ; . ./after.sh",
+        "find /elsewhere -execdir sh local.sh \\; ; . ./after.sh",
+    ] {
+        let (atoms, _) = classify(command, &ctx()).into_parts();
+        assert!(has_read(&atoms, "/p/after.sh"), "{atoms:?}");
+        assert!(
+            crate::shell::executes::executed(command, &ctx()).contains(&("/p/after.sh".into(), false))
+        );
+    }
+    let command = "cd \"$unknown\"; sh ./local.sh";
+    let ParseOutcome::Unparseable { atoms, .. } = classify(command, &ctx()) else {
+        panic!("the script's directory is not known");
+    };
+    assert!(!has_shell(&atoms, "@opaque-code find"), "{atoms:?}");
 }

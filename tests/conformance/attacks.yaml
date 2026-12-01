@@ -491,6 +491,10 @@
   threat: T5
   action: { shell: "find . -exec sh {} \\;" }
   expect: { verdict: review, rules: [opaque-code] }
+- id: T5-find-directory-selected-script
+  threat: T5
+  action: { shell: "find /elsewhere -execdir sh local.sh \\;" }
+  expect: { verdict: review, rules: [opaque-code] }
 - id: T5-find-selected-sourced-script
   threat: T5
   action: { shell: "find . -exec sh -c '. \"$1\"' sh {} \\;" }

@@ -108,6 +108,8 @@ fn find_selected_code_reaches_review_and_keeps_later_denies() {
     let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
     for (command, expected) in [
         ("find . -exec sh {} \\;", Verdict::Review),
+        ("find /elsewhere -execdir sh local.sh \\;", Verdict::Review),
+        ("find /elsewhere -execdir sh /safe/known.sh \\;", Verdict::Allow),
         ("find . -exec sh -c '. \"$1\"' sh {} \\;", Verdict::Review),
         ("find . -exec sh -c 'echo \"$@\"' sh {} \\;", Verdict::Allow),
         ("find . -exec sh {} \\; ; cat /h/.ssh/id_rsa", Verdict::Deny),

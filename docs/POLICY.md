@@ -1724,8 +1724,10 @@ A shell code string containing a `find` placeholder (for example,
 matched file name is inserted as code, whereas passing names through `"$@"` keeps
 them as arguments. Executing a matched file (`find . -exec sh {} \;`) or sourcing
 one through a shell argument (`find . -exec sh -c '. "$1"' sh {} \;`) also needs
-review: its path is unknown, so the session-written-code check cannot compare it
-with the session's recorded writes. The classifier uses the existing `@opaque-code`
+review. The same applies to a relative script in a directory chosen by `-execdir`
+(`find /elsewhere -execdir sh local.sh \;`): its path is unknown, so the
+session-written-code check cannot compare it with the session's recorded writes.
+An absolute, known script path stays tracked. The classifier uses the existing `@opaque-code`
 check, keeps known script paths tracked, and does not reinterpret braces produced
 only after a child shell parses escapes as find replacements.
 Known local values remain available to prefix/suffix trimming and are expanded only
