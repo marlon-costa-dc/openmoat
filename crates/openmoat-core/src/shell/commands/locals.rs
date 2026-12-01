@@ -115,13 +115,7 @@ pub(super) fn assignment_value(word: &Word, home: &str) -> Option<String> {
         return None;
     }
     let start = name.len() + 1;
-    let value = literal_value(value, start, word, home)?;
-    // Self-references stay unknown under the classifier's existing contract;
-    // never follow them or expand the resulting text a second time.
-    if !references(&value, name, &[], &[]).is_empty() {
-        return None;
-    }
-    Some(value)
+    literal_value(value, start, word, home)
 }
 
 /// `export X=v`, `readonly X=v`, `local x=v`: the shell variables they set, as
@@ -460,9 +454,18 @@ fn substitute(
         word.literal.iter_mut().for_each(shift);
         word.unquoted.iter_mut().for_each(shift);
         fields.iter_mut().for_each(shift);
-        // Expansion results are not expanded again, even when they contain
-        // a dollar sign. Field splitting and globs still use their own spans.
-        word.literal.push(pos..pos + value.len());
+        // Keep the existing unknown-path treatment of a remaining own-name
+        // dollar. Other expansion output stays literal and is never expanded again.
+        let mut literal_start = 0;
+        for (at, _) in references(value, name, &[], &[]) {
+            if literal_start < at {
+                word.literal.push(pos + literal_start..pos + at);
+            }
+            literal_start = at + 1;
+        }
+        if literal_start < value.len() {
+            word.literal.push(pos + literal_start..pos + value.len());
+        }
         if unquoted {
             fields.push(pos..pos + value.len());
         }

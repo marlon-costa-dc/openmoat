@@ -1715,6 +1715,18 @@ non-assignment word is its program even when that name begins with `-`.
 `find -execdir` and `-okdir` choose their child directory from the search results; the
 classifier keeps it unknown, so a pinned relative program needs review. `-exec` and
 `-ok` keep the caller's directory, and absolute programs still meet their pins normally.
+The `{}` operand supplied by `find` is a matched path, not a literal file in the caller's
+project. Other relative file operands still have an unknown directory under `-execdir`
+and `-okdir`; paths composed with `{}` stay unknown even when absolute. A program name
+containing `{}` is dynamic and needs review when executable pins may be present.
+A shell code string containing a `find` placeholder (for example,
+`find . -exec sh -c 'echo {}' \;`) also reaches the existing opaque-code check: a
+matched file name is inserted as code, whereas passing names through `"$@"` keeps
+them as arguments.
+Known local values remain available to prefix/suffix trimming and are expanded only
+once. If the result used as a path still contains a reference to its own name, the
+classifier retains its conservative unknown-path outcome; this does not describe
+an additional shell expansion. Literal text printed by `echo` or `printf` remains data.
 Every possible path must either belong to that directory's project or meet the pin.
 The classifier does not predict which
 conditional branch runs: a command can be refused if any possible directory violates its

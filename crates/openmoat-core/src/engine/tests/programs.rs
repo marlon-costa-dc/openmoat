@@ -1,5 +1,7 @@
 //! Program-resolution decisions for the engine.
 
+mod find;
+
 use std::collections::BTreeMap;
 
 use super::*;
@@ -346,50 +348,6 @@ fn env_directory_options_scope_relative_executables_to_the_child() {
         ("'~/.venv/bin/python3'", Verdict::Allow),
         ("env -C \"$TARGET\" .venv/bin/python3", Verdict::Review),
         ("env -C \"$TARGET\" env .venv/bin/python3", Verdict::Review),
-    ] {
-        let decision = compiled.decide_with_projects(
-            &shell(command),
-            &MapResolver::default(),
-            &NoResolver,
-            &Projects,
-        );
-        assert_eq!(decision.verdict, expected, "{command}: {decision:?}");
-    }
-}
-
-#[test]
-fn find_directory_launchers_cannot_exempt_a_relative_program() {
-    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
-    let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
-    for (command, expected) in [
-        (
-            "find /elsewhere -execdir .venv/bin/python3 --version \\;",
-            Verdict::Review,
-        ),
-        (
-            "find /elsewhere -okdir .venv/bin/python3 --version \\;",
-            Verdict::Review,
-        ),
-        (
-            "find /elsewhere -execdir env .venv/bin/python3 --version \\;",
-            Verdict::Review,
-        ),
-        (
-            "find /elsewhere -exec .venv/bin/python3 --version \\;",
-            Verdict::Allow,
-        ),
-        (
-            "find /elsewhere -ok .venv/bin/python3 --version \\;",
-            Verdict::Allow,
-        ),
-        (
-            "find /elsewhere -execdir /usr/bin/python3 --version \\;",
-            Verdict::Allow,
-        ),
-        (
-            "find /elsewhere -okdir /usr/bin/python3 --version \\;",
-            Verdict::Allow,
-        ),
     ] {
         let decision = compiled.decide_with_projects(
             &shell(command),

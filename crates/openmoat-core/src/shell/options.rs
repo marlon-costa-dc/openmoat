@@ -15,6 +15,33 @@ use crate::lexer::Word;
 /// `find` actions whose arguments, up to `;` or `+`, are a command to run.
 const FIND_EXEC: &[&str] = &["-exec", "-execdir", "-ok", "-okdir"];
 
+/// The child argv up to find's terminator. Its words belong to the child,
+/// not to find's search paths; both classification passes use these bounds.
+fn find_command_end(argv: &[String], start: usize) -> usize {
+    argv[start..]
+        .iter()
+        .position(|a| a == ";" || a == "+")
+        .map_or(argv.len(), |end| start + end)
+}
+
+pub(super) fn find_command_words(argv: &[String], program: &str) -> Vec<usize> {
+    if program != "find" {
+        return Vec::new();
+    }
+    let mut data = Vec::new();
+    let mut i = 1;
+    while let Some(arg) = argv.get(i) {
+        i += 1;
+        if FIND_EXEC.contains(&arg.as_str()) {
+            let end = find_command_end(argv, i);
+            let after = (end + 1).min(argv.len());
+            data.extend(i..after);
+            i = after;
+        }
+    }
+    data
+}
+
 /// `outer` holds the original expansion metadata of `argv`'s words, so
 /// `find -exec` retains unknown program names and the substitutions whose
 /// output a nested shell runs as code.
@@ -52,13 +79,9 @@ pub(super) fn classify(
     while let Some(arg) = argv.get(i) {
         i += 1;
         if program == "find" && FIND_EXEC.contains(&arg.as_str()) {
-            let rest = &argv[i..];
-            let end = rest
-                .iter()
-                .position(|a| a == ";" || a == "+")
-                .unwrap_or(rest.len());
-            if end > 0 {
-                let source = outer.get(i..i + end).unwrap_or_default();
+            let end = find_command_end(argv, i);
+            if end > i {
+                let source = outer.get(i..end).unwrap_or_default();
                 let unknown = [None];
                 let here = if matches!(arg.as_str(), "-execdir" | "-okdir") {
                     // Each match chooses the child directory. The pure core
@@ -70,9 +93,12 @@ pub(super) fn classify(
                 } else {
                     *ctx
                 };
-                classify_wrapped(&rest[..end], source, &here, sink, depth)?;
+                let previous = std::mem::replace(&mut sink.find_replacements, true);
+                let classified = classify_wrapped(&argv[i..end], source, &here, sink, depth);
+                sink.find_replacements = previous;
+                classified?;
             }
-            i += end + 1;
+            i = end + 1;
             continue;
         }
         if client.is_some() {

@@ -291,6 +291,8 @@ pub(crate) struct Sink {
     depth: u8,
     /// Program words with every directory the classifier may run them in.
     programs: Vec<programs::Invocation>,
+    /// The current child command receives `find`'s matched paths in place of `{}`.
+    find_replacements: bool,
     /// Commands that publish commits (`push.rs`).
     pushes: Vec<push::Push>,
     /// Files the command runs as code (`executes.rs`), each with whether its
@@ -390,6 +392,14 @@ impl Sink {
 
     /// Every path `word` may name, or none when one of them is not known (skipped).
     fn paths(&mut self, ctx: &ShellContext<'_>, word: &str) -> Vec<String> {
+        if self.find_replacements && word.contains("{}") {
+            // A whole match is supplied by find, not a file literally named `{}`.
+            // A composed path still has an unknown value, even when absolute.
+            if word == "{}" {
+                return Vec::new();
+            }
+            self.skip(ClassifyError::UnknownValue(word.to_owned()));
+        }
         // `cat $d/id_rsa`: the literal path is still checked, so a deny on it wins,
         // but the file the shell opens is not known
         if (paths::has_unexpanded_variable(word) || self.overrides_a_known_name(word))
@@ -450,7 +460,11 @@ impl Sink {
     /// ([`executes`]), in every directory it may run in. A word whose value is
     /// not known names no file; the classifier holds it for review or defers it already.
     pub(crate) fn execute(&mut self, ctx: &ShellContext<'_>, word: &str) {
-        if word.is_empty() || word.contains(['$', '`']) || self.executed.len() >= MAX_ATOMS {
+        if word.is_empty()
+            || word.contains(['$', '`'])
+            || (self.find_replacements && word.contains("{}"))
+            || self.executed.len() >= MAX_ATOMS
+        {
             return;
         }
         let glob =

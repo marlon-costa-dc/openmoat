@@ -328,6 +328,9 @@ fn classify_as_written(
     text_operands
         .data
         .extend(options::fd_pattern(&argv, program).or(options::grep_pattern(&argv, program)));
+    text_operands
+        .data
+        .extend(options::find_command_words(&argv, program));
     // the program `python3 -c CODE` or `perl -e CODE` runs is text, not a file
     // (`payload.rs` scans it below)
     text_operands
@@ -371,7 +374,20 @@ fn classify_as_written(
         let runs_from_stdin = run.reads_stdin && run.code.is_empty();
         super::executes::shell_files(run.script, runs_from_stdin, &cmd.reads, ctx, sink);
         for code in run.code.into_iter().chain(stdin_code) {
-            classify_into(code, ctx, sink, depth + 1)?;
+            let previous = sink.find_replacements;
+            sink.find_replacements &= code.contains("{}");
+            let marked = if sink.find_replacements {
+                // Find inserts file names before the shell parses this code.
+                sink.skip(ClassifyError::UnknownValue(code.to_owned()));
+                sink.push(AtomicAction::Shell {
+                    argv: vec![program.to_owned(), "@stdin".to_owned()],
+                })
+            } else {
+                Ok(())
+            };
+            let classified = marked.and_then(|()| classify_into(code, ctx, sink, depth + 1));
+            sink.find_replacements = previous;
+            classified?;
         }
         if let Some(script) = run.script {
             sink.read(ctx, script)?;

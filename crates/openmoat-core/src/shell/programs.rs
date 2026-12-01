@@ -20,6 +20,10 @@ pub(super) fn note(
     ctx: &ShellContext<'_>,
     sink: &mut Sink,
 ) -> Result<(), ClassifyError> {
+    let replaced = sink.find_replacements && word.text.contains("{}");
+    if replaced {
+        sink.skip(ClassifyError::UnknownValue(word.text.clone()));
+    }
     let invocation = Invocation {
         word: if word.literal_tilde() && word.text.contains(['/', '\\']) {
             format!("./{}", word.text)
@@ -27,7 +31,7 @@ pub(super) fn note(
             word.text.clone()
         },
         dirs: ctx.cwd.to_vec(),
-        unresolved: unresolved(word),
+        unresolved: replaced || unresolved(word),
     };
     if sink.programs.contains(&invocation) {
         return Ok(());
