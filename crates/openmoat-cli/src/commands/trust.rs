@@ -40,7 +40,7 @@ pub fn run(args: &TrustArgs) -> Result<Code> {
     let mut trust = Trust::load(&path)?;
     let mut out = Deferred::default();
     if args.revoke {
-        if trust.repos.remove(&repo::root_key(&root)?).is_none() {
+        if !revoke(&home, &mut trust, &root)? {
             writeln!(out, "{} is not trusted; nothing to revoke", root.display())?;
             out.finish()?;
             return Ok(Code::Ok);
@@ -89,6 +89,14 @@ pub fn run(args: &TrustArgs) -> Result<Code> {
     writeln!(out, "✔ lock re-pinned ({} files)", lock.entries.len())?;
     out.finish()?;
     Ok(Code::Ok)
+}
+
+fn revoke(home: &Home, trust: &mut Trust, root: &Path) -> Result<bool> {
+    let mut removed = false;
+    for root in repo::roots(home, root)? {
+        removed |= trust.repos.remove(&repo::root_key(&root)?).is_some();
+    }
+    Ok(removed)
 }
 
 /// What trusting `found` changes, for the person to read before answering:
@@ -232,5 +240,49 @@ mod tests {
             shown.contains("allow repo:deploy: shell: make ?yolped? *"),
             "{shown}"
         );
+    }
+
+    #[test]
+    fn revoke_in_a_worktree_removes_local_and_main_trust_without_parsing_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("state"));
+        let main = dir.path().join("main");
+        let linked = dir.path().join("linked");
+        let common = main.join(".git");
+        let admin = common.join("worktrees/linked");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::create_dir_all(common.join("objects")).unwrap();
+        std::fs::create_dir_all(common.join("refs")).unwrap();
+        std::fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(common.join("config"), "[core]\n bare = false\n").unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        std::fs::write(admin.join("gitdir"), linked.join(".git").to_str().unwrap()).unwrap();
+        std::fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.root()).unwrap();
+        crate::environment::Snapshot::capture()
+            .save(&home.environment_path())
+            .unwrap();
+        for policy in [None, Some("version: 1\ndeny: [\n")] {
+            for root in [&main, &linked] {
+                if let Some(text) = policy {
+                    std::fs::create_dir_all(root.join(".moat")).unwrap();
+                    std::fs::write(root.join(".moat/policy.yaml"), text).unwrap();
+                }
+            }
+            let mut records = Trust::default();
+            for root in [&main, &linked] {
+                records
+                    .repos
+                    .insert(repo::root_key(root).unwrap(), "digest".to_owned());
+            }
+            assert!(revoke(&home, &mut records, &linked).unwrap());
+            assert!(records.repos.is_empty());
+            assert!(!revoke(&home, &mut records, &linked).unwrap());
+        }
     }
 }

@@ -69,28 +69,39 @@ pub(super) fn targets(words: &[Word], ctx: &ShellContext<'_>) -> Vec<Option<Stri
         None if program == "cd" => vec![Some(ctx.home.to_owned())],
         // `cd -P` resolves links before `..`, so the directory is also kept
         // in the form with its `..` for the engine to follow (`paths::traversal`)
-        Some(word) if knowable(word) => ctx.paths(&word.text).map_or_else(
-            |_| vec![None],
-            |paths| {
-                let traversals = physical.then(|| ctx.traversals(&word.text));
-                paths
-                    .into_iter()
-                    .chain(traversals.into_iter().flatten())
-                    .map(Some)
-                    .collect()
-            },
-        ),
+        Some(word) if word.text != "-" && !word.text.starts_with('+') => {
+            directory(word, ctx, physical)
+        }
         _ => vec![None],
     }
 }
 
-/// A target whose text is the directory: no expansion, no glob, not `-` and
-/// not a `pushd +N` stack index.
-fn knowable(word: &Word) -> bool {
-    word.substitutions.is_empty()
-        && word.text != "-"
-        && !word.text.starts_with('+')
-        && !word.text.contains(['$', '`', '*', '?', '['])
+/// Resolve a directory word without a command's option or directory-stack
+/// syntax. env's chdir uses `-`, `-P`, `--` and `+name` as literal pathnames.
+pub(super) fn directory(
+    word: &Word,
+    ctx: &ShellContext<'_>,
+    physical: bool,
+) -> Vec<Option<String>> {
+    if !word.substitutions.is_empty() || word.text.contains(['$', '`', '*', '?', '[']) {
+        return vec![None];
+    }
+    let target = if word.literal_tilde() {
+        format!("./{}", word.text)
+    } else {
+        word.text.clone()
+    };
+    ctx.paths(&target).map_or_else(
+        |_| vec![None],
+        |paths| {
+            let traversals = physical.then(|| ctx.traversals(&target));
+            paths
+                .into_iter()
+                .chain(traversals.into_iter().flatten())
+                .map(Some)
+                .collect()
+        },
+    )
 }
 
 /// Whether `command`, run in a shell that stays open for later commands (an
@@ -198,6 +209,45 @@ mod tests {
         }
         let r = reads("cd src && cat main.rs");
         assert!(r.contains(&"/p/src/main.rs".to_owned()), "{r:?}");
+    }
+
+    #[test]
+    fn env_changes_only_its_childs_directory() {
+        for cmd in [
+            "env -C ~/.ssh cat id_rsa",
+            "env --chdir ~/.ssh env cat id_rsa",
+            "env -C /tmp -C ~/.ssh cat id_rsa",
+            "env -C /tmp -S '-C /Users/me/.ssh cat' id_rsa",
+            "env --split-string='-C /Users/me/.ssh cat' id_rsa",
+            "env -C ~/.ssh -S 'cat' id_rsa",
+        ] {
+            let r = reads(cmd);
+            assert!(
+                r.contains(&"/Users/me/.ssh/id_rsa".to_owned()),
+                "{cmd}: {r:?}"
+            );
+        }
+        for cmd in [
+            "env -C '~/.ssh' cat id_rsa",
+            "env --chdir=~/.ssh cat id_rsa",
+            "env -S '-C ~/.ssh cat' id_rsa",
+            "env -S '--chdir=~/.ssh cat' id_rsa",
+        ] {
+            let r = reads(cmd);
+            assert!(r.contains(&"/p/~/.ssh/id_rsa".to_owned()), "{cmd}: {r:?}");
+            assert!(
+                !r.contains(&"/Users/me/.ssh/id_rsa".to_owned()),
+                "{cmd}: {r:?}"
+            );
+        }
+        for target in ["-P", "--", "-", "+name"] {
+            let cmd = format!("env -C {target} cat id_rsa");
+            let r = reads(&cmd);
+            assert!(r.contains(&format!("/p/{target}/id_rsa")), "{cmd}: {r:?}");
+            assert!(!r.contains(&"/Users/me/id_rsa".to_owned()), "{cmd}: {r:?}");
+        }
+        let r = reads("env -C ~/.ssh true; cat id_rsa");
+        assert!(!r.contains(&"/Users/me/.ssh/id_rsa".to_owned()), "{r:?}");
     }
 
     #[test]

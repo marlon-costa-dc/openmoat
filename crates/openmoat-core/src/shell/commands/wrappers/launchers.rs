@@ -14,6 +14,7 @@
 //! itself is also classified as the start of a command line ([`runs`]): a
 //! spurious one only adds the atoms of the command that word starts.
 
+use crate::lexer::Word;
 use crate::shell::tables::SHELLS;
 use crate::shell::tokens::basename;
 
@@ -209,18 +210,23 @@ pub(super) fn takes_value(program: &str) -> bool {
 
 /// The command lines `argv` runs besides the one read like a wrapper's, which
 /// starts at `wrapped` (its index in `argv`, when there is one).
-pub(super) fn runs(argv: &[String], program: &str, wrapped: Option<usize>) -> Vec<Vec<String>> {
+pub(super) fn runs(
+    argv: &[String],
+    words: &[Word],
+    program: &str,
+    wrapped: Option<usize>,
+) -> Vec<Vec<Word>> {
     let mut found = match program {
-        "gdb" => gdb(argv).into_iter().collect(),
-        "start-stop-daemon" => start_stop_daemon(argv),
-        "launchctl" => submit(argv),
+        "gdb" => gdb(argv, words).into_iter().collect(),
+        "start-stop-daemon" => start_stop_daemon(argv, words),
+        "launchctl" => submit(argv, words),
         _ => Vec::new(),
     };
     let launcher = options(program).is_some() || !found.is_empty();
     if launcher {
         for start in 1..argv.len() {
             if Some(start) != wrapped && starts_command(&argv[start]) {
-                found.push(argv[start..].to_vec());
+                found.push(words[start..].to_vec());
             }
         }
     }
@@ -234,28 +240,29 @@ fn starts_command(word: &str) -> bool {
 }
 
 /// `gdb [OPTION]… --args PROGRAM ARG…` runs `PROGRAM ARG…`.
-fn gdb(argv: &[String]) -> Option<Vec<String>> {
+fn gdb(argv: &[String], words: &[Word]) -> Option<Vec<Word>> {
     let at = argv.iter().position(|a| a == "--args" || a == "-args")?;
-    let rest = argv.get(at + 1..)?;
+    let rest = words.get(at + 1..)?;
     (!rest.is_empty()).then(|| rest.to_vec())
 }
 
 /// `start-stop-daemon --start --exec PROGRAM -- ARG…` runs `PROGRAM ARG…`, as
 /// does `--startas PROGRAM`; each one named is a command line of its own.
-fn start_stop_daemon(argv: &[String]) -> Vec<Vec<String>> {
+fn start_stop_daemon(argv: &[String], words: &[Word]) -> Vec<Vec<Word>> {
     let end = argv.iter().position(|a| a == "--");
     let options = &argv[1..end.unwrap_or(argv.len())];
-    let after_end = end.map_or(&[][..], |end| &argv[end + 1..]);
+    let option_words = &words[1..end.unwrap_or(words.len())];
+    let after_end = end.map_or(&[][..], |end| &words[end + 1..]);
     let mut found = Vec::new();
     for (i, arg) in options.iter().enumerate() {
         for (short, long) in DAEMON_PROGRAMS {
             let value = if arg == short || arg == long {
-                options.get(i + 1).cloned()
+                option_words.get(i + 1).cloned()
             } else {
                 arg.strip_prefix(long)
                     .and_then(|rest| rest.strip_prefix('='))
                     .or_else(|| arg.strip_prefix(short).filter(|r| !r.is_empty()))
-                    .map(str::to_owned)
+                    .map(|value| suffix(&option_words[i], arg.len() - value.len()))
             };
             if let Some(program) = value {
                 found.push(
@@ -272,7 +279,7 @@ fn start_stop_daemon(argv: &[String]) -> Vec<Vec<String>> {
 /// `launchctl submit -l LABEL [-p PROGRAM] [-o FILE] [-e FILE] -- COMMAND…`
 /// runs `COMMAND…`, and with `-p` the program it names under the command's
 /// arguments.
-fn submit(argv: &[String]) -> Vec<Vec<String>> {
+fn submit(argv: &[String], words: &[Word]) -> Vec<Vec<Word>> {
     if argv.get(1).map(String::as_str) != Some("submit") {
         return Vec::new();
     }
@@ -288,13 +295,13 @@ fn submit(argv: &[String]) -> Vec<Vec<String>> {
         }
         if SUBMIT_VALUES.contains(&arg.as_str()) {
             if arg == "-p" {
-                program = argv.get(i + 1).cloned();
+                program = words.get(i + 1).cloned();
             }
             i += 1;
         }
         i += 1;
     }
-    let command = argv.get(i..).unwrap_or_default();
+    let command = words.get(i..).unwrap_or_default();
     if command.is_empty() {
         return Vec::new();
     }
@@ -309,15 +316,50 @@ fn submit(argv: &[String]) -> Vec<Vec<String>> {
     found
 }
 
+/// A program attached to an option keeps its quoting and expansion spans.
+pub(super) fn suffix(word: &Word, start: usize) -> Word {
+    let within = |spans: &[std::ops::Range<usize>]| {
+        spans
+            .iter()
+            .filter(|span| span.end > start)
+            .map(|span| span.start.saturating_sub(start)..span.end - start)
+            .collect::<Vec<_>>()
+    };
+    let mut literal = within(&word.literal);
+    // Removing an option prefix does not make its value eligible for shell
+    // tilde expansion (`--exec=~/bin/tool`, `-C~/work`).
+    if start > 0 && word.text[start..].starts_with('~') {
+        literal.push(0..1);
+    }
+    Word {
+        text: word.text[start..].to_owned(),
+        literal,
+        unquoted: within(&word.unquoted),
+        ..word.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::runs;
+    use super::{Word, runs};
 
     fn of(line: &str, wrapped: Option<usize>) -> Vec<String> {
         let argv: Vec<String> = line.split(' ').map(str::to_owned).collect();
-        runs(&argv, &argv[0], wrapped)
+        let words: Vec<Word> = argv
             .iter()
-            .map(|run| run.join(" "))
+            .map(|text| Word {
+                text: text.clone(),
+                ..Word::default()
+            })
+            .collect();
+        runs(&argv, &words, &argv[0], wrapped)
+            .iter()
+            .map(|run| {
+                run.iter()
+                    .map(|word| word.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
             .collect()
     }
 

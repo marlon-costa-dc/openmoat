@@ -8,6 +8,32 @@ view at the end of the file.
 
 ## [Unreleased]
 
+### Fixed
+- Keep self-referencing shell locals unknown without re-expansion, and preserve ordinary policy decisions when both policy and resolver have no executable pins ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- Snapshot change reports include `PATHEXT` and only report an environment update when the caller may write it; capture time alone does not change the plan ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- Revoking trust from a linked worktree removes both its local and validated main-root records without parsing either policy ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+
+### Security
+- Hold for review code formed from `find` matches and scripts selected by `find`, including scripts sourced through shell arguments; keep matched names passed as data to `echo "$@"` benign. Correct the legacy benign fixture by preserving its unsafe command as an attack, following GNU findutils Security Considerations §11.2.1 ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- The guard and MCP resolver use the snapshot's actual executable-pin inventory; an empty inventory does not add pin reviews, while the locked binary's person-only aliases remain protected ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- `env -` ends option parsing, and shell tilde expansion is consumed before `env -C` or `-S`; empty word prefixes and quoted split strings keep literal tildes ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- `find -execdir` and `-okdir` cannot exempt a pinned relative executable using the caller's project; their child directory is unknown, while `-exec`, `-ok` and absolute program pins retain their behavior ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- `find` match placeholders retain their command atoms without inventing literal files; composed match paths and program names remain dynamic, and real relative file operands keep the child's unknown directory ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- Executable pins and relative file operands follow `env -C` / `--chdir` in the child, including nested wrappers and `-S`, while the parent shell retains its directory; unresolved targets require review ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- When executable pins may be present, unknown runtime program names need review, while literal words and known variables retain the shell's single expansion; project-path comparisons follow the context's case sensitivity ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- Worktree policy inheritance validates reciprocal Git metadata, reads bounded regular files and excludes bare or separate Git-directory parents; malformed metadata fails closed ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- Executable pins retain every possible working directory across conditional commands and restore it after subshells, so a program outside the project cannot gain the project's exemption from a `cd` that did not run there ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- Cyclic linked-worktree metadata is refused with `kernel-error` instead of exhausting the stack while locating repository policy ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+
+## [0.24.0-dc5] - 2026-11-24
+
+### Added
+- The anchored `init` records the PATH the control plane renders as the machine's snapshot in the same transaction that installs the policy and pins the lock, and its plan reports the snapshot as changed when it differs. A deploy heals a stale snapshot without a second command or a separate transaction ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+
+### Fixed
+- A program pin matches the file it names, not one spelling: a distribution's hardlink (`/usr/bin/git` and `/usr/sbin/git` are one inode) and a project's virtualenv link to the recorded interpreter pass, while a planted copy is still denied. A program named by an explicit path inside the directory the command runs in, or inside the project root, is the project's own choice and is not checked against a machine pin ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- A linked worktree with no `.moat/policy.yaml` of its own reads the main checkout's, so the repository's rules apply where its agents work ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+
 ## [0.24.0-dc4] - 2026-11-23
 
 ### Added
@@ -1406,9 +1432,10 @@ First beta and first release that is not a GitHub pre-release.
 - Windows: canonical slash-separated paths keep `C:/` and UNC roots.
 - Documentation restructured for the decide-only alpha (#94). New `docs/ROADMAP.md`, `docs/ARCHITECTURE.md`, `docs/THREAT_MODEL.md` and an ADR index (`docs/adr/README.md`). `docs/OVERVIEW.md`, `DESIGN.md`, `STRENGTH.md`, `PROGRESS.md`, `TECH_STACK.md` and `REPO_STRUCTURE.md` are retired; what was still true moved into the new documents. README: `git clone` install step, `CLAUDE_CONFIG_DIR`, examples checked against the default policy. SECURITY.md: supported versions (latest alpha only). `moat --help` says what the operating system does and does not enforce.
 
-[Unreleased]: https://github.com/crocodile-labs/openmoat/compare/v0.24.0...HEAD
+[Unreleased]: https://github.com/marlon-costa-dc/openmoat/compare/v0.24.0-dc5...HEAD
 [0.24.0-dc3]: https://github.com/marlon-costa-dc/openmoat/compare/v0.24.0-dc2...v0.24.0-dc3
 [0.24.0-dc4]: https://github.com/marlon-costa-dc/openmoat/compare/v0.24.0-dc3...v0.24.0-dc4
+[0.24.0-dc5]: https://github.com/marlon-costa-dc/openmoat/compare/v0.24.0-dc4...v0.24.0-dc5
 [0.24.0]: https://github.com/crocodile-labs/openmoat/compare/v0.23.1...v0.24.0
 [0.23.1]: https://github.com/crocodile-labs/openmoat/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/crocodile-labs/openmoat/compare/v0.22.1...v0.23.0

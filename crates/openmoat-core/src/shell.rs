@@ -73,6 +73,7 @@ mod make;
 mod operands;
 mod options;
 mod path_options;
+pub(crate) mod programs;
 pub(crate) mod push;
 pub(crate) mod replaced;
 mod sed;
@@ -288,6 +289,10 @@ pub(crate) struct Sink {
     locals: Vec<(String, u8, Option<Vec<String>>)>,
     /// The nesting depth of the simple command being classified.
     depth: u8,
+    /// Program words with every directory the classifier may run them in.
+    programs: Vec<programs::Invocation>,
+    /// The current child command receives `find`'s matched paths in place of `{}`.
+    find_scope: options::FindScope,
     /// Commands that publish commits (`push.rs`).
     pushes: Vec<push::Push>,
     /// Files the command runs as code (`executes.rs`), each with whether its
@@ -387,6 +392,14 @@ impl Sink {
 
     /// Every path `word` may name, or none when one of them is not known (skipped).
     fn paths(&mut self, ctx: &ShellContext<'_>, word: &str) -> Vec<String> {
+        if self.find_scope.expands(word) {
+            // A whole match is supplied by find, not a file literally named `{}`.
+            // A composed path still has an unknown value, even when absolute.
+            if word == "{}" {
+                return Vec::new();
+            }
+            self.skip(ClassifyError::UnknownValue(word.to_owned()));
+        }
         // `cat $d/id_rsa`: the literal path is still checked, so a deny on it wins,
         // but the file the shell opens is not known
         if (paths::has_unexpanded_variable(word) || self.overrides_a_known_name(word))
@@ -447,19 +460,43 @@ impl Sink {
     /// ([`executes`]), in every directory it may run in. A word whose value is
     /// not known names no file; the classifier holds it for review or defers it already.
     pub(crate) fn execute(&mut self, ctx: &ShellContext<'_>, word: &str) {
+        if self.find_scope.expands(word)
+            || (self.find_scope != options::FindScope::Outside
+                && word.contains(['$', '`'])
+                && self.dollar_words.iter().any(|value| value.contains(word)))
+        {
+            self.opaque_find_code(ClassifyError::UnknownValue(word.to_owned()));
+            return;
+        }
         if word.is_empty() || word.contains(['$', '`']) || self.executed.len() >= MAX_ATOMS {
             return;
         }
         let glob =
             word.contains(['*', '?', '[']) && self.glob_words.iter().any(|w| w.ends_with(word));
-        let Ok(paths) = ctx.paths(word) else {
-            return;
+        let paths = match ctx.paths(word) {
+            Ok(paths) => paths,
+            Err(error) => {
+                if self.find_scope != options::FindScope::Outside {
+                    self.opaque_find_code(error);
+                }
+                return;
+            }
         };
         for path in paths.into_iter().chain(ctx.traversals(word)) {
             let entry = (path, glob);
             if !self.executed.contains(&entry) {
                 self.executed.push(entry);
             }
+        }
+    }
+
+    /// A script whose identity find chooses cannot be compared with session writes.
+    fn opaque_find_code(&mut self, error: ClassifyError) {
+        self.skip(error);
+        if let Err(full) = self.push(AtomicAction::Shell {
+            argv: vec!["@opaque-code".to_owned(), "find".to_owned()],
+        }) {
+            self.skip(full);
         }
     }
 

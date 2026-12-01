@@ -80,3 +80,47 @@ fn inner_shell_expands_what_the_outer_one_escaped() {
         "GITHUB_TOKEN"
     ));
 }
+
+#[test]
+fn literal_self_named_values_remain_available_to_native_trimming() {
+    for command in [
+        "x='$x'; y=${x#?}; cat \"$y\"",
+        r#"x=\$x; y=${x#?}; cat "$y""#,
+        "export x='$x'; y=${x#?}; cat \"$y\"",
+        "readonly x='$x'; y=${x#?}; cat \"$y\"",
+        "for x in '$x'; do y=${x#?}; cat \"$y\"; done",
+    ] {
+        let atoms = parsed(command);
+        assert!(has_read(&atoms, "/p/x"), "{command}: {atoms:?}");
+    }
+}
+
+#[test]
+fn a_remaining_literal_self_named_path_keeps_the_conservative_outcome() {
+    for command in [
+        "x='$x'; cat \"$x\"",
+        "x='${x}'; cat \"$x\"",
+        "x='$x'; y=${x#z}; cat \"$y\"",
+        "for x in '$x'; do cat \"$x\"; done",
+    ] {
+        assert!(
+            matches!(classify(command, &ctx()), ParseOutcome::Unparseable { .. }),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn a_remaining_self_named_dollar_does_not_expand_other_output_again() {
+    let command = "x='$x:$y'; y=replacement; printf %s \"$x\" \"$y\"";
+    let atoms = parsed(command);
+    assert!(
+        has_shell(&atoms, "printf %s $x:$y replacement"),
+        "{atoms:?}"
+    );
+}
+
+#[test]
+fn literal_self_named_text_can_still_be_printed() {
+    assert!(has_shell(&parsed("x='$x'; echo \"$x\""), "echo $x"));
+}

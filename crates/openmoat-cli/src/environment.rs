@@ -135,6 +135,15 @@ impl Snapshot {
         let text = serde_json::to_string_pretty(self)? + "\n";
         write_private(path, text.as_bytes())
     }
+
+    /// Whether program resolution differs, ignoring capture time.
+    ///
+    /// Why: the plan compares the PATH the control plane renders with the one
+    /// the machine recorded; `captured_at_ms` alone never means a change.
+    #[must_use]
+    pub fn differs(&self, other: &Self) -> bool {
+        self.path != other.path || self.programs != other.programs || self.pathext != other.pathext
+    }
 }
 
 impl ProgramResolver for Snapshot {
@@ -144,6 +153,40 @@ impl ProgramResolver for Snapshot {
 
     fn pinned(&self, program: &str) -> Option<String> {
         self.programs.get(program).map(|p| path_string(p))
+    }
+
+    fn has_pins(&self) -> bool {
+        !self.programs.is_empty()
+    }
+
+    fn same_file(&self, a: &str, b: &str) -> bool {
+        same_file(a, b)
+    }
+}
+
+/// Whether two absolute spellings name the same file.
+///
+/// Why: a pin records one spelling, and the same file has several: a
+/// distribution hardlinks `git` under `/usr/bin` and `/usr/sbin`, and a
+/// project's virtualenv symlinks its interpreter to the recorded one. The
+/// guard should decide what file runs, not how it is spelled. A missing or
+/// unreadable path never matches, so a planted copy stays a deny.
+#[cfg(unix)]
+fn same_file(a: &str, b: &str) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
+    }
+}
+
+/// [`same_file`] where the platform has no device and inode: the canonical
+/// paths, which unify symbolic links but not hardlinks.
+#[cfg(not(unix))]
+fn same_file(a: &str, b: &str) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
     }
 }
 
@@ -163,6 +206,14 @@ impl ProgramResolver for WithOwnBinary<'_> {
 
     fn pinned(&self, program: &str) -> Option<String> {
         self.snapshot.pinned(program)
+    }
+
+    fn has_pins(&self) -> bool {
+        self.snapshot.has_pins()
+    }
+
+    fn same_file(&self, a: &str, b: &str) -> bool {
+        self.snapshot.same_file(a, b)
     }
 
     fn local_bin(&self, dirs: &[String], name: &str) -> bool {
@@ -286,6 +337,86 @@ fn is_executable(path: &Path) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn own_binary_preserves_pin_inventory_and_alias_protection() {
+        use openmoat_core::{Action, CompiledPolicy, EvalContext, NoResolver, Policy, Verdict};
+
+        let ctx = EvalContext {
+            home: "/h".into(),
+            project: None,
+            real_home: None,
+            real_project: None,
+            moved_dirs: Vec::new(),
+            cwd: "/p".into(),
+            case_insensitive_paths: false,
+        };
+        let policy = Policy::parse(
+            "version: 1\ndefaults: defer\ndeny:\n  - id: kernel-self\n    shell: ['openmoat allow*']\n",
+        )
+        .unwrap();
+        let compiled = CompiledPolicy::compile(&policy, &ctx).unwrap();
+        let mut snapshot = Snapshot {
+            version: SNAPSHOT_VERSION,
+            captured_at_ms: 0,
+            path: Vec::new(),
+            programs: BTreeMap::new(),
+            pathext: Vec::new(),
+        };
+        let shell = |command: &str| Action::Shell {
+            command: command.to_owned(),
+        };
+        let wrapped = WithOwnBinary {
+            snapshot: &snapshot,
+            binary: "/opt/bin/kernel",
+        };
+        assert!(!wrapped.has_pins());
+        let dynamic = shell("\"$CMD\" --version");
+        assert_eq!(
+            compiled
+                .decide_with(&dynamic, &wrapped, &NoResolver)
+                .verdict,
+            Verdict::Defer
+        );
+        let own = compiled.decide_with(
+            &shell("/opt/bin/kernel allow --last"),
+            &wrapped,
+            &NoResolver,
+        );
+        assert_eq!(own.verdict, Verdict::Deny, "{own:?}");
+        assert!(own.rules.contains(&"kernel-self".to_owned()));
+
+        let pinned =
+            Policy::parse("version: 1\ndefaults: defer\nexecutables:\n  git: ['/usr/bin/git']\n")
+                .unwrap();
+        let pinned = CompiledPolicy::compile(&pinned, &ctx).unwrap();
+        assert_eq!(
+            pinned.decide_with(&dynamic, &wrapped, &NoResolver).verdict,
+            Verdict::Review
+        );
+        for name in ["openmoat", "moat"] {
+            snapshot.programs =
+                BTreeMap::from([(name.to_owned(), PathBuf::from(format!("/safe/{name}")))]);
+            let wrapped = WithOwnBinary {
+                snapshot: &snapshot,
+                binary: "/opt/bin/kernel",
+            };
+            assert!(wrapped.has_pins());
+            assert_eq!(
+                compiled
+                    .decide_with(&dynamic, &wrapped, &NoResolver)
+                    .verdict,
+                Verdict::Review
+            );
+            let changed = compiled.decide_with(
+                &shell(&format!("/tmp/{name} --version")),
+                &wrapped,
+                &NoResolver,
+            );
+            assert_eq!(changed.verdict, Verdict::Deny, "{name}: {changed:?}");
+            assert!(changed.rules.contains(&"executables".to_owned()));
+        }
+    }
+
     #[cfg(unix)]
     fn executable(dir: &Path, name: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -394,6 +525,22 @@ mod tests {
             old.pathext.is_empty(),
             "snapshots without pathext still load"
         );
+    }
+
+    #[test]
+    fn snapshot_comparison_ignores_time_but_tracks_extension_order() {
+        let recorded = Snapshot {
+            version: SNAPSHOT_VERSION,
+            captured_at_ms: 0,
+            path: Vec::new(),
+            programs: BTreeMap::new(),
+            pathext: vec![".exe".to_owned(), ".cmd".to_owned()],
+        };
+        let mut next = recorded.clone();
+        next.captured_at_ms = 1;
+        assert!(!next.differs(&recorded));
+        next.pathext.reverse();
+        assert!(next.differs(&recorded));
     }
 
     #[test]

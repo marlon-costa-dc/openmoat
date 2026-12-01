@@ -10,16 +10,60 @@ pub(super) mod transfer;
 
 use super::commands::classify_wrapped;
 use super::{ClassifyError, ShellContext, Sink};
+use crate::lexer::Word;
 
 /// `find` actions whose arguments, up to `;` or `+`, are a command to run.
 const FIND_EXEC: &[&str] = &["-exec", "-execdir", "-ok", "-okdir"];
 
-/// `outer` holds the command substitutions of each of `argv`'s words, as the
-/// shell that runs the command expands them (empty when unknown), so `find
-/// -exec sh -c "$(curl URL)" \;` still runs what curl prints.
+/// Whether find supplies matched names to the command currently being classified.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FindScope {
+    #[default]
+    Outside,
+    Child,
+    // The child shell has parsed its code; find no longer replaces its braces.
+    Shell,
+}
+
+impl FindScope {
+    pub(super) fn expands(self, word: &str) -> bool {
+        self == Self::Child && word.contains("{}")
+    }
+}
+
+/// The child argv up to find's terminator. Its words belong to the child,
+/// not to find's search paths; both classification passes use these bounds.
+fn find_command_end(argv: &[String], start: usize) -> usize {
+    argv[start..]
+        .iter()
+        .position(|a| a == ";" || a == "+")
+        .map_or(argv.len(), |end| start + end)
+}
+
+pub(super) fn find_command_words(argv: &[String], program: &str) -> Vec<usize> {
+    if program != "find" {
+        return Vec::new();
+    }
+    let mut data = Vec::new();
+    let mut i = 1;
+    while let Some(arg) = argv.get(i) {
+        i += 1;
+        if FIND_EXEC.contains(&arg.as_str()) {
+            let end = find_command_end(argv, i);
+            let after = (end + 1).min(argv.len());
+            data.extend(i..after);
+            i = after;
+        }
+    }
+    data
+}
+
+/// `outer` holds the original expansion metadata of `argv`'s words, so
+/// `find -exec` retains unknown program names and the substitutions whose
+/// output a nested shell runs as code.
 pub(super) fn classify(
     argv: &[String],
-    outer: &[&[String]],
+    outer: &[Word],
     program: &str,
     ctx: &ShellContext<'_>,
     sink: &mut Sink,
@@ -51,18 +95,26 @@ pub(super) fn classify(
     while let Some(arg) = argv.get(i) {
         i += 1;
         if program == "find" && FIND_EXEC.contains(&arg.as_str()) {
-            let rest = &argv[i..];
-            let end = rest
-                .iter()
-                .position(|a| a == ";" || a == "+")
-                .unwrap_or(rest.len());
-            if end > 0 {
-                let substituted: Vec<Vec<String>> = (i..i + end)
-                    .map(|k| outer.get(k).map_or_else(Vec::new, |s| s.to_vec()))
-                    .collect();
-                classify_wrapped(&rest[..end], &substituted, ctx, sink, depth)?;
+            let end = find_command_end(argv, i);
+            if end > i {
+                let source = outer.get(i..end).unwrap_or_default();
+                let unknown = [None];
+                let here = if matches!(arg.as_str(), "-execdir" | "-okdir") {
+                    // Each match chooses the child directory. The pure core
+                    // cannot use the caller's project to exempt its programs.
+                    ShellContext {
+                        cwd: &unknown,
+                        ..*ctx
+                    }
+                } else {
+                    *ctx
+                };
+                let previous = std::mem::replace(&mut sink.find_scope, FindScope::Child);
+                let classified = classify_wrapped(&argv[i..end], source, &here, sink, depth);
+                sink.find_scope = previous;
+                classified?;
             }
-            i += end + 1;
+            i = end + 1;
             continue;
         }
         if client.is_some() {

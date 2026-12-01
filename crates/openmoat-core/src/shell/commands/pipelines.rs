@@ -5,10 +5,11 @@
 //! (`sh -c "$(curl URL)"`, `eval "$(curl URL)"` → `curl URL | sh`).
 
 use super::super::decoders::{self, pipe_chains, stdin_interpreter};
+use super::super::options::FindScope;
 use super::recover::lex_like_bash;
 use crate::action::AtomicAction;
 use crate::lexer::{Operator, Token, Word};
-use crate::shell::{ClassifyError, Sink};
+use crate::shell::{ClassifyError, ShellContext, Sink};
 
 /// The atoms of `<inner> | <interpreter>` for every command substitution in
 /// `code`, those of the words a shell runs as its program: the outer shell replaces
@@ -36,6 +37,38 @@ pub(super) fn push_substituted_code<'w>(
         decoders::push(&piped, sink)?;
     }
     Ok(())
+}
+
+/// Classify a shell's code while preserving the scope of find's replacements.
+/// Find inserts matched names before parsing; escaped braces created only by
+/// the child shell remain literal. Restore the outer scope on every result.
+pub(super) fn classify_shell_code(
+    code: &str,
+    program: &str,
+    ctx: &ShellContext<'_>,
+    sink: &mut Sink,
+    depth: u8,
+) -> Result<(), ClassifyError> {
+    let previous = sink.find_scope;
+    let replaced = previous.expands(code);
+    sink.find_scope = if replaced {
+        FindScope::Child
+    } else if previous == FindScope::Outside {
+        FindScope::Outside
+    } else {
+        FindScope::Shell
+    };
+    let marked = if replaced {
+        sink.skip(ClassifyError::UnknownValue(code.to_owned()));
+        sink.push(AtomicAction::Shell {
+            argv: vec![program.to_owned(), "@stdin".to_owned()],
+        })
+    } else {
+        Ok(())
+    };
+    let classified = marked.and_then(|()| super::classify_into(code, ctx, sink, depth + 1));
+    sink.find_scope = previous;
+    classified
 }
 
 /// The canonical pipeline atoms of text the command runs from its own words'

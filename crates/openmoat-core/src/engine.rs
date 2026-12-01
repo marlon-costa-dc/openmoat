@@ -482,15 +482,33 @@ impl CompiledPolicy<'_> {
         resolver: &dyn ProgramResolver,
         paths: &dyn PathResolver,
     ) -> Decision {
+        self.decide_with_projects(action, resolver, paths, &crate::programs::NoProjects)
+    }
+
+    /// [`Self::decide_with`] with the project roots a caller can resolve.
+    ///
+    /// Why: a program the project vendors is the project's choice, and only
+    /// the caller knows where the project root is (the core never touches the
+    /// filesystem). A bare name, or a path outside the root, still meets its
+    /// pin.
+    #[must_use]
+    pub fn decide_with_projects(
+        &self,
+        action: &Action,
+        resolver: &dyn ProgramResolver,
+        paths: &dyn PathResolver,
+        projects: &dyn crate::programs::ProjectResolver,
+    ) -> Decision {
         let (atoms, unparsed) = self.all_atoms(action, paths);
         // a runner's package the project installed or declared (ADR-102)
         let atoms = packages::on_hand(atoms, &self.ctx, resolver);
-        let pins = atoms.iter().filter_map(|atom| match atom {
-            AtomicAction::Shell { argv } => {
-                programs::check(&argv[0], &self.policy.executables, resolver)
-            }
-            _ => None,
-        });
+        let pins = programs::decisions(
+            action,
+            &self.ctx,
+            &self.policy.executables,
+            resolver,
+            projects,
+        );
         // Another spelling of a command (OpenMoat's binary under another name
         // or case) adds the deny or review its rules give, and nothing else.
         let aliased = aliases::aliases(&atoms, &self.ctx, resolver, paths)

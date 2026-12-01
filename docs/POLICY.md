@@ -1693,6 +1693,59 @@ program is pinned, either by `executables:` in the policy or by the snapshot, an
 resolves somewhere else (a `git` planted in `node_modules/.bin`, an absolute path to a copy
 in `/tmp`), the command is denied with rule `executables`. Unpinned programs are not checked.
 After installing a tool in a new location, re-run `openmoat init` or `openmoat doctor --accept`.
+The declared control plane records the PATH it renders as the snapshot in the same
+transaction as the policy and the lock; its plan reports the snapshot as changed when it
+differs and the caller may record it. An empty or broken PATH keeps an existing snapshot;
+without a recorded snapshot, `init` refuses the run. A change in `PATHEXT` counts too, while
+capture time alone does not. On Unix a pin compares device and inode, accepting symbolic
+links and hardlinks to the pinned file. Other platforms, including Windows, compare
+canonical paths: symbolic links match, but a different hardlink name still fails the pin.
+A program named by a path inside the project root the caller resolves is the project's
+choice, not a search-path hijack. Relative programs are checked in every working directory
+the shell classifier considers possible: a failed or conditional `cd` keeps the earlier
+directory, and a subshell restores it when it closes. `env -C` / `--chdir` changes
+only its child's directory, including nested wrappers and options supplied through `-S`;
+the parent shell keeps its directory. Its last directory option is resolved against the
+caller's directory, and an unknown target cannot exempt a relative program. A tilde
+inside the split string, in an attached option value or quoted by the outer shell stays
+literal. A leading unquoted tilde expands before env changes directory or splits
+its string, including `~+` in nested wrappers. Empty quoted or variable prefixes do not
+make a later tilde eligible for expansion. A lone `env -` ends option parsing; the next
+non-assignment word is its program even when that name begins with `-`.
+`find -execdir` and `-okdir` choose their child directory from the search results; the
+classifier keeps it unknown, so a pinned relative program needs review. `-exec` and
+`-ok` keep the caller's directory, and absolute programs still meet their pins normally.
+The `{}` operand supplied by `find` is a matched path, not a literal file in the caller's
+project. Other relative file operands still have an unknown directory under `-execdir`
+and `-okdir`; paths composed with `{}` stay unknown even when absolute. A program name
+containing `{}` is dynamic and needs review when executable pins may be present.
+A shell code string containing a `find` placeholder (for example,
+`find . -exec sh -c 'echo {}' \;`) also reaches the existing opaque-code check: a
+matched file name is inserted as code, whereas passing names through `"$@"` keeps
+them as arguments. Executing a matched file (`find . -exec sh {} \;`) or sourcing
+one through a shell argument (`find . -exec sh -c '. "$1"' sh {} \;`) also needs
+review. The same applies to a relative script in a directory chosen by `-execdir`
+(`find /elsewhere -execdir sh local.sh \;`): its path is unknown, so the
+session-written-code check cannot compare it with the session's recorded writes.
+An absolute, known script path stays tracked. The classifier uses the existing `@opaque-code`
+check, keeps known script paths tracked, and does not reinterpret braces produced
+only after a child shell parses escapes as find replacements.
+Known local values remain available to prefix/suffix trimming and are expanded only
+once. If the result used as a path still contains a reference to its own name, the
+classifier retains its conservative unknown-path outcome; this does not describe
+an additional shell expansion. Literal text printed by `echo` or `printf` remains data.
+Every possible path must either belong to that directory's project or meet the pin.
+The classifier does not predict which
+conditional branch runs: a command can be refused if any possible directory violates its
+pin, even when it would execute only in another one. An unknown directory cannot exempt
+a pinned relative program; it needs review. Separate command strings in a tool call each start
+in the call's working directory. Known shell variables are expanded once before
+checking their program names. When the policy or resolver may hold executable pins,
+a name still dependent on an unknown variable, command substitution or filename glob
+needs review instead of being treated as an unpinned name. If the policy has no pins and
+the resolver confirms its complete pin inventory is empty, ordinary policy decisions
+apply without an additional pin verdict. Resolvers without that evidence stay conservative.
+Project containment uses the caller's case sensitivity and preserves directory boundaries.
 
 On Windows the snapshot also records `PATHEXT`; a bare program name resolves as written, then with each recorded extension in order (default `.com`, `.exe`, `.bat`, `.cmd`).
 
@@ -2185,6 +2238,23 @@ A project can commit rules for everyone who works in it: `<project>/.moat/policy
 where the project is the git root that `${project}` names (§3.2). A repository is input
 you did not write, so by itself its policy can only make yours stricter. Its allow rules
 apply only after you trust that exact file with `openmoat trust` (ADR-022).
+
+A linked worktree inherits a main checkout's policy only after its `.git`, `commondir`
+and reverse `gitdir` pointer identify that same worktree under the common repository's
+`worktrees` directory. Metadata that is missing where required, malformed, oversized
+(over Git's 1 MiB gitfile limit), non-regular or inconsistent fails closed with
+`kernel-error`; it is never treated as the absence of repository policy. Relative
+pointers and a symlink spelling of the same checkout remain supported.
+
+A submodule or separate Git directory without linked-worktree metadata has no inferred
+main checkout. Neither does a bare repository. For a common `.git` directory, the CLI
+uses Git from the recorded environment snapshot to read the common configuration and
+its includes, plus `config.worktree` when enabled. The existing read-only Git runner
+bounds output and the total deadline; an unavailable Git or failed query is an error.
+No policy is inferred from an arbitrary parent of a bare or separate Git directory.
+
+`openmoat trust --revoke` inside a linked worktree removes trust for both its own root
+and every validated main root, even when either policy has been removed or is malformed.
 
 ```yaml
 version: 1

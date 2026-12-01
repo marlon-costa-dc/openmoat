@@ -114,14 +114,33 @@ pub struct Word {
     /// True if an unquoted, unescaped `*`, `?` or `[` is part of the word: the
     /// shell replaces such a word with the file names it matches.
     pub glob: bool,
-    /// Byte ranges of `text` that came from single quotes or a backslash-escaped
-    /// `$` (`\$`): the shell does not expand a `$` there, so it names no variable.
+    /// Byte ranges of `text` from single quotes, a backslash-escaped `$` (`\$`)
+    /// or an already-expanded value: the shell does not expand a `$` there.
+    /// A `~` after another word fragment is literal too, even if expansion
+    /// later removes that fragment or it was an empty quote.
     pub literal: Vec<Range<usize>>,
     /// Byte ranges of `text` taken from unquoted, unescaped source: only there
     /// are `{`, `,` and `}` brace syntax (`brace.rs`).
     pub unquoted: Vec<Range<usize>>,
     /// Inner text of every `$( … )` / `` ` … ` `` found inside the word.
     pub substitutions: Vec<String>,
+}
+
+impl Word {
+    /// Quoting or an earlier expansion keeps a leading tilde literal.
+    pub(crate) fn literal_tilde(&self) -> bool {
+        if !self.text.starts_with('~') {
+            return false;
+        }
+        let end = self.text.find('/').unwrap_or(self.text.len());
+        self.literal
+            .iter()
+            .any(|span| span.start <= end && span.end > 0)
+            || !self
+                .unquoted
+                .iter()
+                .any(|span| span.start == 0 && span.end >= end)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,6 +219,14 @@ impl Lexer {
     fn boundary(&mut self) {
         let at = self.current.as_ref().map_or(0, |w| w.text.len());
         self.boundaries.push(at);
+        if let Some(word) = &mut self.current
+            && word.text.starts_with('~')
+            && !word.text.contains('/')
+        {
+            // Quoting inside a tilde prefix, even an empty quote, prevents
+            // its expansion. Quoting after its slash does not.
+            word.literal.push(0..1);
+        }
     }
 
     fn peek(&self) -> Option<char> {
@@ -309,10 +336,14 @@ impl Lexer {
                 }
                 _ => {
                     self.bump();
+                    let continued = self.current.is_some();
                     let word = self.word();
                     word.glob |= matches!(c, '*' | '?' | '[');
                     let at = word.text.len();
                     word.text.push(c);
+                    if c == '~' && continued {
+                        word.literal.push(at..word.text.len());
+                    }
                     match word.unquoted.last_mut() {
                         Some(run) if run.end == at => run.end = word.text.len(),
                         _ => word.unquoted.push(at..word.text.len()),

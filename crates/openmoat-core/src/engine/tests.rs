@@ -5,6 +5,7 @@ mod glob;
 mod installs;
 mod moved_dirs;
 mod personal;
+mod programs;
 mod staging;
 mod taint;
 mod unparseable;

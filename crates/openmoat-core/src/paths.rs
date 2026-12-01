@@ -70,11 +70,7 @@ pub fn has_dotdot(path: &str) -> bool {
 /// [`resolve`] before `.` and `..` are collapsed.
 fn absolute(raw: &str, home: &str, project: Option<&str>, cwd: Option<&str>) -> Option<String> {
     let unified = raw.replace('\\', "/");
-    let expanded = match dir_stack_tilde(&unified) {
-        Some(('+', rest)) => format!("{}{rest}", cwd?),
-        Some(_) => return None,
-        None => expand_home(&unified, home)?,
-    };
+    let expanded = expand_tilde(&unified, home, cwd)?;
     let mut s = expanded
         .replace("${project}", project.unwrap_or_default())
         .replace("${HOME}", home)
@@ -88,6 +84,16 @@ fn absolute(raw: &str, home: &str, project: Option<&str>, cwd: Option<&str>) -> 
         Some(s)
     } else {
         Some(under(cwd?, &s))
+    }
+}
+
+/// Expand only a leading shell tilde prefix, without rewriting the rest of
+/// a word. env's split string may contain arguments, not just a path.
+pub(crate) fn expand_tilde(raw: &str, home: &str, cwd: Option<&str>) -> Option<String> {
+    match dir_stack_tilde(raw) {
+        Some(('+', rest)) => Some(format!("{}{rest}", cwd?)),
+        Some(_) => None,
+        None => expand_home(raw, home),
     }
 }
 
