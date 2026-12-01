@@ -305,6 +305,7 @@ fn classify_as_written(
     let argv: Vec<String> = words.iter().map(|w| w.text.clone()).collect();
     let program = program_name(&argv[0]);
     sink.refuse_dot_dirs(program);
+    super::programs::note(&argv[0], ctx, sink)?;
     super::push::note(&argv, program, ctx, sink);
     super::executes::note(&argv, program, &cmd.reads, ctx, sink);
     super::installs::note(&argv, program, sink)?;

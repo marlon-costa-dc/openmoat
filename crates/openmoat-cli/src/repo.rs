@@ -6,6 +6,7 @@
 //! dropping the team's deny rules. Its allow rules apply only while the file
 //! is the one a person accepted with `moat trust`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -64,48 +65,56 @@ pub fn root_key(root: &Path) -> Result<String> {
 
 /// The project's repository policy, if it has one.
 pub fn find(home: &Home, root: &Path) -> Result<Option<Found>> {
-    let path = root.join(home::DIR_NAME).join("policy.yaml");
-    let meta = match fs::metadata(&path) {
-        // `.moat` a file (`moat run --isolate` puts an empty placeholder there
-        // for the session) holds no policy, as when it is missing.
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            // Why (operator 2026-11-24): a linked worktree is the same
-            // repository as the checkout it was made from, and the policy is
-            // the repository's, not the checkout's. Reading it from the main
-            // worktree keeps one file authoritative and makes its rules apply
-            // inside every worktree, which is where the agents work.
-            return match main_worktree(root) {
-                Some(main) => find(home, &main),
-                None => Ok(None),
-            };
+    let mut root = root.to_path_buf();
+    let mut visited = BTreeSet::new();
+    loop {
+        let path = root.join(home::DIR_NAME).join("policy.yaml");
+        let meta = match fs::metadata(&path) {
+            // `.moat` a file (`moat run --isolate` puts an empty placeholder there
+            // for the session) holds no policy, as when it is missing.
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                // Why (operator 2026-11-24): a linked worktree is the same
+                // repository as the checkout it was made from, and the policy is
+                // the repository's, not the checkout's. Reading it from the main
+                // worktree keeps one file authoritative and makes its rules apply
+                // inside every worktree, which is where the agents work.
+                let Some(main) = main_worktree(&root) else {
+                    return Ok(None);
+                };
+                if !visited.insert(main.clone()) {
+                    bail!("cycle in repository worktree metadata at {}", main.display());
+                }
+                root = main;
+                continue;
+            }
+            meta => meta.with_context(|| format!("reading repository policy {}", path.display()))?,
+        };
+        // `$MOAT_HOME` set to the project's `.moat`: that is OpenMoat's own state.
+        let canonical = |p: &Path| fs::canonicalize(p).ok();
+        if path.parent().and_then(canonical) == canonical(home.root()) {
+            return Ok(None);
         }
-        meta => meta.with_context(|| format!("reading repository policy {}", path.display()))?,
-    };
-    // `$MOAT_HOME` set to the project's `.moat`: that is OpenMoat's own state.
-    let canonical = |p: &Path| fs::canonicalize(p).ok();
-    if path.parent().and_then(canonical) == canonical(home.root()) {
-        return Ok(None);
+        // A FIFO would block the hook until the host times it out, and a host may
+        // proceed then; a directory or a device is no policy either.
+        if !meta.is_file() {
+            bail!("repository policy {} is not a regular file", path.display());
+        }
+        let text = context::read_policy(&path)?;
+        let policy = RepoPolicy::parse(&text)
+            .map_err(anyhow::Error::from)
+            .and_then(|policy| {
+                crate::protection::required::check_agents(policy.require.as_ref())?;
+                Ok(policy)
+            })
+            .with_context(|| format!("invalid repository policy {}", path.display()))?;
+        return Ok(Some(Found {
+            root: root_key(&root)?,
+            digest: sha256_hex(text.as_bytes()),
+            text,
+            path,
+            policy,
+        }));
     }
-    // A FIFO would block the hook until the host times it out, and a host may
-    // proceed then; a directory or a device is no policy either.
-    if !meta.is_file() {
-        bail!("repository policy {} is not a regular file", path.display());
-    }
-    let text = context::read_policy(&path)?;
-    let policy = RepoPolicy::parse(&text)
-        .map_err(anyhow::Error::from)
-        .and_then(|policy| {
-            crate::protection::required::check_agents(policy.require.as_ref())?;
-            Ok(policy)
-        })
-        .with_context(|| format!("invalid repository policy {}", path.display()))?;
-    Ok(Some(Found {
-        root: root_key(root)?,
-        digest: sha256_hex(text.as_bytes()),
-        text,
-        path,
-        policy,
-    }))
 }
 
 /// The main worktree of the repository `root` is a linked worktree of, when
@@ -134,7 +143,7 @@ fn main_worktree(root: &Path) -> Option<PathBuf> {
         gitdir.join(common)
     };
     let main = fs::canonicalize(common).ok()?.parent()?.to_path_buf();
-    (main != root).then_some(main)
+    Some(main)
 }
 
 /// The person's trust records. Only a file the lock pins counts: `moat trust`

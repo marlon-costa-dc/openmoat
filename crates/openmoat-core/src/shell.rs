@@ -73,6 +73,7 @@ mod make;
 mod operands;
 mod options;
 mod path_options;
+pub(crate) mod programs;
 pub(crate) mod push;
 pub(crate) mod replaced;
 mod sed;
@@ -288,6 +289,8 @@ pub(crate) struct Sink {
     locals: Vec<(String, u8, Option<Vec<String>>)>,
     /// The nesting depth of the simple command being classified.
     depth: u8,
+    /// Program words with every directory the classifier may run them in.
+    programs: Vec<programs::Invocation>,
     /// Commands that publish commits (`push.rs`).
     pushes: Vec<push::Push>,
     /// Files the command runs as code (`executes.rs`), each with whether its

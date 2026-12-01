@@ -9,8 +9,12 @@
 
 use std::collections::BTreeMap;
 
+use crate::action::Action;
+use crate::engine::EvalContext;
 use crate::packages::Ecosystem;
+use crate::paths;
 use crate::rule_id::EXECUTABLES as RULE;
+use crate::shell::{self, ShellContext};
 use crate::verdict::{Decision, Verdict};
 
 /// Resolves the project root a directory belongs to.
@@ -151,6 +155,82 @@ pub fn check(
         ),
     };
     Some(Decision::single(Verdict::Deny, RULE, reason))
+}
+
+/// Pin decisions for every directory each program may run in. Separate tool
+/// command strings each start in the action's cwd, just as their atoms do.
+pub(crate) fn decisions(
+    action: &Action,
+    ctx: &EvalContext,
+    policy_pins: &BTreeMap<String, Vec<String>>,
+    resolver: &dyn ProgramResolver,
+    projects: &dyn ProjectResolver,
+) -> Vec<Decision> {
+    let commands = match action.shown() {
+        Action::Shell { command } => std::slice::from_ref(command),
+        Action::McpTool { commands, .. } | Action::UnknownTool { commands, .. } => commands,
+        _ => return Vec::new(),
+    };
+    let cwd = [Some(ctx.cwd.clone())];
+    let shell = ShellContext {
+        home: &ctx.home,
+        cwd: &cwd,
+    };
+    let mut decisions = Vec::new();
+    for command in commands {
+        for invocation in shell::programs::in_command(command, &shell) {
+            for cwd in &invocation.dirs {
+                if let Some(decision) = in_directory(
+                    &invocation.word,
+                    cwd.as_deref(),
+                    &ctx.home,
+                    policy_pins,
+                    resolver,
+                    projects,
+                ) {
+                    decisions.push(decision);
+                }
+            }
+        }
+    }
+    decisions
+}
+
+/// Only an explicit path inside this possible cwd's project may skip a pin.
+/// An unknown cwd must never turn a relative program into a project exemption.
+fn in_directory(
+    written: &str,
+    cwd: Option<&str>,
+    home: &str,
+    policy_pins: &BTreeMap<String, Vec<String>>,
+    resolver: &dyn ProgramResolver,
+    projects: &dyn ProjectResolver,
+) -> Option<Decision> {
+    let name = basename(written);
+    if !policy_pins.get(name).is_some_and(|pins| !pins.is_empty())
+        && resolver.pinned(name).is_none()
+    {
+        return None;
+    }
+    if !written.contains(['/', '\\']) {
+        return check(written, policy_pins, resolver);
+    }
+    let Some(program) = paths::resolve(written, home, None, cwd) else {
+        return Some(Decision::single(
+            Verdict::Review,
+            crate::rule_id::UNPARSEABLE,
+            format!("cannot resolve program `{written}` in an unknown working directory"),
+        ));
+    };
+    let under = |root: &str| program == root || program.starts_with(&format!("{root}/"));
+    if cwd
+        .and_then(|dir| projects.root_of(dir))
+        .as_deref()
+        .is_some_and(under)
+    {
+        return None;
+    }
+    check(&program, policy_pins, resolver)
 }
 
 fn basename(program: &str) -> &str {

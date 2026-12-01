@@ -502,44 +502,13 @@ impl CompiledPolicy<'_> {
         let (atoms, unparsed) = self.all_atoms(action, paths);
         // a runner's package the project installed or declared (ADR-102)
         let atoms = packages::on_hand(atoms, &self.ctx, resolver);
-        let mut cwd = self.ctx.cwd.clone();
-        let pins = atoms.iter().filter_map(|atom| match atom {
-            AtomicAction::Shell { argv } => {
-                // Why: a path-invoked program is written relative to the
-                // directory the shell is in when it runs, and one command
-                // line may move there first (`cd repo && .venv/bin/python`).
-                // Follow a leading `cd` so the identity check below compares
-                // the file that actually runs, not the call's starting
-                // directory.
-                if let Some(next) = cd_target(argv, &self.ctx, &cwd) {
-                    cwd = next;
-                }
-                let written = &argv[0];
-                let program = if written.contains('/') || written.contains('\\') {
-                    crate::paths::normalise(
-                        written,
-                        &self.ctx.home,
-                        self.ctx.project.as_deref(),
-                        &cwd,
-                    )
-                } else {
-                    written.clone()
-                };
-                // Why (operator 2026-11-24): a program the project itself
-                // vendors — a virtualenv's interpreter, `node_modules/.bin` —
-                // is the project's choice, like the package runner ADR-102
-                // already trusts inside it. Only the resolved project root
-                // exempts it; a bare name, or a path outside that root, still
-                // meets the pin.
-                let under =
-                    |root: &str| program == root || program.starts_with(&format!("{root}/"));
-                if projects.root_of(&cwd).as_deref().is_some_and(under) {
-                    return None;
-                }
-                programs::check(&program, &self.policy.executables, resolver)
-            }
-            _ => None,
-        });
+        let pins = programs::decisions(
+            action,
+            &self.ctx,
+            &self.policy.executables,
+            resolver,
+            projects,
+        );
         // Another spelling of a command (OpenMoat's binary under another name
         // or case) adds the deny or review its rules give, and nothing else.
         let aliased = aliases::aliases(&atoms, &self.ctx, resolver, paths)
@@ -609,27 +578,6 @@ impl CompiledPolicy<'_> {
             })
             .unwrap_or_else(|| unparseable(verdict, "action has no evaluable parts".to_owned()))
     }
-}
-
-/// The directory a plain `cd <word>` moves to, resolved against `cwd`; `None`
-/// for any other command, `cd -`, or `cd` with no word.
-///
-/// Why: a program named by a relative path runs in the directory the shell is
-/// in at that moment, and one command line may move there first.
-fn cd_target(argv: &[String], ctx: &EvalContext, cwd: &str) -> Option<String> {
-    if argv.first().map(String::as_str) != Some("cd") {
-        return None;
-    }
-    let word = argv.get(1)?;
-    if word.starts_with('-') {
-        return None;
-    }
-    Some(crate::paths::normalise(
-        word,
-        &ctx.home,
-        ctx.project.as_deref(),
-        cwd,
-    ))
 }
 
 /// Input that cannot be classified: the policy's catch-all, never `allow` (ADR-025).

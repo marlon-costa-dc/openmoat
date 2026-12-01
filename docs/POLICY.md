@@ -1697,7 +1697,12 @@ The declared control plane records the PATH it renders as the snapshot in the sa
 transaction as the policy and the lock; its plan reports the snapshot as changed when it
 differs, so a deploy converges it. A pin matches the file it names, not one spelling, and
 a program named by a path inside the project root the caller resolves is the project's
-choice, not a search-path hijack.
+choice, not a search-path hijack. Relative programs are checked in every working directory
+the shell classifier considers possible: a failed or conditional `cd` keeps the earlier
+directory, and a subshell restores it when it closes. Every possible path must either
+belong to that directory's project or meet the pin. An unknown directory cannot exempt
+a relative program; it needs review. Separate command strings in a tool call each start
+in the call's working directory.
 
 On Windows the snapshot also records `PATHEXT`; a bare program name resolves as written, then with each recorded extension in order (default `.com`, `.exe`, `.bat`, `.cmd`).
 
@@ -2190,6 +2195,11 @@ A project can commit rules for everyone who works in it: `<project>/.moat/policy
 where the project is the git root that `${project}` names (§3.2). A repository is input
 you did not write, so by itself its policy can only make yours stricter. Its allow rules
 apply only after you trust that exact file with `openmoat trust` (ADR-022).
+
+A linked worktree without its own policy follows its `.git` file and `commondir` to the
+main checkout's policy; trust remains bound to that checkout's canonical root. Cyclic
+worktree metadata is an error: `guard` denies with `kernel-error` instead of following
+the cycle or dropping the repository's rules.
 
 ```yaml
 version: 1

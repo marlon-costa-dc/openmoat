@@ -110,3 +110,33 @@ fn a_linked_worktree_reads_the_main_worktrees_policy() {
     );
     assert_eq!(found.root, root_key(&main).unwrap());
 }
+
+fn link_worktree(root: &Path, main: &Path) {
+    let gitdir = root.join("git/worktrees/wt");
+    fs::create_dir_all(&gitdir).unwrap();
+    fs::create_dir_all(main.join("git")).unwrap();
+    fs::write(root.join(".git"), "gitdir: git/worktrees/wt\n").unwrap();
+    fs::write(
+        gitdir.join("commondir"),
+        main.join("git").to_str().unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn cyclic_worktree_metadata_is_an_error_instead_of_recursion() {
+    for self_cycle in [true, false] {
+        let (dir, home, root) = project();
+        let other = if self_cycle {
+            root.clone()
+        } else {
+            dir.path().join("other")
+        };
+        link_worktree(&root, &other);
+        if !self_cycle {
+            link_worktree(&other, &root);
+        }
+        let error = find(&home, &root).err().expect("cycle must fail closed");
+        assert!(error.to_string().contains("cycle"), "{error:#}");
+    }
+}

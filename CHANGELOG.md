@@ -8,6 +8,10 @@ view at the end of the file.
 
 ## [Unreleased]
 
+### Security
+- Executable pins retain every possible working directory across conditional commands and restore it after subshells, so a program outside the project cannot gain the project's exemption from a `cd` that did not run there ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- Cyclic linked-worktree metadata is refused with `kernel-error` instead of exhausting the stack while locating repository policy ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+
 ## [0.24.0-dc5] - 2026-11-24
 
 ### Added

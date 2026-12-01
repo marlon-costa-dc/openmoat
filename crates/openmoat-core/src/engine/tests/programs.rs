@@ -1,38 +1,32 @@
 //! Program-resolution decisions for the engine.
-//!
-//! Why: split from `tests.rs` so the file stays inside the crate's size budget.
-//! The two tests are unchanged; only their owning module moved.
 
 use super::*;
+use crate::programs::{MapResolver, ProjectResolver};
 
-#[test]
-fn a_cd_moves_where_a_relative_program_resolves() {
-    let ctx = ctx();
-    assert_eq!(
-        cd_target(&["cd".into(), "repo".into()], &ctx, &ctx.cwd),
-        Some("/p/repo".into())
-    );
-    assert_eq!(
-        cd_target(&["cd".into(), "/tmp/x".into()], &ctx, &ctx.cwd),
-        Some("/tmp/x".into())
-    );
-    assert_eq!(cd_target(&["cd".into(), "-".into()], &ctx, &ctx.cwd), None);
-    assert_eq!(cd_target(&["ls".into()], &ctx, &ctx.cwd), None);
+struct Projects;
+
+impl ProjectResolver for Projects {
+    fn root_of(&self, dir: &str) -> Option<String> {
+        if dir == "/p" || dir.starts_with("/p/") {
+            Some("/p".to_owned())
+        } else {
+            (dir == "/tmp/out").then(|| "/tmp/out".to_owned())
+        }
+    }
+}
+
+fn outside() -> EvalContext {
+    EvalContext {
+        cwd: "/tmp/out".to_owned(),
+        project: Some("/tmp/out".to_owned()),
+        ..ctx()
+    }
 }
 
 /// A program the project vendors is the project's choice: a pin is about the
 /// machine's search path, not about the project's own files.
 #[test]
 fn a_vendored_program_inside_the_project_is_not_a_pin_mismatch() {
-    use crate::programs::{MapResolver, ProjectResolver};
-
-    struct Projects;
-    impl ProjectResolver for Projects {
-        fn root_of(&self, dir: &str) -> Option<String> {
-            (dir == "/p").then(|| "/p".to_owned())
-        }
-    }
-
     let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
     let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
     let resolver = MapResolver::default();
@@ -50,4 +44,90 @@ fn a_vendored_program_inside_the_project_is_not_a_pin_mismatch() {
         &Projects,
     );
     assert_eq!(outside.verdict, Verdict::Deny);
+}
+
+#[test]
+fn relative_program_pins_keep_subshell_scope_and_unexecuted_branches() {
+    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
+    let compiled = CompiledPolicy::compile(&p, &outside()).unwrap();
+    for command in [
+        "(cd /p/sub); ../python3 -c 'print(1)'",
+        "false && cd /p/sub; ../python3 -c 'print(1)'",
+        "true || cd /p/sub; ../python3 -c 'print(1)'",
+        "sh -c 'cd /p/sub'; ../python3 -c 'print(1)'",
+        "cd /p/sub; ../python3 -c 'print(1)'",
+    ] {
+        let decision = compiled.decide_with_projects(
+            &shell(command),
+            &MapResolver::default(),
+            &NoResolver,
+            &Projects,
+        );
+        assert_eq!(decision.verdict, Verdict::Deny, "{command}");
+        assert_eq!(decision.rules, [crate::rule_id::EXECUTABLES], "{command}");
+        assert!(
+            decision.reasons.iter().any(|reason| reason.contains("/tmp/python3")),
+            "{command}: {decision:?}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_directory_cannot_exempt_a_relative_program() {
+    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
+    let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
+    for command in ["cd \"$TARGET\"; ./python3", "cd -; ./python3", "popd; ./python3"] {
+        let decision = compiled.decide_with_projects(
+            &shell(command),
+            &MapResolver::default(),
+            &NoResolver,
+            &Projects,
+        );
+        assert_eq!(decision.verdict, Verdict::Review, "{command}");
+    }
+    let bare = compiled.decide_with_projects(
+        &shell("python3 -c 'print(1)'"),
+        &MapResolver::default(),
+        &NoResolver,
+        &Projects,
+    );
+    assert_eq!(bare.verdict, Verdict::Deny);
+    assert_eq!(bare.rules, [crate::rule_id::EXECUTABLES]);
+}
+
+#[test]
+fn tool_command_arrays_do_not_share_directory_changes() {
+    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
+    let compiled = CompiledPolicy::compile(&p, &outside()).unwrap();
+    let commands = vec!["cd /p/sub".to_owned(), "../python3 -c 'print(1)'".to_owned()];
+    let actions = [
+        Action::UnknownTool {
+            host: "test".to_owned(),
+            tool: "exec".to_owned(),
+            reads: Vec::new(),
+            writes: Vec::new(),
+            hosts: Vec::new(),
+            commands: commands.clone(),
+        },
+        Action::McpTool {
+            name: "mcp__test__exec".to_owned(),
+            reads: Vec::new(),
+            writes: Vec::new(),
+            hosts: Vec::new(),
+            opens: Vec::new(),
+            commands,
+            value_reads: Vec::new(),
+            unchecked: None,
+        },
+    ];
+    for action in actions {
+        let decision = compiled.decide_with_projects(
+            &action,
+            &MapResolver::default(),
+            &NoResolver,
+            &Projects,
+        );
+        assert_eq!(decision.verdict, Verdict::Deny);
+        assert_eq!(decision.rules, [crate::rule_id::EXECUTABLES]);
+    }
 }
