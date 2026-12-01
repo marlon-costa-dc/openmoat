@@ -1708,7 +1708,13 @@ only its child's directory, including nested wrappers and options supplied throu
 the parent shell keeps its directory. Its last directory option is resolved against the
 caller's directory, and an unknown target cannot exempt a relative program. A tilde
 inside the split string, in an attached option value or quoted by the outer shell stays
-literal; an unquoted outer-shell tilde keeps its ordinary expansion.
+literal. A leading unquoted tilde expands before env changes directory or splits
+its string, including `~+` in nested wrappers. Empty quoted or variable prefixes do not
+make a later tilde eligible for expansion. A lone `env -` ends option parsing; the next
+non-assignment word is its program even when that name begins with `-`.
+`find -execdir` and `-okdir` choose their child directory from the search results; the
+classifier keeps it unknown, so a pinned relative program needs review. `-exec` and
+`-ok` keep the caller's directory, and absolute programs still meet their pins normally.
 Every possible path must either belong to that directory's project or meet the pin.
 The classifier does not predict which
 conditional branch runs: a command can be refused if any possible directory violates its

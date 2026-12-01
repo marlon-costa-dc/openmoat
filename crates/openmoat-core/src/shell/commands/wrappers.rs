@@ -34,6 +34,80 @@ pub(super) fn classify(
     depth: u8,
 ) -> Option<Result<(), ClassifyError>> {
     let source = cmd.words_of_last(argv.len());
+    if program != "env"
+        || !source
+            .iter()
+            .any(|word| word.text.starts_with('~') && !word.literal_tilde())
+    {
+        return classify_inner(cmd, argv, program, ctx, sink, depth);
+    }
+    // The outer shell expands argv before env changes its child's directory
+    // or splits -S. This also fixes ~+ before a nested env sees the new cwd.
+    let mut result = None;
+    for dir in ctx.cwd {
+        let words = match expand_tildes(&source, ctx.home, dir.as_deref()) {
+            Ok(words) => words,
+            Err(error) => return Some(Err(error)),
+        };
+        let expanded = SimpleCommand {
+            words,
+            outer_words: Vec::new(),
+            ..cmd.clone()
+        };
+        let argv: Vec<String> = expanded.words.iter().map(|word| word.text.clone()).collect();
+        let dirs = [dir.clone()];
+        let here = ShellContext { cwd: &dirs, ..*ctx };
+        if let Some(classified) = classify_inner(&expanded, &argv, program, &here, sink, depth) {
+            if classified.is_err() {
+                return Some(classified);
+            }
+            result = Some(Ok(()));
+        }
+    }
+    result
+}
+
+/// The tilde prefix is quoted expansion output; the untouched suffix keeps
+/// its original substitution and glob spans. No shell expansion runs twice.
+fn expand_tildes(
+    source: &[Word],
+    home: &str,
+    cwd: Option<&str>,
+) -> Result<Vec<Word>, ClassifyError> {
+    source
+        .iter()
+        .map(|word| {
+            if !word.text.starts_with('~') || word.literal_tilde() {
+                return Ok(word.clone());
+            }
+            let text = crate::paths::expand_tilde(&word.text, home, cwd)
+                .ok_or_else(|| ClassifyError::UnknownValue(word.text.clone()))?;
+            if text == word.text {
+                return Ok(word.clone());
+            }
+            let end = word.text.find('/').unwrap_or(word.text.len());
+            let prefix = text.len() - (word.text.len() - end);
+            let mut expanded = launchers::suffix(word, end);
+            for span in expanded.literal.iter_mut().chain(&mut expanded.unquoted) {
+                span.start += prefix;
+                span.end += prefix;
+            }
+            expanded.literal.push(0..prefix);
+            expanded.text = text;
+            Ok(expanded)
+        })
+        .collect()
+}
+
+fn classify_inner(
+    cmd: &SimpleCommand,
+    argv: &[String],
+    program: &str,
+    ctx: &ShellContext<'_>,
+    sink: &mut Sink,
+    depth: u8,
+) -> Option<Result<(), ClassifyError>> {
+    let source = cmd.words_of_last(argv.len());
     let env = (program == "env").then(|| environment(argv, &source));
     if let Some((line, start)) = env.as_ref().and_then(|env| env.split.as_ref()) {
         return Some(classify_with_tail(
@@ -143,7 +217,7 @@ fn environment(argv: &[String], words: &[Word]) -> Environment {
         let at = i;
         i += 1;
         if arg == "-" {
-            continue;
+            break;
         }
         if let Some(long) = arg.strip_prefix("--") {
             let (name, attached) = match long.split_once('=') {
@@ -204,7 +278,10 @@ fn environment(argv: &[String], words: &[Word]) -> Environment {
             .join(" ");
         (line, start)
     });
-    while argv.get(i).is_some_and(|word| assignment_name(word).is_some()) {
+    while argv
+        .get(i)
+        .is_some_and(|word| assignment_name(word).is_some())
+    {
         i += 1;
     }
     Environment {

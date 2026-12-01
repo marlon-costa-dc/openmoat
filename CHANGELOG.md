@@ -13,6 +13,8 @@ view at the end of the file.
 - Revoking trust from a linked worktree removes both its local and validated main-root records without parsing either policy ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
 
 ### Security
+- `env -` ends option parsing, and shell tilde expansion is consumed before `env -C` or `-S`; empty word prefixes and quoted split strings keep literal tildes ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- `find -execdir` and `-okdir` cannot exempt a pinned relative executable using the caller's project; their child directory is unknown, while `-exec`, `-ok` and absolute program pins retain their behavior ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
 - Executable pins and relative file operands follow `env -C` / `--chdir` in the child, including nested wrappers and `-S`, while the parent shell retains its directory; unresolved targets require review ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
 - Unknown runtime program names need review, while literal words and known variables retain the shell's single expansion; project-path comparisons follow the context's case sensitivity ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
 - Worktree policy inheritance validates reciprocal Git metadata, reads bounded regular files and excludes bare or separate Git-directory parents; malformed metadata fails closed ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).

@@ -214,3 +214,22 @@ fn ansi_c_quoting_that_cannot_be_text_is_an_error() {
         assert!(lex(input).is_err(), "{input}");
     }
 }
+
+#[test]
+fn an_empty_quoted_prefix_does_not_start_tilde_expansion() {
+    for (input, literal) in [
+        ("~/bin/tool", false),
+        ("~/\"bin/tool\"", false),
+        ("\"\"~/bin/tool", true),
+        ("''~/bin/tool", true),
+        ("~'+'/bin/tool", true),
+        ("~''/bin/tool", true),
+        ("'~'/bin/tool", true),
+        ("\\~/bin/tool", true),
+    ] {
+        let Token::Word(word) = lex(input).unwrap().remove(0) else {
+            panic!("expected word");
+        };
+        assert_eq!(word.literal_tilde(), literal, "{input}: {word:?}");
+    }
+}

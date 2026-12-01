@@ -302,12 +302,21 @@ fn env_directory_options_scope_relative_executables_to_the_child() {
     for (command, expected) in [
         ("env -C /elsewhere .venv/bin/python3", Verdict::Deny),
         ("env --chdir=/elsewhere .venv/bin/python3", Verdict::Deny),
-        ("env -a named -C /elsewhere .venv/bin/python3", Verdict::Deny),
-        ("env --argv0=named -C /elsewhere env .venv/bin/python3", Verdict::Deny),
+        (
+            "env -a named -C /elsewhere .venv/bin/python3",
+            Verdict::Deny,
+        ),
+        (
+            "env --argv0=named -C /elsewhere env .venv/bin/python3",
+            Verdict::Deny,
+        ),
         ("env -iC/elsewhere .venv/bin/python3", Verdict::Deny),
         ("env -C /elsewhere env .venv/bin/python3", Verdict::Deny),
         ("env -C /elsewhere sh -c '.venv/bin/python3'", Verdict::Deny),
-        ("env -C /p/sub -S '-C ../outside env' .venv/bin/python3", Verdict::Deny),
+        (
+            "env -C /p/sub -S '-C ../outside env' .venv/bin/python3",
+            Verdict::Deny,
+        ),
         ("env -C /p/sub .venv/bin/python3", Verdict::Allow),
         ("env -C -P .venv/bin/python3", Verdict::Allow),
         ("env -C -- .venv/bin/python3", Verdict::Allow),
@@ -315,15 +324,24 @@ fn env_directory_options_scope_relative_executables_to_the_child() {
         ("env -C +name .venv/bin/python3", Verdict::Allow),
         ("env --chdir=/p/sub env .venv/bin/python3", Verdict::Allow),
         ("env -C /elsewhere -C sub .venv/bin/python3", Verdict::Allow),
-        ("env -C /elsewhere -S '-C sub env' .venv/bin/python3", Verdict::Allow),
-        ("env --split-string='-C /p/sub env' .venv/bin/python3", Verdict::Allow),
+        (
+            "env -C /elsewhere -S '-C sub env' .venv/bin/python3",
+            Verdict::Allow,
+        ),
+        (
+            "env --split-string='-C /p/sub env' .venv/bin/python3",
+            Verdict::Allow,
+        ),
         ("env -C /elsewhere true; .venv/bin/python3", Verdict::Allow),
         ("env -C /elsewhere /usr/bin/python3", Verdict::Allow),
         ("env -C ~/.ssh -S 'env' .venv/bin/python3", Verdict::Deny),
         ("env -C '~/.ssh' .venv/bin/python3", Verdict::Allow),
         ("env --chdir=~/.ssh .venv/bin/python3", Verdict::Allow),
         ("env -S '-C ~/.ssh env' .venv/bin/python3", Verdict::Allow),
-        ("env -S '--chdir=~/.ssh env' .venv/bin/python3", Verdict::Allow),
+        (
+            "env -S '--chdir=~/.ssh env' .venv/bin/python3",
+            Verdict::Allow,
+        ),
         ("env -S '~/.venv/bin/python3'", Verdict::Allow),
         ("'~/.venv/bin/python3'", Verdict::Allow),
         ("env -C \"$TARGET\" .venv/bin/python3", Verdict::Review),
@@ -336,5 +354,137 @@ fn env_directory_options_scope_relative_executables_to_the_child() {
             &Projects,
         );
         assert_eq!(decision.verdict, expected, "{command}: {decision:?}");
+    }
+}
+
+#[test]
+fn find_directory_launchers_cannot_exempt_a_relative_program() {
+    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
+    let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
+    for (command, expected) in [
+        (
+            "find /elsewhere -execdir .venv/bin/python3 --version \\;",
+            Verdict::Review,
+        ),
+        (
+            "find /elsewhere -okdir .venv/bin/python3 --version \\;",
+            Verdict::Review,
+        ),
+        (
+            "find /elsewhere -execdir env .venv/bin/python3 --version \\;",
+            Verdict::Review,
+        ),
+        (
+            "find /elsewhere -exec .venv/bin/python3 --version \\;",
+            Verdict::Allow,
+        ),
+        (
+            "find /elsewhere -ok .venv/bin/python3 --version \\;",
+            Verdict::Allow,
+        ),
+        (
+            "find /elsewhere -execdir /usr/bin/python3 --version \\;",
+            Verdict::Allow,
+        ),
+        (
+            "find /elsewhere -okdir /usr/bin/python3 --version \\;",
+            Verdict::Allow,
+        ),
+    ] {
+        let decision = compiled.decide_with_projects(
+            &shell(command),
+            &MapResolver::default(),
+            &NoResolver,
+            &Projects,
+        );
+        assert_eq!(decision.verdict, expected, "{command}: {decision:?}");
+    }
+}
+
+#[test]
+fn env_dash_ends_options_before_a_dash_named_program() {
+    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  '-C': ['/usr/bin/-C']\n");
+    let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
+    let resolver = MapResolver {
+        resolved: BTreeMap::from([("-C".to_owned(), "/tmp/planted/-C".to_owned())]),
+        pins: BTreeMap::new(),
+    };
+    for command in [
+        "env - -C /tmp payload",
+        "env - name=value -C /tmp payload",
+        "env -S '- -C /tmp payload'",
+    ] {
+        let decision =
+            compiled.decide_with_projects(&shell(command), &resolver, &NoResolver, &Projects);
+        assert_eq!(decision.verdict, Verdict::Deny, "{command}: {decision:?}");
+        assert_eq!(decision.rules, [crate::rule_id::EXECUTABLES], "{command}");
+    }
+    let decision = compiled.decide_with_projects(
+        &shell("env - name=value echo payload"),
+        &resolver,
+        &NoResolver,
+        &Projects,
+    );
+    assert_eq!(decision.verdict, Verdict::Allow);
+}
+
+#[test]
+fn env_split_string_keeps_the_outer_shells_tilde_expansion() {
+    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
+    let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
+    for (command, expected) in [
+        ("env -S ~/.venv/bin/python3", Verdict::Deny),
+        ("env -S ~/.venv/bin/python3' --version'", Verdict::Deny),
+        ("env -C /p/sub env -S ~/.venv/bin/python3", Verdict::Deny),
+        ("env -S '~/.venv/bin/python3'", Verdict::Allow),
+        ("env --split-string=~/.venv/bin/python3", Verdict::Allow),
+        ("env -S \"\"~/.venv/bin/python3", Verdict::Allow),
+        ("x=; env -S \"$x\"~/.venv/bin/python3", Verdict::Allow),
+        ("x=; \"$x\"~/.venv/bin/python3", Verdict::Allow),
+        ("x=; $x~/.venv/bin/python3", Verdict::Allow),
+        ("x=; env -S ~$x/.venv/bin/python3", Verdict::Allow),
+        ("x=~/.venv/bin/python3; \"$x\"", Verdict::Deny),
+        ("x=; env -C \"$x\"~/sub .venv/bin/python3", Verdict::Allow),
+    ] {
+        let decision = compiled.decide_with_projects(
+            &shell(command),
+            &MapResolver::default(),
+            &NoResolver,
+            &Projects,
+        );
+        assert_eq!(decision.verdict, expected, "{command}: {decision:?}");
+    }
+}
+
+#[test]
+fn env_expands_pwd_tilde_before_chdir_or_nested_wrappers() {
+    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/p/.venv/bin/python3']\n");
+    let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
+    for command in [
+        "env -C /elsewhere -S ~+/.venv/bin/python3",
+        "env -C /elsewhere env -S ~+/.venv/bin/python3",
+        "env -C /elsewhere env ~+/.venv/bin/python3",
+        "env -C /elsewhere timeout 1 ~+/.venv/bin/python3",
+    ] {
+        let decision = compiled.decide_with_projects(
+            &shell(command),
+            &MapResolver::default(),
+            &NoResolver,
+            &Projects,
+        );
+        assert_eq!(decision.verdict, Verdict::Allow, "{command}: {decision:?}");
+    }
+    for command in [
+        "env -C /elsewhere env -S '~+/.venv/bin/python3'",
+        "env -C /elsewhere env -S ~'+'/.venv/bin/python3",
+        "env -C /elsewhere env -S ~''/.venv/bin/python3",
+    ] {
+        let decision = compiled.decide_with_projects(
+            &shell(command),
+            &MapResolver::default(),
+            &NoResolver,
+            &Projects,
+        );
+        assert_eq!(decision.verdict, Verdict::Deny, "{command}: {decision:?}");
     }
 }

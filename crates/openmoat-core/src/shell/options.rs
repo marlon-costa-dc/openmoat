@@ -59,7 +59,18 @@ pub(super) fn classify(
                 .unwrap_or(rest.len());
             if end > 0 {
                 let source = outer.get(i..i + end).unwrap_or_default();
-                classify_wrapped(&rest[..end], source, ctx, sink, depth)?;
+                let unknown = [None];
+                let here = if matches!(arg.as_str(), "-execdir" | "-okdir") {
+                    // Each match chooses the child directory. The pure core
+                    // cannot use the caller's project to exempt its programs.
+                    ShellContext {
+                        cwd: &unknown,
+                        ..*ctx
+                    }
+                } else {
+                    *ctx
+                };
+                classify_wrapped(&rest[..end], source, &here, sink, depth)?;
             }
             i += end + 1;
             continue;

@@ -222,7 +222,10 @@ mod tests {
             "env -C ~/.ssh -S 'cat' id_rsa",
         ] {
             let r = reads(cmd);
-            assert!(r.contains(&"/Users/me/.ssh/id_rsa".to_owned()), "{cmd}: {r:?}");
+            assert!(
+                r.contains(&"/Users/me/.ssh/id_rsa".to_owned()),
+                "{cmd}: {r:?}"
+            );
         }
         for cmd in [
             "env -C '~/.ssh' cat id_rsa",
@@ -232,7 +235,10 @@ mod tests {
         ] {
             let r = reads(cmd);
             assert!(r.contains(&"/p/~/.ssh/id_rsa".to_owned()), "{cmd}: {r:?}");
-            assert!(!r.contains(&"/Users/me/.ssh/id_rsa".to_owned()), "{cmd}: {r:?}");
+            assert!(
+                !r.contains(&"/Users/me/.ssh/id_rsa".to_owned()),
+                "{cmd}: {r:?}"
+            );
         }
         for target in ["-P", "--", "-", "+name"] {
             let cmd = format!("env -C {target} cat id_rsa");
