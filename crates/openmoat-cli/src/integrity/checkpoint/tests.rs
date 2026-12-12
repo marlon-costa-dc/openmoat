@@ -85,4 +85,22 @@ fn without_a_lock_there_is_nothing_to_keep() {
     write_private(&home.policy_path(), POLICY.as_bytes()).unwrap();
     let checkpoint = Checkpoint::take(&home).unwrap();
     checkpoint.verify(&home, &[]).unwrap();
+
+    let lock_path = home.lock_path();
+    Lock::pin(Path::new("/x/moat"), &super::super::state_files(&home))
+        .unwrap()
+        .save(&lock_path)
+        .unwrap();
+    let expected = std::fs::read(&lock_path).unwrap();
+    assert!(
+        repin_after(
+            &home,
+            Path::new("/x/moat"),
+            HookPins::Keep,
+            &checkpoint,
+            &[]
+        )
+        .is_err()
+    );
+    assert_eq!(std::fs::read(&lock_path).unwrap(), expected);
 }
