@@ -445,23 +445,37 @@ fn a_cd_in_a_subshell_does_not_move_a_later_program() {
 #[test]
 fn program_directory_tracking_is_bounded_across_subshells() {
     let pins = "executables:\n  python3: ['/usr/bin/python3']\n";
-    for (rules, command, expected) in [
-        ("", "echo ok", Verdict::Allow),
-        (pins, "echo ok", Verdict::Allow),
-        (pins, ".venv/bin/python3", Verdict::Deny),
+    let without_project = EvalContext {
+        cwd: "/elsewhere".to_owned(),
+        project: None,
+        ..ctx()
+    };
+    for (context, vendored) in [
+        (outside(), Verdict::Allow),
+        (without_project, Verdict::Deny),
     ] {
-        let p = policy(&format!("version: 1\ndefaults: allow\n{rules}"));
-        let compiled = CompiledPolicy::compile(&p, &outside()).unwrap();
-        let line = format!("(cd a); (cd b); (cd c); (cd d); (cd e); {command}");
-        let decision = compiled.decide_with_projects(
-            &shell(&line),
-            &MapResolver::default(),
-            &NoResolver,
-            &Projects,
-        );
-        // Independent subshells leave the outer cwd known: the relative
-        // program is denied there, not reviewed against invented directories.
-        assert_eq!(decision.verdict, expected, "{line}: {decision:?}");
+        for (rules, command, expected) in [
+            ("", "echo ok", Verdict::Allow),
+            (pins, "echo ok", Verdict::Allow),
+            (pins, ".venv/bin/python3", vendored),
+        ] {
+            let p = policy(&format!("version: 1\ndefaults: allow\n{rules}"));
+            let compiled = CompiledPolicy::compile(&p, &context).unwrap();
+            let line = format!("(cd a); (cd b); (cd c); (cd d); (cd e); {command}");
+            let decision = compiled.decide_with_projects(
+                &shell(&line),
+                &MapResolver::default(),
+                &NoResolver,
+                &Projects,
+            );
+            // Independent subshells leave the outer cwd known: only a
+            // program vendored in that cwd's project is exempt from its pin.
+            assert_eq!(
+                decision.verdict, expected,
+                "{}: {line}: {decision:?}",
+                context.cwd
+            );
+        }
     }
 }
 

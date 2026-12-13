@@ -91,7 +91,7 @@ fn a_refused_read_takes_file_provenance_only_when_execution_is_reported() {
          review:\n  - id: script-read\n    fs.read: ['~/proj/run.sh']\n",
     )
     .unwrap();
-    let init = sb.moat(&["init", "--policy", policy.to_str().unwrap(), "--yes"]);
+    let init = sb.moat_as_person(&["init", "--policy", policy.to_str().unwrap(), "--yes"]);
     assert_eq!(init.status.code(), Some(OK), "{}", text(&init));
     let proj = sb.project();
     fetch(&sb, &proj, "author");
