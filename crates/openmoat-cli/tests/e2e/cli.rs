@@ -48,7 +48,7 @@ fn init_preview_validates_declared_policy_without_installing_it() {
 #[test]
 fn init_preview_shows_the_sandboxes_of_the_declared_policy() {
     let preview = |installed: Option<&str>, declared: &str| {
-        let sb = Sandbox::bare(&[".claude"]);
+        let sb = Sandbox::bare(&[&dir_of(Host::ClaudeCode)]);
         let policy = sb.home.join("declared.yaml");
         std::fs::write(&policy, declared).unwrap();
         let moat = sb.home.join(".moat");
