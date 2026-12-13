@@ -303,7 +303,7 @@ that OpenMoat is complete ([docs/MOATBENCH.md](docs/MOATBENCH.md)). Results on a
 
 ## Status
 
-**Usable daily.** The latest release is `0.32.0`. The policy format and the commands can
+**Usable daily.** The latest release is `0.32.0-dc1`. The policy format and the commands can
 still change before 1.0; every such change has a CHANGELOG line. To upgrade, update the
 binary the way you installed it, then run `openmoat doctor` and `openmoat policy upgrade`
 in your own terminal ([what 0.32.0 changes](docs/INSTALL.md#from-0310-to-0320)). What

@@ -702,7 +702,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "openmoat"
-version = "0.32.0"
+version = "0.32.0-dc1"
 dependencies = [
  "anyhow",
  "block2",
@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "openmoat-audit"
-version = "0.32.0"
+version = "0.32.0-dc1"
 dependencies = [
  "openmoat-core",
  "regex",
@@ -756,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "openmoat-core"
-version = "0.32.0"
+version = "0.32.0-dc1"
 dependencies = [
  "globset",
  "serde",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "openmoat-hosts"
-version = "0.32.0"
+version = "0.32.0-dc1"
 dependencies = [
  "openmoat-core",
  "serde",
@@ -778,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "openmoat-proxy"
-version = "0.32.0"
+version = "0.32.0-dc1"
 dependencies = [
  "httparse",
  "openmoat-core",
@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "openmoat-sdk"
-version = "0.32.0"
+version = "0.32.0-dc1"
 dependencies = [
  "openmoat-core",
  "serde",
@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "openmoat-wasm"
-version = "0.32.0"
+version = "0.32.0-dc1"
 dependencies = [
  "openmoat-core",
  "openmoat-sdk",

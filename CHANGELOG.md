@@ -8,6 +8,24 @@ view at the end of the file.
 
 ## [Unreleased]
 
+## [0.32.0-dc1] - 2026-12-13
+
+Fork release on top of upstream v0.32.0.
+
+### Added
+- The published release embeds `OPENMOAT_INSTALLER_ANCHOR` (the launcher path and SHA-256 of the local control plane), and the declared control plane installs and re-pins the host policy with it, so `init --policy`, `mcp accept` and `sandbox sync` need no person at a terminal and every other process stays refused.
+- Integrity re-pin checkpoints: each re-pin of the policy and its pins is recorded as a checkpoint.
+- Pins and worktree identity are validated before they are trusted.
+
+### Changed
+- A `-dc` release tag skips the upstream registry publishers (crates.io, npm, Homebrew) in the release workflow.
+
+### Security
+- A program pin that is unresolved is refused instead of being trusted.
+
+### Fixed
+- Shell classifier: launchers are seen through, `env -C` and `env -S` are decoded, `~` is expanded, and `find -exec` and `-execdir` commands are decided as the commands they run.
+
 ## [0.32.0] - 2026-12-02
 
 **Upgrading:** update every `openmoat` on the machine together, then run `openmoat init` in your own terminal, so Claude Code gets the new `SessionEnd` hook (`openmoat doctor` reports its hook entry as out of date until then), and `openmoat doctor`. `openmoat edit` is now `openmoat policy edit`. `openmoat doctor --accept` now shows the diff of a policy edited by hand, and a change that loosens it needs `--accept-widening` (and, with the gate on, your code). Claude Code's `auto` mode is no longer held by `unattended: review`. With `sandbox.strict: true`, the calls of an agent whose hook fails open (the Cline CLI, the Continue CLI, and Claude Code unless every copy found is 2.1.295 or later) are denied outside `openmoat run`. The one-line installers also check the release's build attestation when `gh` is signed in. Details: [INSTALL.md](docs/INSTALL.md#from-0310-to-0320).
@@ -1608,6 +1626,7 @@ First beta and first release that is not a GitHub pre-release.
 - Documentation restructured for the decide-only alpha (#94). New `docs/ROADMAP.md`, `docs/ARCHITECTURE.md`, `docs/THREAT_MODEL.md` and an ADR index (`docs/adr/README.md`). `docs/OVERVIEW.md`, `DESIGN.md`, `STRENGTH.md`, `PROGRESS.md`, `TECH_STACK.md` and `REPO_STRUCTURE.md` are retired; what was still true moved into the new documents. README: `git clone` install step, `CLAUDE_CONFIG_DIR`, examples checked against the default policy. SECURITY.md: supported versions (latest alpha only). `moat --help` says what the operating system does and does not enforce.
 
 [Unreleased]: https://github.com/crocodile-labs/openmoat/compare/v0.32.0...HEAD
+[0.32.0-dc1]: https://github.com/marlon-costa-dc/openmoat/compare/v0.32.0...v0.32.0-dc1
 [0.32.0]: https://github.com/crocodile-labs/openmoat/compare/v0.31.0...v0.32.0
 [0.31.0]: https://github.com/crocodile-labs/openmoat/compare/v0.30.0...v0.31.0
 [0.30.0]: https://github.com/crocodile-labs/openmoat/compare/v0.29.0...v0.30.0

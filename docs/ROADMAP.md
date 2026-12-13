@@ -15,7 +15,7 @@ marks a feature that works but may still change.
 
 ## Where it is today
 
-The latest release is `0.32.0`, from GitHub Releases, the Homebrew tap and crates.io
+The latest release is `0.32.0-dc1`, from GitHub Releases, the Homebrew tap and crates.io
 ([INSTALL.md](INSTALL.md)).
 
 **Release stage:** 0.x, usable daily, before 1.0. ADR-013's first two stages are
