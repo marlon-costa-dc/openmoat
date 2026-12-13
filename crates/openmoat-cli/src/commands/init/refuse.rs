@@ -137,12 +137,17 @@ fn drift(home: &Home, lock: &integrity::Lock, declared: Option<&str>) -> Vec<Str
 }
 
 /// Refuse, before anything is written, a binary an agent could replace; the
-/// sandboxes' writable directories come from the policy `init` will apply.
-pub(super) fn refuse_writable_binary(home: &Home, binary: &std::path::Path) -> Result<()> {
-    let policy = if home.policy_path().exists() {
-        home.load_policy()
-    } else {
-        Ok(Policy::parse(DEFAULT_POLICY)?)
+/// sandboxes' writable directories come from the policy `init` will apply:
+/// the `declared` one `init --policy` writes in place of the installed one.
+pub(super) fn refuse_writable_binary(
+    home: &Home,
+    binary: &std::path::Path,
+    declared: Option<&str>,
+) -> Result<()> {
+    let policy = match declared {
+        Some(text) => Ok(Policy::parse(text)?),
+        None if home.policy_path().exists() => home.load_policy(),
+        None => Ok(Policy::parse(DEFAULT_POLICY)?),
     };
     // A policy that does not lint is reported by `sandboxes`, which then
     // writes no sandbox, so there are no sandbox grants to check.

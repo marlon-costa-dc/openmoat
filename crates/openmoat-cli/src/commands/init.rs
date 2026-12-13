@@ -51,7 +51,13 @@ pub fn run(args: &InitArgs) -> Result<Code> {
     }
     let home = Home::locate()?;
     let binary = crate::install::hook_binary()?;
-    refuse_writable_binary(&home, &binary)?;
+    // The policy the declared control plane rendered (ADR-104), read and
+    // linted. The re-pin review runs on it before it is written, so a
+    // loosening in it still needs `--accept-widening` and a refusal leaves the
+    // installed policy and its lock as they were; the sandboxes it grants are
+    // the ones the binary is checked against.
+    let declared = installer::declared_policy(args.policy.as_deref(), dry_run)?;
+    refuse_writable_binary(&home, &binary, declared.as_deref())?;
     let snapshot = state::search_path(&home)?;
     // In JSON the document is the output: the text is not printed.
     let mut out = if json {
@@ -83,11 +89,6 @@ pub fn run(args: &InitArgs) -> Result<Code> {
             home.environment_path().display()
         )?;
     }
-    // The policy the declared control plane rendered (ADR-104), read and
-    // linted. The re-pin review runs on it before it is written, so a
-    // loosening in it still needs `--accept-widening` and a refusal leaves the
-    // installed policy and its lock as they were.
-    let declared = installer::declared_policy(args.policy.as_deref(), dry_run)?;
     // Whether a lock existed before this run; `repin` below always leaves one.
     let repin = if dry_run {
         refuse::Repin::default()

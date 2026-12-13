@@ -137,3 +137,47 @@ fn init_refuses_a_binary_in_a_temp_directory() {
     assert!(text(&out).contains("temp directory"), "{}", text(&out));
     assert!(!sb.home.join(".moat").exists(), "nothing written");
 }
+
+/// `init --policy` writes the declared policy in place of the installed one,
+/// so the directories its sandboxes may write are the ones the binary is
+/// checked against, whatever the installed policy grants.
+#[test]
+fn init_checks_the_binary_against_the_declared_policy() {
+    let sb = Sandbox::bare_in(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        &[&dir_of(Host::ClaudeCode)],
+    );
+    let root = sb.home.parent().unwrap().to_path_buf();
+    let binary = root.join("tools/moat");
+    install_copy(&binary);
+    let granting = |dir: &str| {
+        format!(
+            "version: 1\nallow:\n  - id: tools\n    fs.write: [\"{}/**\"]\n",
+            root.join(dir).display()
+        )
+    };
+    let declared = root.join("declared.yaml");
+    let init = || {
+        let mut cmd = sb.command_at(&binary);
+        cmd.args(["init", "--policy", declared.to_str().unwrap()])
+            .args(["--dry-run", "--yes"]);
+        output(&mut cmd, None)
+    };
+
+    fs::write(&declared, granting("tools")).unwrap();
+    let out = init();
+    assert_eq!(out.status.code(), Some(USAGE), "{}", text(&out));
+    assert!(text(&out).contains("sandboxes may write"), "{}", text(&out));
+    assert!(
+        !hook_file(&sb, Host::ClaudeCode).exists(),
+        "nothing written"
+    );
+
+    // An installed policy granting the binary's directory is replaced.
+    let moat = sb.home.join(".moat");
+    fs::create_dir_all(&moat).unwrap();
+    fs::write(moat.join("policy.yaml"), granting("tools")).unwrap();
+    fs::write(&declared, granting("work")).unwrap();
+    let out = init();
+    assert_eq!(out.status.code(), Some(OK), "{}", text(&out));
+}
