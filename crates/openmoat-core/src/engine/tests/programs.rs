@@ -397,3 +397,59 @@ fn unknown_programs_cannot_bypass_installation_pins() {
         assert_eq!(decision.verdict, expected, "{decision:?}");
     }
 }
+
+/// A copy of a pinned program planted in the project (`./git`) is not one the
+/// project vendors: it meets the pin (ADR-008), as in v0.32.0.
+#[test]
+fn a_pinned_program_planted_in_the_project_meets_its_pin() {
+    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  git: ['/usr/bin/git']\n");
+    let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
+    for command in [
+        "./git status",
+        "/p/sub/git status",
+        "cd sub && ./git status",
+    ] {
+        let decision = compiled.decide_with_projects(
+            &shell(command),
+            &MapResolver::default(),
+            &NoResolver,
+            &Projects,
+        );
+        assert_eq!(decision.verdict, Verdict::Deny, "{command}: {decision:?}");
+        assert_eq!(decision.rules, [crate::rule_id::EXECUTABLES], "{command}");
+    }
+}
+
+/// A `cd` inside a subshell does not move the commands after it: the
+/// program is still checked from the directory the line started in.
+#[test]
+fn a_cd_in_a_subshell_does_not_move_a_later_program() {
+    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
+    let elsewhere = EvalContext {
+        cwd: "/elsewhere".to_owned(),
+        project: None,
+        ..ctx()
+    };
+    let compiled = CompiledPolicy::compile(&p, &elsewhere).unwrap();
+    let decision = compiled.decide_with_projects(
+        &shell("(cd /p/sub); .venv/bin/python3 --version"),
+        &MapResolver::default(),
+        &NoResolver,
+        &Projects,
+    );
+    assert_eq!(decision.verdict, Verdict::Deny, "{decision:?}");
+    assert_eq!(decision.rules, [crate::rule_id::EXECUTABLES]);
+}
+
+#[test]
+fn program_directory_tracking_is_bounded_across_subshells() {
+    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
+    let compiled = CompiledPolicy::compile(&p, &outside()).unwrap();
+    let decision = compiled.decide_with_projects(
+        &shell("(cd a); (cd b); (cd c); (cd d); (cd e); echo ok"),
+        &MapResolver::default(),
+        &NoResolver,
+        &Projects,
+    );
+    assert_eq!(decision.verdict, Verdict::Review);
+}
