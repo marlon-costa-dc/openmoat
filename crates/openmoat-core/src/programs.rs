@@ -132,6 +132,19 @@ impl ProgramResolver for MapResolver {
     }
 }
 
+/// Only a pinned relative program needs a directory to check its identity.
+pub(crate) fn needs_directory(
+    word: &str,
+    pins: &BTreeMap<String, Vec<String>>,
+    resolver: &dyn ProgramResolver,
+) -> bool {
+    let name = basename(word);
+    !word.starts_with('/')
+        && word.contains(['/', '\\'])
+        && (pins.get(name).is_some_and(|paths| !paths.is_empty())
+            || resolver.pinned(name).is_some())
+}
+
 /// Check one command's program against policy pins and installation pins.
 ///
 /// `argv0` is the command as written; `policy_pins` is the policy's

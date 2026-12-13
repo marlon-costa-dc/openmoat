@@ -431,15 +431,15 @@ fn owned_and_borrowed_compilation_decide_the_same() {
 fn a_cd_moves_where_a_relative_program_resolves() {
     let ctx = ctx();
     assert_eq!(
-        cd_target(&["cd".into(), "repo".into()], &ctx, &ctx.cwd),
+        ctx.cd_target(&["cd".into(), "repo".into()], &ctx.cwd),
         Some("/p/repo".into())
     );
     assert_eq!(
-        cd_target(&["cd".into(), "/tmp/x".into()], &ctx, &ctx.cwd),
+        ctx.cd_target(&["cd".into(), "/tmp/x".into()], &ctx.cwd),
         Some("/tmp/x".into())
     );
-    assert_eq!(cd_target(&["cd".into(), "-".into()], &ctx, &ctx.cwd), None);
-    assert_eq!(cd_target(&["ls".into()], &ctx, &ctx.cwd), None);
+    assert_eq!(ctx.cd_target(&["cd".into(), "-".into()], &ctx.cwd), None);
+    assert_eq!(ctx.cd_target(&["ls".into()], &ctx.cwd), None);
 }
 
 /// A program the project vendors is the project's choice: a pin is about the

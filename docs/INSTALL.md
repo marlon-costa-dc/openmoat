@@ -963,6 +963,10 @@ The policy format and the commands may still change before 1.0
 
 ### AI Hub managed upgrades
 
+The fork publishes `0.32.0-dc1` for Linux x86-64 (GNU) only. Linux arm64,
+both macOS architectures and Windows x64 await native builds and verification
+under `aihub-zg8hv.8`. The upstream platform list does not apply to this release.
+
 [AI Hub ADR-0030](https://github.com/datacosmos-br/ai-hub/blob/dev/docs/adr/0030-install-worktree-deploy-published-release.md#amendment-2026-12-13-openmoat-returns-for-opencode-only-permissive-first)
 limits rollout to OpenCode. Before enabling hooks, qualify the released binary
 in a disposable home. Invoke the anchored console directly with a clean

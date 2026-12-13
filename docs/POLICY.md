@@ -1042,29 +1042,31 @@ unlisted hosts. The atom never appears in a session that read no secret.
   included) to that list. It only extends: a policy cannot remove a built-in path, and
   `openmoat policy lint` rejects a `!` exclusion as well as a glob that does not compile.
   Without the key, the built-in list applies alone.
-- **Metadata tools.** A few MCP tools return the browser's own bookkeeping,
-  not what a page says: their result does not taint the session, and a file the session
-  writes after only such a result carries no provenance (§4.1.1). The built-in list
-  (`taint.rs`, generated from each host spec's `builtin_mcp`, a server the agent provides
-  itself) is Claude in Chrome's tab, window, browser and shortcut lists:
+- **Metadata tools.** A few MCP tools return only host bookkeeping. Their result
+  does not taint the session. A file written after only such a result carries no
+  provenance (§4.1.1). The built-in list
+  (`taint.rs`, generated from each host spec's `builtin_mcp`) includes Claude in
+  Chrome's tab, window, browser and shortcut lists:
   `mcp__claude-in-chrome__tabs_context_mcp`, `tabs_create_mcp`, `tabs_close_mcp`,
   `list_connected_browsers`, `select_browser`, `switch_browser`, `resize_window` and
-  `shortcuts_list`. A page sets its own title and URL, so their output is still read for
-  injected input (§4.1.2): a host, path or command in a tab's title or URL is kept with the
+  `shortcuts_list`, and the Claude desktop app's task list and closing box,
+  `mcp__ccd_turn__update_plan` and `mcp__ccd_turn__wrap_up`, which the app provides to
+  the Claude Code session it runs. OpenMoat still checks for injected input (§4.1.2).
+  It keeps a host, path or command in a tab's title or URL with the
   tool as its source, and a later `curl` to that host needs review (`injected-input`).
   Every tool that returns a page's content still taints the session as before:
   `get_page_text`, `read_page`, `find`, `navigate`, `javascript_tool`,
   `read_console_messages`, `read_network_requests`, `computer` (screenshots),
   `gif_creator`, `upload_image`, `form_input`, `file_upload`, `shortcuts_execute`, and every
   tool of every other server, a tool of the same name on another server included.
-  The built-in list is for the Claude in Chrome that Claude Code provides itself, which no
-  MCP configuration file defines. A server an agent's MCP configuration defines under the
-  name `claude-in-chrome` is another program that took the name: once a person accepted
-  it (until then its calls are denied, `mcp-server-changed`), OpenMoat adds its name to
-  `taint.defined_servers` when it decides a call, and every result of it taints the
-  session, its tab lists too (the same holds for any server a host spec names as its own); `openmoat mcp accept` says so when it shows such a server
-  (ADR-069). `taint: { defined_servers: [claude-in-chrome] }` in the policy turns the
-  built-in list off by hand; the list can only make more results taint.
+  The built-in list applies only to servers the host provides itself. An agent's MCP
+  configuration may define another program as `claude-in-chrome` or `ccd_turn`.
+  OpenMoat denies its calls (`mcp-server-changed`) until a person accepts it.
+  After acceptance, OpenMoat adds its name to `taint.defined_servers` when deciding
+  a call. Every result from that server then taints the session, including metadata.
+  `openmoat mcp accept` explains this when it shows such a server (ADR-069).
+  `taint: { defined_servers: [claude-in-chrome] }` disables the built-in exemption
+  for that server by hand. The list can only make more results taint.
   `taint: { metadata_tools: [<name>, …] }` adds another server's tools, each by its full
   name (`mcp__<server>__<tool>`, compared exactly; `openmoat policy lint` rejects a
   wildcard and warns while the list names a tool). List only a tool whose result is the
@@ -2392,13 +2394,14 @@ After installing a tool in a new location, re-run `openmoat init` or `openmoat d
 The declared control plane records the PATH it renders as the snapshot in the same
 transaction as the policy and the lock; its plan reports the snapshot as changed when it
 differs, so a deploy converges it. A pin matches the file it names, not one spelling, and
-a program named by a path inside the project root the caller resolves is the project's
-choice, not a search-path hijack. A program word known only at run time (`$CMD status`,
+a program vendored under the resolved project root in `.venv/bin` or
+`node_modules/.bin` is the project's choice. Other local copies still meet the pin. A program word known only at run time (`$CMD status`,
 `$(printf git) status`, a glob) cannot match a pin; the command is reviewed under rule
 `UNPARSEABLE` instead of passing as an unpinned name.
 Relative programs are checked in every working directory the shell classifier considers
-possible: a failed or conditional `cd` keeps the earlier directory, and a subshell restores it
-when it closes. `env -C` / `--chdir` changes only its child's directory, including nested
+possible. Pin checks conservatively retain earlier and nested directories across
+conditional commands and subshells. If the candidate limit is exceeded, a pinned
+relative path needs review. `env -C` / `--chdir` changes only its child's directory, including nested
 wrappers and options supplied through `-S`; the parent shell keeps its directory. Its last
 directory option is resolved against the caller's directory, and an unknown target cannot
 exempt a relative program. A leading unquoted tilde expands before env changes directory or

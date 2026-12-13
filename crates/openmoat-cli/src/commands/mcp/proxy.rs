@@ -107,7 +107,8 @@ pub fn run(args: &McpProxyArgs) -> Result<Code> {
             &*host,
             &note,
         );
-        let _ = done.send(process::Pump::Server(pumped));
+        let pending = pumped.map(|()| relay.has_pending_replies());
+        let _ = done.send(process::Pump::Server(pending));
     });
     Ok(if process::supervise(child, &finished, note)? {
         Code::Ok

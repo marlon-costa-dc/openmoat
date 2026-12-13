@@ -512,54 +512,55 @@ impl CompiledPolicy<'_> {
             ),
             _ => Vec::new(),
         };
-        let mut cwd = self.ctx.cwd.clone();
+        // Every directory the line may be in: a `cd` inside a subshell
+        // (`(cd ~/p); ./tool`) does not move the commands after it, and which
+        // one ran is not tracked here, so each relative program must pass in
+        // all of them (as `shell::cwd` keeps every directory for paths).
+        let mut dirs = vec![self.ctx.cwd.clone()];
+        let mut overflow = false;
         let pins = atoms.iter().filter_map(|atom| match atom {
             AtomicAction::Shell { argv } => {
                 // Why: a path-invoked program is written relative to the
                 // directory the shell is in when it runs, and one command
                 // line may move there first (`cd repo && .venv/bin/python`).
-                // Follow a leading `cd` so the identity check below compares
-                // the file that actually runs, not the call's starting
-                // directory.
-                if let Some(next) = cd_target(argv, &self.ctx, &cwd) {
-                    cwd = next;
+                // Follow a `cd` so the identity check below compares the file
+                // that actually runs, not the call's starting directory.
+                let moved: Vec<String> = dirs
+                    .iter()
+                    .filter_map(|cwd| self.ctx.cd_target(argv, cwd))
+                    .collect();
+                for next in moved {
+                    if !dirs.contains(&next) {
+                        if dirs.len() == crate::shell::MAX_DIRS {
+                            overflow = true;
+                            break;
+                        }
+                        dirs.push(next);
+                    }
                 }
                 let site = command_dirs.iter().find(|(command, ..)| command == atom);
                 let child = site
                     .and_then(|(_, dir, _)| dir.as_ref())
                     .map(|dir| dir.to_string_lossy().into_owned());
-                let here = child.as_ref().unwrap_or(&cwd);
+                if overflow
+                    && child.is_none()
+                    && programs::needs_directory(&argv[0], &self.policy.executables, resolver)
+                {
+                    return Some(unparseable(
+                        Verdict::Review,
+                        crate::shell::ClassifyError::TooManyDirectories.to_string(),
+                    ));
+                }
+                let candidates = child.map_or_else(|| dirs.clone(), |dir| vec![dir]);
                 // a quoted `~` names a directory called `~` (`'~/bin/tool'`)
                 let written = &if site.is_some_and(|(_, _, tilde)| *tilde) {
                     format!("./{}", argv[0])
                 } else {
                     argv[0].clone()
                 };
-                let program = if written.contains('/') || written.contains('\\') {
-                    crate::paths::normalise(
-                        written,
-                        &self.ctx.home,
-                        self.ctx.project.as_deref(),
-                        here,
-                    )
-                } else {
-                    written.clone()
-                };
-                // Why (operator 2026-11-24): a program the project itself
-                // vendors — a virtualenv's interpreter, `node_modules/.bin` —
-                // is the project's choice, like the package runner ADR-102
-                // already trusts inside it. Only the resolved project root
-                // exempts it; a bare name, or a path outside that root, still
-                // meets the pin.
-                let under = |root: &str| {
-                    let pattern = format!("{}/**", globset::escape(root.trim_end_matches('/')));
-                    crate::pattern::GlobPattern::compile(&pattern, self.ctx.case_insensitive_paths)
-                        .is_ok_and(|pattern| pattern.is_match(&program))
-                };
-                if projects.root_of(here).as_deref().is_some_and(under) {
-                    return None;
-                }
-                programs::check(&program, &self.policy.executables, resolver)
+                candidates
+                    .iter()
+                    .find_map(|here| self.pin_in(written, here, resolver, projects))
             }
             _ => None,
         });
@@ -643,26 +644,47 @@ impl CompiledPolicy<'_> {
     }
 }
 
-/// The directory a plain `cd <word>` moves to, resolved against `cwd`; `None`
-/// for any other command, `cd -`, or `cd` with no word.
-///
-/// Why: a program named by a relative path runs in the directory the shell is
-/// in at that moment, and one command line may move there first.
-fn cd_target(argv: &[String], ctx: &EvalContext, cwd: &str) -> Option<String> {
-    if argv.first().map(String::as_str) != Some("cd") {
-        return None;
+impl CompiledPolicy<'_> {
+    /// The pin decision for program word `written` run from directory `here`.
+    fn pin_in(
+        &self,
+        written: &str,
+        here: &str,
+        resolver: &dyn ProgramResolver,
+        projects: &dyn crate::programs::ProjectResolver,
+    ) -> Option<Decision> {
+        let program = if written.contains('/') || written.contains('\\') {
+            crate::paths::normalise(written, &self.ctx.home, self.ctx.project.as_deref(), here)
+        } else {
+            written.to_owned()
+        };
+        // Why (operator 2026-11-24): a program the project itself vendors (a
+        // virtualenv's interpreter, `node_modules/.bin`) is the project's
+        // choice, like the package runner ADR-102 already trusts inside it.
+        // Only those directories under the resolved project root exempt it: a
+        // copy of a pinned program planted anywhere else in the project
+        // (`./git`) still meets the pin (ADR-008), as do a bare name and a
+        // path outside the root.
+        let vendored = |root: &str| {
+            let root = globset::escape(root.trim_end_matches('/'));
+            VENDORED_BIN_DIRS.iter().any(|bin| {
+                crate::pattern::GlobPattern::compile(
+                    &format!("{root}/**/{bin}/*"),
+                    self.ctx.case_insensitive_paths,
+                )
+                .is_ok_and(|pattern| pattern.is_match(&program))
+            })
+        };
+        if projects.root_of(here).as_deref().is_some_and(vendored) {
+            return None;
+        }
+        programs::check(&program, &self.policy.executables, resolver)
     }
-    let word = argv.get(1)?;
-    if word.starts_with('-') {
-        return None;
-    }
-    Some(crate::paths::normalise(
-        word,
-        &ctx.home,
-        ctx.project.as_deref(),
-        cwd,
-    ))
 }
+
+/// The directories a project vendors its own programs into, relative to any
+/// directory below its root.
+const VENDORED_BIN_DIRS: [&str; 2] = [".venv/bin", "node_modules/.bin"];
 
 /// Input that cannot be classified: the policy's catch-all, never `allow` (ADR-025).
 fn unparseable(verdict: Verdict, reason: String) -> Decision {
