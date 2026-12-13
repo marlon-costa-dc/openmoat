@@ -257,7 +257,9 @@ Fork release on top of upstream v0.32.0.
 ### Changed
 - The README follows the order of openmoat.dev: the quick start with two commands per OS, what `openmoat init` asks and how to undo it, the example verdicts, a "Where to use it" table of the seven situations with each one's first command and guide, the parts in one line each, one short row per agent, the decision path in five steps, proof and limits. A new `docs/FEATURES.md` lists every feature with what it does, which agents and operating systems it works with, how to turn it on and its page; its agent tables, and the README's, are generated from the agents' specs and a test fails when they drift. `docs/USAGE.md` gains a "Where to use it" section ([#842](https://github.com/crocodile-labs/openmoat/pull/842)).
 
-## [0.24.0-dc5] (unreleased candidate) - 2026-11-24
+## [0.24.0-dc5] - 2026-11-24
+
+Unreleased candidate from fork PR #19.
 
 ### Added
 - The anchored `init` records the PATH the control plane renders as the machine's snapshot in the same transaction that installs the policy and pins the lock, and its plan reports the snapshot as changed when it differs. A deploy heals a stale snapshot without a second command or a separate transaction ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
