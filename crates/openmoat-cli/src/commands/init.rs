@@ -15,6 +15,7 @@ use openmoat_core::{DEFAULT_POLICY, Policy};
 use openmoat_hosts::Host;
 
 use crate::cli::InitArgs;
+use crate::environment::Snapshot;
 use crate::exit::Code;
 use crate::home::Home;
 use crate::install::{HookLayout, HostConfig, Outcome, Recorded, dir_variable, env_config_dir};
@@ -58,7 +59,17 @@ pub fn run(args: &InitArgs) -> Result<Code> {
     // the ones the binary is checked against.
     let declared = installer::declared_policy(args.policy.as_deref(), dry_run)?;
     refuse_writable_binary(&home, &binary, declared.as_deref())?;
+    // Why (operator 2026-11-24): the environment snapshot is part of what the
+    // install trusts, so the control plane that renders the PATH records it in
+    // this same transaction. A person at a terminal may too; every other
+    // unattended run keeps the recorded snapshot (`unattended.rs`).
+    let person = crate::terminal::person_for("openmoat init");
+    let control_plane = installer::authorized();
+    let trusted = person || control_plane;
     let snapshot = state::search_path(&home)?;
+    let environment_changed = snapshot.as_ref().is_some_and(|captured| {
+        Snapshot::load_in(&home).map_or(true, |stored| captured.differs(&stored))
+    });
     // In JSON the document is the output: the text is not printed.
     let mut out = if json {
         Deferred::quiet()
@@ -105,12 +116,11 @@ pub fn run(args: &InitArgs) -> Result<Code> {
     // No person over an existing lock: what the lock trusts stays (`unattended.rs`).
     // A person may run a binary the lock does not record yet: moving the hooks
     // to it is what `init` is for.
-    let unattended =
-        unattended::applies(lock_existed, crate::terminal::person_for("openmoat init"));
+    let unattended = unattended::applies(lock_existed, person);
     // The declared control plane installs an engine release, so moving the
     // hooks to its binary is its job; every other unattended run keeps the
     // recorded binary (ADR-104).
-    if unattended && !installer::authorized() {
+    if unattended && !control_plane {
         let recorded = crate::install::self_paths::recorded_binary(&home)?;
         unattended::refuse_other_binary(&recorded, &binary)?;
     }
@@ -122,7 +132,14 @@ pub fn run(args: &InitArgs) -> Result<Code> {
         installer::install_declared_policy(&home, text, &mut detail)?;
     }
     let mut steps = summary::Steps {
-        update: state::write(&home, dry_run, unattended, snapshot.as_ref(), &mut detail)?,
+        update: state::write(
+            &home,
+            dry_run,
+            unattended,
+            trusted,
+            snapshot.as_ref(),
+            &mut detail,
+        )?,
         ..summary::Steps::default()
     };
     if !dry_run {
@@ -207,6 +224,7 @@ pub fn run(args: &InitArgs) -> Result<Code> {
             hooks_only,
             steps: &steps,
             lock: lock.as_ref(),
+            environment_changed,
         };
         json::print(&home, &binary, installed, &run)?;
     }

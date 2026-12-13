@@ -109,15 +109,24 @@ pub(super) struct Outcome<'a> {
     pub steps: &'a summary::Steps,
     /// The lock this run wrote; `None` in a dry run.
     pub lock: Option<&'a Lock>,
+    /// The search path differs from the recorded snapshot.
+    pub environment_changed: bool,
 }
 
 /// Print the document for `run` and the agents it set up.
 pub(super) fn print(
     home: &Home,
     binary: &Path,
-    hosts: Vec<InstalledHost>,
+    mut hosts: Vec<InstalledHost>,
     run: &Outcome<'_>,
 ) -> Result<()> {
+    // The plan says changed when the declared PATH differs from the recorded
+    // snapshot, so a deploy installs and records it in the same transaction.
+    if run.environment_changed {
+        for host in &mut hosts {
+            host.changed = true;
+        }
+    }
     // The hash the lock recorded for the binary; a dry run writes no lock.
     let binary_sha256 = match run.lock {
         Some(lock) => lock.binary_sha256.clone(),
@@ -144,7 +153,7 @@ pub(super) fn print(
         lock_path: home.lock_path().display().to_string(),
         policy_path: home.policy_path().display().to_string(),
         environment_path: home.environment_path().display().to_string(),
-        changed: run.steps.changed,
+        changed: run.steps.changed || run.environment_changed,
         lock_entries_count: run.lock.map(|lock| lock.entries.len()),
         policy_update: run.steps.update.as_deref(),
         hosts,

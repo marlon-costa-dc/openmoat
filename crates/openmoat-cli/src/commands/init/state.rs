@@ -11,12 +11,14 @@ use crate::render::Deferred;
 
 /// OpenMoat's own state: the directory, the default policy (kept when there is
 /// one), the audit log and the search-path snapshot `snapshot` (the recorded
-/// one kept when `unattended` or when [`search_path`] found nothing); the
+/// one kept when `unattended` and not `trusted`, or when [`search_path`]
+/// found nothing); the
 /// update a kept policy can take from this release's default.
 pub(super) fn write(
     home: &Home,
     dry_run: bool,
     unattended: bool,
+    trusted: bool,
     snapshot: Option<&Snapshot>,
     out: &mut Deferred,
 ) -> Result<Option<String>> {
@@ -85,7 +87,7 @@ pub(super) fn write(
             "would environment      {}",
             home.environment_path().display()
         )?;
-    } else if unattended && home.environment_path().is_file() {
+    } else if unattended && !trusted && home.environment_path().is_file() {
         writeln!(
             out,
             "· environment      {} kept: no person at a terminal to record a new search path",
