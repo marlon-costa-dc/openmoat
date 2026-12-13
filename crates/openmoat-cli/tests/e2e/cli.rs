@@ -43,6 +43,48 @@ fn init_preview_validates_declared_policy_without_installing_it() {
     assert!(!sb.home.join(".moat/policy.lock").exists());
 }
 
+/// The sandbox line of a `--policy` preview: what the policy `init` will write
+/// grants each agent, not what the installed one does.
+#[test]
+fn init_preview_shows_the_sandboxes_of_the_declared_policy() {
+    let preview = |installed: Option<&str>, declared: &str| {
+        let sb = Sandbox::bare(&[".claude"]);
+        let policy = sb.home.join("declared.yaml");
+        std::fs::write(&policy, declared).unwrap();
+        let moat = sb.home.join(".moat");
+        if let Some(installed) = installed {
+            std::fs::create_dir_all(&moat).unwrap();
+            std::fs::write(moat.join("policy.yaml"), installed).unwrap();
+        }
+        let out = sb.moat(&[
+            "init",
+            "--policy",
+            policy.to_str().unwrap(),
+            "--dry-run",
+            "--yes",
+            "--verbose",
+        ]);
+        assert_eq!(out.status.code(), Some(OK), "{}", stderr(&out));
+        let shown = stdout(&out);
+        assert!(!moat.join("policy.lock").exists(), "nothing written");
+        assert_eq!(
+            std::fs::read_to_string(moat.join("policy.yaml"))
+                .ok()
+                .as_deref(),
+            installed,
+            "installed policy untouched"
+        );
+        let line = shown.lines().find(|l| l.contains("(sandbox ")).unwrap();
+        line[line.find("(sandbox ").unwrap()..].to_string()
+    };
+    let declared = "version: 1\nallow:\n  - id: w\n    fs.write: [\"/zz-declared/**\"]\n";
+    let installed = std::fs::read_to_string(default_policy()).unwrap();
+    let from_declared = preview(Some(declared), declared);
+    assert_eq!(preview(Some(&installed), declared), from_declared);
+    assert_eq!(preview(None, declared), from_declared);
+    assert_ne!(preview(Some(&installed), &installed), from_declared);
+}
+
 fn check(sb: &Sandbox, action: &str, extra: &[&str]) -> Output {
     let policy = default_policy();
     let project = repo_root();

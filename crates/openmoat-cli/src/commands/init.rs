@@ -116,7 +116,7 @@ pub fn run(args: &InitArgs) -> Result<Code> {
     }
     // Asked before anything is written, so declining everything changes nothing
     // but OpenMoat's own state directory.
-    let hosts = choose_hosts(&home, args, &binary, &mut out)?;
+    let hosts = choose_hosts(&home, args, &binary, declared.as_deref(), &mut out)?;
 
     if let Some(text) = declared.as_deref().filter(|_| !dry_run) {
         installer::install_declared_policy(&home, text, &mut detail)?;
@@ -142,7 +142,14 @@ pub fn run(args: &InitArgs) -> Result<Code> {
         )?);
     }
     if !hooks_only {
-        steps.changed |= sandboxes(&home, &binary, &hosts, dry_run, &mut files)?;
+        steps.changed |= sandboxes(
+            &home,
+            &binary,
+            &hosts,
+            declared.as_deref(),
+            dry_run,
+            &mut files,
+        )?;
     }
     if args.managed.managed {
         managed::write(&home, &binary, &hosts, dry_run, files.out)?;
@@ -336,6 +343,7 @@ fn choose_hosts(
     home: &Home,
     args: &InitArgs,
     binary: &std::path::Path,
+    declared: Option<&str>,
     out: &mut Deferred,
 ) -> Result<Vec<Host>> {
     if let Some(explicit) = &args.hosts {
@@ -384,7 +392,7 @@ fn choose_hosts(
         return Ok(Vec::new());
     }
     // The sandbox settings the policy `init` keeps or installs gives each agent.
-    let plan = sandbox_plan(home, binary).ok();
+    let plan = sandbox_plan(home, binary, declared).ok();
     let asking = ask::Asking {
         plan: plan.as_ref(),
         verbose: args.verbose,
@@ -438,10 +446,12 @@ fn record(home: &Home, hosts: &[Host], unattended: bool) -> Result<()> {
     recorded.save(home)
 }
 
-/// The sandbox plan for the policy in place, or the default one `init` would
-/// install.
-fn sandbox_plan(home: &Home, binary: &std::path::Path) -> Result<Plan> {
-    let policy = if home.policy_path().exists() {
+/// The sandbox plan for the `declared` policy `init --policy` writes, else the
+/// policy in place, else the default one `init` would install.
+fn sandbox_plan(home: &Home, binary: &std::path::Path, declared: Option<&str>) -> Result<Plan> {
+    let policy = if let Some(text) = declared {
+        Policy::parse(text)?
+    } else if home.policy_path().exists() {
         home.load_policy()?
     } else {
         Policy::parse(DEFAULT_POLICY)?
@@ -457,6 +467,7 @@ fn sandboxes(
     home: &Home,
     binary: &std::path::Path,
     hosts: &[Host],
+    declared: Option<&str>,
     dry_run: bool,
     files: &mut Writers<'_>,
 ) -> Result<bool> {
@@ -467,7 +478,7 @@ fn sandboxes(
     if selected.is_empty() {
         return Ok(false);
     }
-    let plan = match sandbox_plan(home, binary) {
+    let plan = match sandbox_plan(home, binary, declared) {
         Ok(plan) => plan,
         Err(e) => {
             writeln!(files.out, "✗ sandbox          not written: {e:#}")?;
