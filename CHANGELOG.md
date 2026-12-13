@@ -255,6 +255,42 @@ Fork release on top of upstream v0.32.0.
 ### Changed
 - The README follows the order of openmoat.dev: the quick start with two commands per OS, what `openmoat init` asks and how to undo it, the example verdicts, a "Where to use it" table of the seven situations with each one's first command and guide, the parts in one line each, one short row per agent, the decision path in five steps, proof and limits. A new `docs/FEATURES.md` lists every feature with what it does, which agents and operating systems it works with, how to turn it on and its page; its agent tables, and the README's, are generated from the agents' specs and a test fails when they drift. `docs/USAGE.md` gains a "Where to use it" section ([#842](https://github.com/crocodile-labs/openmoat/pull/842)).
 
+## [0.24.0-dc5] - 2026-11-24
+
+### Added
+- The anchored `init` records the PATH the control plane renders as the machine's snapshot in the same transaction that installs the policy and pins the lock, and its plan reports the snapshot as changed when it differs. A deploy heals a stale snapshot without a second command or a separate transaction ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+
+### Fixed
+- A program pin matches the file it names, not one spelling: a distribution's hardlink (`/usr/bin/git` and `/usr/sbin/git` are one inode) and a project's virtualenv link to the recorded interpreter pass, while a planted copy is still denied. A program named by an explicit path inside the directory the command runs in, or inside the project root, is the project's own choice and is not checked against a machine pin ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- A linked worktree with no `.moat/policy.yaml` of its own reads the main checkout's, so the repository's rules apply where its agents work ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+
+## [0.24.0-dc4] - 2026-11-23
+
+### Added
+- The published release embeds `OPENMOAT_INSTALLER_ANCHOR` — the launcher path and SHA-256 of the local control plane — and accepts `init --policy`, `mcp accept` and `sandbox sync` from that caller alone, so a host policy can be installed without a person at a terminal and every other process stays refused ([#15](https://github.com/marlon-costa-dc/openmoat/pull/15)).
+
+### Changed
+- A `-dc` release skips the upstream registry publishers (crates.io, npm, Homebrew): those trusted-publishing identities belong to the upstream repository, so a fork release run is green and its verdict means what it says ([#16](https://github.com/marlon-costa-dc/openmoat/pull/16)).
+
+## [0.24.0-dc3] - 2026-11-21
+
+### Fixed
+- Claude Desktop's task list and wrap-up tools no longer taint later writes. Content returned by other MCP tools still does.
+- Keep the deciding rule's guidance when a blocked Claude call also contains allowed actions.
+- Isolate shell pipeline patterns and carry unseen reviews into session taint.
+- Give accepted MCP requests time to finish after client EOF while keeping idle servers on the shorter shutdown timeout.
+- Report a protocol failure when an MCP server exits successfully with accepted requests unanswered.
+
+## [0.24.0-dc2] - 2026-11-20
+
+### Added
+- `openmoat init --hooks-only --format json` for scoped hook planning and installation ([#846](https://github.com/crocodile-labs/openmoat/pull/846)).
+- Shell wrapper unwrapping for `rtk` and `direnv exec` ([#845](https://github.com/crocodile-labs/openmoat/pull/845)).
+
+### Fixed
+- Map Antigravity 2.0 `read_file`, `write_file`, and `edit_file` (`Path`) in `antigravity-cli` ([#844](https://github.com/crocodile-labs/openmoat/pull/844)).
+- Correlate attributed Codex MCP calls with exact hook tickets, issue tickets only after audit writes, and bound stdio MCP upstream shutdown ([#847](https://github.com/crocodile-labs/openmoat/pull/847)).
+
 ## [0.24.0] - 2026-11-20
 
 ### Added
@@ -1636,6 +1672,9 @@ First beta and first release that is not a GitHub pre-release.
 [0.27.0]: https://github.com/crocodile-labs/openmoat/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/crocodile-labs/openmoat/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/crocodile-labs/openmoat/compare/v0.24.0...v0.25.0
+[0.24.0-dc3]: https://github.com/marlon-costa-dc/openmoat/compare/v0.24.0-dc2...v0.24.0-dc3
+[0.24.0-dc4]: https://github.com/marlon-costa-dc/openmoat/compare/v0.24.0-dc3...v0.24.0-dc4
+[0.24.0-dc5]: https://github.com/marlon-costa-dc/openmoat/compare/v0.24.0-dc4...v0.24.0-dc5
 [0.24.0]: https://github.com/crocodile-labs/openmoat/compare/v0.23.1...v0.24.0
 [0.23.1]: https://github.com/crocodile-labs/openmoat/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/crocodile-labs/openmoat/compare/v0.22.1...v0.23.0

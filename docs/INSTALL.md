@@ -961,6 +961,18 @@ kinds of change have happened:
 The policy format and the commands may still change before 1.0
 ([README](../README.md#status)); every such change has a CHANGELOG line.
 
+### AI Hub managed upgrades
+
+[AI Hub ADR-0030](https://github.com/datacosmos-br/ai-hub/blob/dev/docs/adr/0030-install-worktree-deploy-published-release.md#amendment-2026-12-13-openmoat-returns-for-opencode-only-permissive-first)
+limits rollout to OpenCode. Before enabling hooks, qualify the released binary
+in a disposable home. Invoke the anchored console directly with a clean
+environment. Preview the rendered settings and lock together. Change the
+baseline concurrently and verify that refusal leaves both files byte-identical.
+Interrupt publication and verify recovery. After a successful deployment,
+run the installed guard against the new settings, check that the lock pins
+the released binary and the rendered bytes, then deploy again and verify
+that nothing changes.
+
 ## Keep `openmoat proxy` running as a user service
 
 The egress proxy records every connection and injects brokered secrets. The
