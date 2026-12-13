@@ -632,6 +632,30 @@ Then, in a terminal of your own:
    configuration, the agents' plugin folders), so nothing you already had is held
    ([POLICY.md §5.5](POLICY.md#55-other-hooks-the-agents-run-hooksforeign), ADR-138).
 
+### AI Hub managed upgrades
+
+The fork release candidate targets Linux x86-64 (GNU) only. Linux arm64,
+both macOS architectures and Windows x64 await native builds and verification
+under `aihub-zg8hv.8`. The upstream platform list does not qualify these fork assets.
+
+AI Hub enables an OpenMoat hook cohort only after the engine can stage the exact
+settings and lock together under its declared installer identity.
+[AI Hub ADR-0030](https://github.com/datacosmos-br/ai-hub/blob/dev/docs/adr/0030-install-worktree-deploy-published-release.md#amendment-2026-11-24-later-the-engine-stays-off-until-the-deploy-can-re-pin-atomically)
+records that rollout condition. A successful policy preview alone does not qualify an
+upgrade of pinned settings. The candidate lock must describe the rendered settings bytes
+and the released binary. The native installer must refuse without changing either
+protected file when the observed baseline diverges from the plan. Accepted changes and
+interrupted publication also need to leave a coherent state for readers of the lock.
+
+Qualify the installer in a disposable home first. Invoke the anchored console directly
+with a clean environment. Run the installed guard against the
+new settings after a successful managed upgrade, and compare the settings and lock
+bytes before and after a refusal. Exercise a concurrent change and an interrupted
+publication before enabling a host cohort, then deploy again and verify that nothing
+changes. The
+[13 December rollout decision](https://github.com/datacosmos-br/ai-hub/blob/dev/docs/adr/0030-install-worktree-deploy-published-release.md#amendment-2026-12-13-openmoat-returns-for-opencode-only-permissive-first)
+limits initial activation to OpenCode with a permissive policy; other hosts stay off.
+
 ### From 0.32.0 to 0.32.0-dc1
 
 Datacosmos fork · 2026-12-13 · Marlon Costa ·
@@ -960,22 +984,6 @@ kinds of change have happened:
 
 The policy format and the commands may still change before 1.0
 ([README](../README.md#status)); every such change has a CHANGELOG line.
-
-### AI Hub managed upgrades
-
-The fork publishes `0.32.0-dc1` for Linux x86-64 (GNU) only. Linux arm64,
-both macOS architectures and Windows x64 await native builds and verification
-under `aihub-zg8hv.8`. The upstream platform list does not apply to this release.
-
-[AI Hub ADR-0030](https://github.com/datacosmos-br/ai-hub/blob/dev/docs/adr/0030-install-worktree-deploy-published-release.md#amendment-2026-12-13-openmoat-returns-for-opencode-only-permissive-first)
-limits rollout to OpenCode. Before enabling hooks, qualify the released binary
-in a disposable home. Invoke the anchored console directly with a clean
-environment. Preview the rendered settings and lock together. Change the
-baseline concurrently and verify that refusal leaves both files byte-identical.
-Interrupt publication and verify recovery. After a successful deployment,
-run the installed guard against the new settings, check that the lock pins
-the released binary and the rendered bytes, then deploy again and verify
-that nothing changes.
 
 ## Keep `openmoat proxy` running as a user service
 

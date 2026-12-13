@@ -212,12 +212,19 @@ struct Store {
 }
 
 impl Store {
-    fn list(&mut self, patterns: &[ShellPattern]) -> Result<List, Unsupported> {
+    fn list(
+        &mut self,
+        patterns: &[ShellPattern],
+        target: ShellTarget,
+    ) -> Result<List, Unsupported> {
         let mut list = List {
             pos: Vec::new(),
             neg: Vec::new(),
         };
-        for pattern in patterns {
+        for pattern in patterns
+            .iter()
+            .filter(|p| p.is_pipeline_pattern() == (target == ShellTarget::Pipeline))
+        {
             let key = format!("{:?}", pattern.proof_tokens());
             let at = if let Some(&at) = self.index.get(&key) {
                 at
@@ -244,7 +251,7 @@ impl Store {
         shared: &Shared,
     ) -> Result<Side, Unsupported> {
         side::build(policy, role, shared, target.default(policy), |g, _| {
-            Ok((vec![self.list(g.shell())?], None))
+            Ok((vec![self.list(g.shell(), target)?], None))
         })
     }
 }

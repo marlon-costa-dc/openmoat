@@ -15,7 +15,8 @@
 use std::time::Instant;
 
 use anyhow::{Context as _, Result};
-use openmoat_core::{CompiledPolicy, Decision, Verdict};
+use openmoat_audit::Store;
+use openmoat_core::{Action, CompiledPolicy, Decision, Verdict};
 use openmoat_hosts::{HookEvent, HookRequest, Host};
 
 use crate::context;
@@ -106,9 +107,60 @@ fn kept(host: Host, request: HookRequest, output: &str) -> Result<Decision> {
     // A call a person approved at a review: what ran, beside what they were
     // shown (OWASP ASI09, ADR-110). Last, on this handle: it masks the
     // guard's known secrets from here on.
-    super::shown::ran(store, host, &request, Some(action), || {
-        let decoys = crate::canary::Record::load(&home)?.decoys();
-        crate::secrets::known_with(&policy.secrets, &ctx.home, &decoys.values)
-    })?;
+    super::shown::ran(
+        store,
+        host,
+        &request,
+        Some(action),
+        || {
+            let decoys = crate::canary::Record::load(&home)?.decoys();
+            crate::secrets::known_with(&policy.secrets, &ctx.home, &decoys.values)
+        },
+        |store| confirmed_provenance(store, host, &request, action, &compiled, deadline),
+    )?;
     Ok(Decision::new(Verdict::Allow))
+}
+
+/// A refused call carried no file provenance. Once the host confirms it ran,
+/// observe its actual action with the session's earlier exposure.
+fn confirmed_provenance(
+    store: &Store,
+    host: Host,
+    request: &HookRequest,
+    action: &Action,
+    policy: &CompiledPolicy<'_>,
+    deadline: Instant,
+) -> Result<taint::provenance::Seen> {
+    let mut save = |write: &taint::CacheWrite| write.write(store);
+    let mut progress = taint::Progress {
+        deadline,
+        save: &mut save,
+        every: taint::checkpoint_every(),
+        folded: 0,
+    };
+    let (session, cache) = taint::of_session(
+        store,
+        host,
+        &request.session_id,
+        policy,
+        &policy.context().cwd,
+        &mut progress,
+    )?;
+    if let Some(cache) = cache {
+        cache.write(store);
+    }
+    taint::provenance::observe(
+        store,
+        policy,
+        &taint::provenance::Call {
+            session: &request.session_id,
+            action,
+            content: request.content.as_deref(),
+            // The edit already ran. Reapplying it to the current file would
+            // invent its earlier content; partial writes retain provenance.
+            edits: &[],
+            untrusted: session.taint.untrusted.as_deref(),
+            taint: &session.taint,
+        },
+    )
 }

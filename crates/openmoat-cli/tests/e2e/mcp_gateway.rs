@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::common::{OK, Sandbox, output, stdout, text};
+use crate::common::{FAILED, OK, Sandbox, output, stderr, stdout, text};
 use crate::hosts::dir_of;
 use openmoat_hosts::Host;
 
@@ -93,16 +93,16 @@ impl Gateway {
         command
     }
 
-    fn run(&self, mode: &str, lines: &[String]) -> Output {
-        let input: String = lines.iter().flat_map(|l| [l.as_str(), "\n"]).collect();
-        output(&mut self.proxy(mode), Some(&input))
-    }
-
     /// One session: `lines` from the host, all at once; what the host got.
     fn session(&self, mode: &str, lines: &[String]) -> String {
         let out = self.run(mode, lines);
         assert_eq!(out.status.code(), Some(OK), "{}", text(&out));
         stdout(&out)
+    }
+
+    fn run(&self, mode: &str, lines: &[String]) -> Output {
+        let input: String = lines.iter().flat_map(|l| [l.as_str(), "\n"]).collect();
+        output(&mut self.proxy(mode), Some(&input))
     }
 
     /// What reached the server so far.
@@ -449,14 +449,29 @@ fn the_relay_fixtures_hold_through_the_binary() {
         }
         gw.forget();
         let out = gw.run("silent", &lines);
-        assert!(
-            out.status.code() == Some(OK)
-                || (out.status.code() == Some(crate::common::FAILED)
-                    && text(&out).contains("closed its output with unanswered requests")),
+        let received = gw.received();
+        let mut unanswered = Vec::new();
+        for message in received.iter().flat_map(|message| match message {
+            Value::Array(batch) => batch.as_slice(),
+            one => std::slice::from_ref(one),
+        }) {
+            if message["method"] == "notifications/cancelled" {
+                unanswered.retain(|id| *id != &message["params"]["requestId"]);
+            }
+            if message.get("method").is_some()
+                && let Some(id) = message.get("id")
+            {
+                unanswered.push(id);
+            }
+        }
+        let expected = if unanswered.is_empty() { OK } else { FAILED };
+        assert_eq!(out.status.code(), Some(expected), "{id}: {}", text(&out));
+        assert_eq!(
+            stderr(&out).contains("closed its output with unanswered requests"),
+            !unanswered.is_empty(),
             "{id}: {}",
             text(&out)
         );
-        let received = gw.received();
         let recorded = gw.recorded();
         for call in gw.calls() {
             assert_eq!(call["params"]["name"], "search", "{id}: {recorded}");

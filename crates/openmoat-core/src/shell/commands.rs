@@ -309,7 +309,7 @@ fn classify_as_written(
     let argv: Vec<String> = words.iter().map(|w| w.text.clone()).collect();
     let program = program_name(&argv[0]);
     sink.refuse_dot_dirs(program);
-    super::programs::note(cmd.source_word(idx), sink);
+    super::programs::note(cmd.source_word(idx), ctx, sink)?;
     super::push::note(&argv, program, ctx, sink);
     super::installs::locked::note(&argv, program, ctx, sink);
     super::executes::note(&argv, program, &cmd.reads, ctx, sink);
@@ -318,11 +318,7 @@ fn classify_as_written(
     pipelines::push_substituted_programs(&substituted, &argv, program, sink)?;
 
     let substitution = in_place::substitution(&argv, program);
-    let source = cmd.source_word(idx);
-    sink.site.literal_tilde = source.literal_tilde() && source.text.contains(['/', '\\']);
-    let pushed = push_command(cmd, &argv, program, substitution, ctx, sink);
-    sink.site.literal_tilde = false;
-    pushed?;
+    push_command(cmd, &argv, program, substitution, ctx, sink)?;
     push_kill_substituted(program, words, sink)?;
     kills::note(&argv, program, words, sink)?;
     process_env::note(&argv, program, sink)?;

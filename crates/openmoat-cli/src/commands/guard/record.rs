@@ -91,7 +91,7 @@ pub(super) fn record(host: Host, recorded: Recorded<'_>) -> Result<()> {
     // A call held for a person's review records the exact text the host's
     // prompt shows with it (OWASP ASI09): what was shown, beside what ran
     // (`shown.rs`).
-    let shown = request.and_then(|r| super::shown::with_shown(host, &r.event, told, decision));
+    let shown = request.and_then(|r| super::shown::with_answer(host, &r.event, told, decision));
     let decision = shown.as_ref().unwrap_or(decision);
     let latency_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     let event = NewEvent {
@@ -111,7 +111,7 @@ pub(super) fn record(host: Host, recorded: Recorded<'_>) -> Result<()> {
         // A call that may have run wrote and read what it named (ADR-029); like
         // the row, provenance that cannot be written fails the call.
         if let Some(r) = request
-            && taint::ran(host, decision.verdict)
+            && taint::ran(host, &r.event, decision.verdict)
         {
             provenance.write(&store, id, host.id(), &r.session_id)?;
         }

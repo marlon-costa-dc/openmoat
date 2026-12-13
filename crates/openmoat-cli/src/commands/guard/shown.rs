@@ -9,29 +9,34 @@
 //! `deny`, so nothing of it runs and nothing is shown to approve.
 
 use anyhow::Result;
-use openmoat_audit::{KnownSecrets, NewEvent, RAN_AFTER_REVIEW_TOOL, SHOWN_PREFIX, Store};
+use openmoat_audit::{
+    KnownSecrets, NewEvent, RAN_AFTER_REVIEW_TOOL, REFUSED_REVIEW_REASON, SHOWN_PREFIX, Store,
+};
 use openmoat_core::rule_id::{REVIEW_RAN_AS_SHOWN, REVIEW_RAN_CHANGED};
 use openmoat_core::{Action, Decision, Verdict};
 use openmoat_hosts::{HookEvent, HookRequest, Host};
 
-/// `recorded` with the text the host's prompt shows for `told` (the decision
-/// the host is answered with) when that answer holds the call for review;
-/// `None` otherwise. The text is redacted when recorded, as every reason is.
-pub(super) fn with_shown(
+use crate::taint::provenance::Seen;
+
+/// `recorded` with the actual response to a review: its shown prompt or an
+/// exact refusal receipt. Older rows without a receipt remain conservative.
+/// The text is redacted when recorded, as every reason is.
+pub(super) fn with_answer(
     host: Host,
     event: &HookEvent,
     told: &Decision,
     recorded: &Decision,
 ) -> Option<Decision> {
     let answered = host.answer(event, told);
-    if answered.verdict != Verdict::Review {
-        return None;
-    }
+    let reason = match (told.verdict, answered.verdict) {
+        (Verdict::Review, Verdict::Review) => {
+            format!("{SHOWN_PREFIX}{}", openmoat_hosts::reason_line(&answered))
+        }
+        (Verdict::Review, Verdict::Deny) => REFUSED_REVIEW_REASON.to_owned(),
+        _ => return None,
+    };
     let mut with = recorded.clone();
-    with.reasons.push(format!(
-        "{SHOWN_PREFIX}{}",
-        openmoat_hosts::reason_line(&answered)
-    ));
+    with.reasons.push(reason);
     Some(with)
 }
 
@@ -40,22 +45,23 @@ pub(super) fn with_shown(
 /// held. Nothing for a call without a call id, which no row can be matched by.
 /// `known` gives the secret values the guard masks (read only for a held call):
 /// the action that ran is compared as the guard recorded the held one.
+/// `observe` restores file provenance only for an execution previously refused,
+/// before this handle masks lookup keys.
 pub(super) fn ran(
     mut store: Store,
     host: Host,
     request: &HookRequest,
     ran: Option<&Action>,
     known: impl FnOnce() -> Result<KnownSecrets>,
+    observe: impl FnOnce(&Store) -> Result<Seen>,
 ) -> Result<()> {
     let Some(call_id) = request.call_id.as_deref() else {
         return Ok(());
     };
-    if store
-        .held_for_review(host.id(), &request.session_id, call_id, ran)?
-        .is_none()
-    {
+    let Some(held) = store.held_for_review(host.id(), &request.session_id, call_id, ran)? else {
         return Ok(());
-    }
+    };
+    let provenance = held.refused.then(|| observe(&store)).transpose()?;
     store.set_secrets(known()?);
     let Some(held) = store.held_for_review(host.id(), &request.session_id, call_id, ran)? else {
         return Ok(());
@@ -69,7 +75,9 @@ pub(super) fn ran(
                  {SHOWN_PREFIX}{shown}",
                 held.id
             ),
-            None,
+            // A refused review did not count as an execution. The host's
+            // later report must put its action back into the session history.
+            if held.refused { ran } else { None },
         )
     } else {
         (
@@ -84,7 +92,7 @@ pub(super) fn ran(
         )
     };
     let decision = Decision::single(Verdict::Allow, rule, reason);
-    store.record(&NewEvent {
+    let id = store.record(&NewEvent {
         host: host.id(),
         session_id: &request.session_id,
         call_id: Some(call_id),
@@ -94,6 +102,9 @@ pub(super) fn ran(
         decision: &decision,
         latency_us: 0,
     })?;
+    if let Some(provenance) = provenance {
+        provenance.write(&store, id, host.id(), &request.session_id)?;
+    }
     Ok(())
 }
 

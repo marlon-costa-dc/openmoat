@@ -20,6 +20,10 @@ pub const RAN_AFTER_REVIEW_TOOL: &str = "ran-after-review";
 /// What the reason that records a held call's shown text starts with.
 pub const SHOWN_PREFIX: &str = "shown: ";
 
+/// Exact receipt that a policy review reached the host as a refusal. A later
+/// host mode cannot turn this recorded refusal into a call that may have run.
+pub const REFUSED_REVIEW_REASON: &str = "host-answer: policy review was refused";
+
 /// The row of a call that was held for review, found when it ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldForReview {
@@ -30,6 +34,9 @@ pub struct HeldForReview {
     /// Whether the action that ran, recorded as this handle records actions,
     /// is the one the row holds.
     pub same_action: bool,
+    /// Whether the host was told to refuse this review, so its action was
+    /// not counted as a possible execution.
+    pub refused: bool,
 }
 
 impl Store {
@@ -72,16 +79,15 @@ impl Store {
             }
             None => "null".to_owned(),
         };
-        let shown = serde_json::from_str::<Vec<String>>(&reasons)
-            .ok()
-            .and_then(|all| {
-                all.into_iter()
-                    .find_map(|r| r.strip_prefix(SHOWN_PREFIX).map(str::to_owned))
-            });
+        let reasons = serde_json::from_str::<Vec<String>>(&reasons).unwrap_or_default();
+        let shown = reasons
+            .iter()
+            .find_map(|r| r.strip_prefix(SHOWN_PREFIX).map(str::to_owned));
         Ok(Some(HeldForReview {
             id: EventId(id),
             shown,
             same_action: ran == action,
+            refused: reasons.iter().any(|r| r == REFUSED_REVIEW_REASON),
         }))
     }
 }

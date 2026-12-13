@@ -208,6 +208,10 @@ impl ProgramResolver for WithOwnBinary<'_> {
         self.snapshot.pinned(program)
     }
 
+    fn has_pins(&self) -> bool {
+        self.snapshot.has_pins()
+    }
+
     fn same_file(&self, a: &str, b: &str) -> bool {
         self.snapshot.same_file(a, b)
     }
