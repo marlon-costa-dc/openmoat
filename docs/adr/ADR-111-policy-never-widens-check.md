@@ -100,7 +100,9 @@ solver. OpenMoat's core may depend only on `serde`, `serde-saphyr`, `globset` an
      changed; `--format json` gives the whole report.
    - `openmoat policy upgrade` shows what the upgrade widens under its summary, and
      applies a widening upgrade only with `--accept-widening` (still only a person at
-     a terminal; `--yes` does not imply it). An upgrade that only narrows says so.
+     a terminal, or the control plane the release was built for, `OPENMOAT_INSTALLER_ANCHOR`,
+     which may accept it without a terminal when it passes `--accept-widening`; `--yes`
+     does not imply it). An upgrade that only narrows says so.
    - `openmoat trust` shows what trusting the file widens (the person's policy with
      the file merged untrusted against merged trusted); `openmoat policy install`
      shows what the pack, or its new version, widens.

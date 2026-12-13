@@ -37,6 +37,13 @@ an architecture test.
   success; on Windows only `.exe`, `.cmd` and `.bat` are tried, `PATHEXT` is ignored.
 - Core purity holds; the only filesystem code is `crates/moat-cli/src/environment.rs`.
 
+## Amendment 2026-12-13 — a program word known only at run time
+
+- A program word the shell decides at run time (`$CMD status`, `$(printf git) status`, a
+  glob) cannot be resolved, so no pin can be checked against it. It is reviewed under rule
+  `UNPARSEABLE`, not passed as an unpinned literal that would let a pinned program hide
+  behind an expansion.
+
 ## Amendment 2026-11-24 — a pin names a file, not a spelling
 
 - `ProgramResolver` gains `same_file(a, b)`, defaulting to string equality so callers
