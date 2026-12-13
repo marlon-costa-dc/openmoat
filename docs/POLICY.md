@@ -2394,13 +2394,14 @@ After installing a tool in a new location, re-run `openmoat init` or `openmoat d
 The declared control plane records the PATH it renders as the snapshot in the same
 transaction as the policy and the lock; its plan reports the snapshot as changed when it
 differs, so a deploy converges it. A pin matches the file it names, not one spelling, and
-a program named by a path inside the project root the caller resolves is the project's
-choice, not a search-path hijack. A program word known only at run time (`$CMD status`,
+a program vendored under the resolved project root in `.venv/bin` or
+`node_modules/.bin` is the project's choice. Other local copies still meet the pin. A program word known only at run time (`$CMD status`,
 `$(printf git) status`, a glob) cannot match a pin; the command is reviewed under rule
 `UNPARSEABLE` instead of passing as an unpinned name.
 Relative programs are checked in every working directory the shell classifier considers
-possible: a failed or conditional `cd` keeps the earlier directory, and a subshell restores it
-when it closes. `env -C` / `--chdir` changes only its child's directory, including nested
+possible. Pin checks conservatively retain earlier and nested directories across
+conditional commands and subshells. If the candidate limit is exceeded, a pinned
+relative path needs review. `env -C` / `--chdir` changes only its child's directory, including nested
 wrappers and options supplied through `-S`; the parent shell keeps its directory. Its last
 directory option is resolved against the caller's directory, and an unknown target cannot
 exempt a relative program. A leading unquoted tilde expands before env changes directory or

@@ -443,13 +443,21 @@ fn a_cd_in_a_subshell_does_not_move_a_later_program() {
 
 #[test]
 fn program_directory_tracking_is_bounded_across_subshells() {
-    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
-    let compiled = CompiledPolicy::compile(&p, &outside()).unwrap();
-    let decision = compiled.decide_with_projects(
-        &shell("(cd a); (cd b); (cd c); (cd d); (cd e); echo ok"),
-        &MapResolver::default(),
-        &NoResolver,
-        &Projects,
-    );
-    assert_eq!(decision.verdict, Verdict::Review);
+    let pins = "executables:\n  python3: ['/usr/bin/python3']\n";
+    for (rules, command, expected) in [
+        ("", "echo ok", Verdict::Allow),
+        (pins, "echo ok", Verdict::Allow),
+        (pins, ".venv/bin/python3", Verdict::Review),
+    ] {
+        let p = policy(&format!("version: 1\ndefaults: allow\n{rules}"));
+        let compiled = CompiledPolicy::compile(&p, &outside()).unwrap();
+        let line = format!("(cd a); (cd b); (cd c); (cd d); (cd e); {command}");
+        let decision = compiled.decide_with_projects(
+            &shell(&line),
+            &MapResolver::default(),
+            &NoResolver,
+            &Projects,
+        );
+        assert_eq!(decision.verdict, expected);
+    }
 }

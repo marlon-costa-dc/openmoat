@@ -517,6 +517,7 @@ impl CompiledPolicy<'_> {
         // one ran is not tracked here, so each relative program must pass in
         // all of them (as `shell::cwd` keeps every directory for paths).
         let mut dirs = vec![self.ctx.cwd.clone()];
+        let mut overflow = false;
         let pins = atoms.iter().filter_map(|atom| match atom {
             AtomicAction::Shell { argv } => {
                 // Why: a path-invoked program is written relative to the
@@ -531,10 +532,8 @@ impl CompiledPolicy<'_> {
                 for next in moved {
                     if !dirs.contains(&next) {
                         if dirs.len() == crate::shell::MAX_DIRS {
-                            return Some(unparseable(
-                                Verdict::Review,
-                                crate::shell::ClassifyError::TooManyDirectories.to_string(),
-                            ));
+                            overflow = true;
+                            break;
                         }
                         dirs.push(next);
                     }
@@ -543,6 +542,15 @@ impl CompiledPolicy<'_> {
                 let child = site
                     .and_then(|(_, dir, _)| dir.as_ref())
                     .map(|dir| dir.to_string_lossy().into_owned());
+                if overflow
+                    && child.is_none()
+                    && programs::needs_directory(&argv[0], &self.policy.executables, resolver)
+                {
+                    return Some(unparseable(
+                        Verdict::Review,
+                        crate::shell::ClassifyError::TooManyDirectories.to_string(),
+                    ));
+                }
                 let candidates = child.map_or_else(|| dirs.clone(), |dir| vec![dir]);
                 // a quoted `~` names a directory called `~` (`'~/bin/tool'`)
                 let written = &if site.is_some_and(|(_, _, tilde)| *tilde) {
