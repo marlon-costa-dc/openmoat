@@ -41,7 +41,8 @@ pub(super) enum Pump {
     /// The agent closed the proxy's input (an error is already noted).
     Host,
     /// The server's output closed, or could not be relayed.
-    Server(Result<()>),
+    /// On EOF the flag records whether any host requests still need replies.
+    Server(Result<bool>),
 }
 
 /// Reap the server whether the relay finishes cleanly or it has to be
@@ -53,12 +54,16 @@ pub(super) fn supervise(
     finished: &Receiver<Pump>,
     note: fn(&str),
 ) -> Result<bool> {
-    let ended = drain(finished, GRACE).and_then(|()| match wait(&mut child, GRACE)? {
-        Some(status) => Ok(status),
+    let ended = drain(finished, GRACE).and_then(|pending| match wait(&mut child, GRACE)? {
+        Some(status) => Ok((status, pending)),
         None => bail!("the MCP server did not exit after closing its output"),
     });
     match ended {
-        Ok(status) => Ok(status.success()),
+        Ok((status, true)) if status.success() => {
+            note("MCP server closed its output with unanswered requests");
+            Ok(false)
+        }
+        Ok((status, _)) => Ok(status.success()),
         Err(why) => {
             note(&format!("{why:#}; stopping it"));
             stop(&mut child, TERM_GRACE)?;
@@ -69,7 +74,7 @@ pub(super) fn supervise(
 
 /// Until the server's side finishes: once the host's side has, for at most
 /// `grace`.
-fn drain(finished: &Receiver<Pump>, grace: Duration) -> Result<()> {
+fn drain(finished: &Receiver<Pump>, grace: Duration) -> Result<bool> {
     let mut next = finished
         .recv()
         .context("the MCP relay stopped without reporting its result")?;

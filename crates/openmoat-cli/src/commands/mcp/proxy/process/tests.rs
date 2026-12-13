@@ -43,8 +43,8 @@ fn a_server_that_ignores_the_request_is_killed_after_the_grace() {
 fn the_server_side_ends_the_drain_and_carries_its_result() {
     let (done, finished) = mpsc::channel();
     done.send(Pump::Host).unwrap();
-    done.send(Pump::Server(Ok(()))).unwrap();
-    assert!(drain(&finished, Duration::from_millis(50)).is_ok());
+    done.send(Pump::Server(Ok(true))).unwrap();
+    assert!(drain(&finished, Duration::from_millis(50)).unwrap());
     done.send(Pump::Server(Err(anyhow::Error::msg("broken"))))
         .unwrap();
     assert!(drain(&finished, Duration::from_millis(50)).is_err());

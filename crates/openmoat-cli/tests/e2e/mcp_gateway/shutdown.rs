@@ -44,3 +44,27 @@ fn closing_stdin_reaps_an_upstream_that_ignores_eof() {
         Err(rustix::io::Errno::SRCH)
     );
 }
+
+#[test]
+fn an_upstream_that_exits_cleanly_without_a_reply_reports_failure() {
+    let gateway = Gateway::new();
+    let out = gateway.run("silent", &[super::list(1)]);
+    assert_eq!(
+        out.status.code(),
+        Some(crate::common::FAILED),
+        "{}",
+        super::text(&out)
+    );
+    assert!(super::text(&out).contains("closed its output with unanswered requests"));
+    assert_eq!(gateway.received()[0]["id"], 1);
+}
+
+#[test]
+fn a_cancelled_request_needs_no_reply_at_eof() {
+    let gateway = Gateway::new();
+    let cancel = serde_json::json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}
+    });
+    gateway.session("silent", &[super::list(1), cancel.to_string()]);
+    assert_eq!(gateway.received()[1], cancel);
+}

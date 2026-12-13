@@ -10,7 +10,7 @@
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::{Child, ChildStdin, Output, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -93,10 +93,14 @@ impl Gateway {
         command
     }
 
+    fn run(&self, mode: &str, lines: &[String]) -> Output {
+        let input: String = lines.iter().flat_map(|l| [l.as_str(), "\n"]).collect();
+        output(&mut self.proxy(mode), Some(&input))
+    }
+
     /// One session: `lines` from the host, all at once; what the host got.
     fn session(&self, mode: &str, lines: &[String]) -> String {
-        let input: String = lines.iter().flat_map(|l| [l.as_str(), "\n"]).collect();
-        let out = output(&mut self.proxy(mode), Some(&input));
+        let out = self.run(mode, lines);
         assert_eq!(out.status.code(), Some(OK), "{}", text(&out));
         stdout(&out)
     }
@@ -444,7 +448,14 @@ fn the_relay_fixtures_hold_through_the_binary() {
             decide_like_a_host(&gw, line);
         }
         gw.forget();
-        gw.session("silent", &lines);
+        let out = gw.run("silent", &lines);
+        assert!(
+            out.status.code() == Some(OK)
+                || (out.status.code() == Some(crate::common::FAILED)
+                    && text(&out).contains("closed its output with unanswered requests")),
+            "{id}: {}",
+            text(&out)
+        );
         let received = gw.received();
         let recorded = gw.recorded();
         for call in gw.calls() {

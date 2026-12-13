@@ -2032,6 +2032,8 @@ When the agent closes `openmoat mcp proxy`'s input, the server has 5 seconds to 
 its output and 5 more to exit, time enough for a server started under `openmoat run`; one that does not, or one whose output can no longer be passed
 on, is sent `SIGTERM` (to its process group, on Unix), killed 5 seconds later if it
 is still running, and the proxy exits 1 with the reason on standard error (ADR-107).
+The proxy also exits 1 if the server closes its output with accepted, uncancelled
+requests still unanswered, even when the server exits successfully.
 On Unix the server runs in its own process group, so what it started is stopped
 with it. If you run `openmoat mcp proxy` by hand in a terminal, Ctrl-C stops the
 proxy but does not reach the server: the server sees its input close.
