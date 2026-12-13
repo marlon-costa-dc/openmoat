@@ -24,6 +24,8 @@ Fork release on top of upstream v0.32.0.
 - A program pin that is unresolved is refused instead of being trusted.
 
 ### Fixed
+- A stdio MCP server that exits successfully with unanswered requests now reports failure.
+- Claude Desktop task updates and turn completion (`ccd_turn` tools `update_plan` and `wrap_up`) no longer taint later file writes.
 - Shell classifier: launchers are seen through, `env -C` and `env -S` are decoded, `~` is expanded, and `find -exec` and `-execdir` commands are decided as the commands they run.
 - The release-version checker accepts `-dcN` versions while still rejecting stale examples and upgrade links; its CLI regressions and consistency checks run in the local quality gate and CI. The fork keeps one PR standards execution per change after the upstream update.
 
