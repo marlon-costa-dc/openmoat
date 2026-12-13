@@ -7,7 +7,7 @@ use std::process::Output;
 
 use serde_json::Value;
 
-use super::{guard_read_src, policy_path, sandbox, settings_path};
+use super::{guard_read_src, lock_path, policy_path, sandbox, settings_path};
 use crate::common::{OK, Sandbox, USAGE, output, text};
 
 const QUESTION: &str = "re-pin the lock? [y/N]";
@@ -199,5 +199,58 @@ fn init_over_a_loosened_policy_needs_accept_widening() {
 
     let out = typing(&sb, &["init", "--yes", "--accept-widening"], "y\n");
     assert_eq!(out.status.code(), Some(OK), "{}", text(&out));
+    assert_eq!(guard_read_src(&sb)["exit"], OK);
+}
+
+/// `init --policy` reviews the declared policy before it writes it: a
+/// loosening refused leaves the installed policy and its lock byte for byte
+/// as they were, with no copy of either beside them; accepted, it is
+/// installed and pinned.
+#[test]
+fn init_reviews_a_declared_policy_before_writing_it() {
+    let sb = sandbox();
+    let installed = std::fs::read(policy_path(&sb)).unwrap();
+    let lock = std::fs::read(lock_path(&sb)).unwrap();
+    let names = || {
+        let mut names: Vec<_> = std::fs::read_dir(sb.home.join(".moat"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let state = names();
+    let looser = String::from_utf8(installed.clone()).unwrap().replacen(
+        "unattended: review",
+        "unattended: defer",
+        1,
+    );
+    let declared = sb.home.join("declared-policy.yaml");
+    std::fs::write(&declared, &looser).unwrap();
+    let declared = declared.to_str().unwrap();
+
+    let out = typing(&sb, &["init", "--yes", "--policy", declared], "y\n");
+    let report = text(&out);
+    assert_eq!(out.status.code(), Some(USAGE), "{report}");
+    assert!(
+        report.contains("This change loosens your policy:"),
+        "{report}"
+    );
+    assert!(
+        report.contains("openmoat init --accept-widening"),
+        "{report}"
+    );
+    assert_eq!(std::fs::read(policy_path(&sb)).unwrap(), installed);
+    assert_eq!(std::fs::read(lock_path(&sb)).unwrap(), lock);
+    assert_eq!(names(), state, "a refused review writes nothing");
+
+    let out = typing(
+        &sb,
+        &["init", "--yes", "--accept-widening", "--policy", declared],
+        "y\n",
+    );
+    assert_eq!(out.status.code(), Some(OK), "{}", text(&out));
+    assert_eq!(std::fs::read_to_string(policy_path(&sb)).unwrap(), looser);
+    assert_ne!(std::fs::read(lock_path(&sb)).unwrap(), lock);
     assert_eq!(guard_read_src(&sb)["exit"], OK);
 }

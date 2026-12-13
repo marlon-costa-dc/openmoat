@@ -28,9 +28,12 @@ pub(super) struct Repin {
 /// allow. An unreadable lock counts as drift: `init` at a terminal is how a
 /// person recovers from one, and without a terminal it is refused like any
 /// other drift. A changed policy is shown and asked about first
-/// (`repin_review.rs`), with `--accept-widening` for a loosening.
+/// (`repin_review.rs`), with `--accept-widening` for a loosening; `declared`
+/// is the policy `init --policy` will write, reviewed in place of the
+/// installed one before anything is written.
 pub(super) fn refuse_repin(
     home: &Home,
+    declared: Option<&str>,
     accept_widening: bool,
     json: bool,
     out: &mut Deferred,
@@ -43,7 +46,7 @@ pub(super) fn refuse_repin(
     let checks = repin_checks(lock_exists, crate::terminal::interactive(), control_plane);
     let lock = lock_exists.then(|| integrity::Lock::load(&lock_path));
     let drift: Vec<String> = match &lock {
-        Some(Ok(lock)) => lock.verify().iter().map(ToString::to_string).collect(),
+        Some(Ok(lock)) => drift(home, lock, declared),
         Some(Err(error)) => vec![format!("{} cannot be read: {error:#}", lock_path.display())],
         None => Vec::new(),
     };
@@ -62,7 +65,7 @@ pub(super) fn refuse_repin(
     let mut policy = None;
     if !drift.is_empty() {
         let pinned = lock.as_ref().and_then(|lock| lock.as_ref().ok());
-        if json && repin_review::changed(home, pinned) {
+        if json && repin_review::changed(home, pinned, declared) {
             bail!(
                 "refusing to re-pin over a changed policy with `--format json`, which shows no \
                  change: run `openmoat init` without it to see what changed"
@@ -71,6 +74,7 @@ pub(super) fn refuse_repin(
         match repin_review::policy(
             home,
             pinned,
+            declared,
             "openmoat init",
             accept_widening,
             control_plane,
@@ -110,6 +114,26 @@ pub(super) fn refuse_repin(
         lock_existed: lock_exists,
         policy,
     })
+}
+
+/// What re-pinning over `lock` accepts: the files drifted from it, with the
+/// installed policy's drift replaced by the `declared` policy's, which `init`
+/// writes in its place once the re-pin is allowed.
+fn drift(home: &Home, lock: &integrity::Lock, declared: Option<&str>) -> Vec<String> {
+    let mut drift = lock.verify();
+    let Some(text) = declared else {
+        return drift.iter().map(ToString::to_string).collect();
+    };
+    let installed = lock.verify_one(&home.policy_path());
+    drift.retain(|found| Some(found) != installed.as_ref());
+    let mut drift: Vec<String> = drift.iter().map(ToString::to_string).collect();
+    if repin_review::changed(home, Some(lock), Some(text)) {
+        drift.push(format!(
+            "{} would be replaced by the declared policy",
+            home.policy_path().display()
+        ));
+    }
+    drift
 }
 
 /// Refuse, before anything is written, a binary an agent could replace; the

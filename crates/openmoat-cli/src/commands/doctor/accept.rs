@@ -70,6 +70,7 @@ pub(super) fn run(report: &mut Report, home: &Home, binary: &Path, state: &State
     let review = repin_review::policy(
         home,
         lock.as_ref(),
+        None,
         COMMAND,
         state.accept_widening,
         false,

@@ -31,7 +31,7 @@ use similar::{Algorithm, udiff::unified_diff};
 use super::edit::confirm;
 use crate::context::read_policy;
 use crate::home::Home;
-use crate::integrity::{Lock, accepted};
+use crate::integrity::{Lock, accepted, sha256_hex};
 use crate::render::{DIFF_CONTEXT_LINES, Deferred};
 
 /// What the person decided about the policy a re-pin would accept.
@@ -73,29 +73,42 @@ impl Accepted {
 /// Whether the policy is one a re-pin under `lock` would newly accept: it is
 /// there and drifted from its pin, or there is no readable lock to tell. A
 /// policy that is gone is not one: `init` writes the default in its place, and
-/// `doctor --accept` refuses a policy that does not lint.
-pub(super) fn changed(home: &Home, lock: Option<&Lock>) -> bool {
+/// `doctor --accept` refuses a policy that does not lint. `declared`: the
+/// policy `init --policy` will write in place of the installed one, compared
+/// with the pin before it is written.
+pub(super) fn changed(home: &Home, lock: Option<&Lock>, declared: Option<&str>) -> bool {
     let policy = home.policy_path();
-    policy.is_file() && lock.is_none_or(|lock| lock.verify_one(&policy).is_some())
+    match declared {
+        Some(text) => lock.is_none_or(|lock| {
+            lock.pinned_digest(&policy)
+                .is_some_and(|pin| sha256_hex(text.as_bytes()) != pin)
+        }),
+        None => policy.is_file() && lock.is_none_or(|lock| lock.verify_one(&policy).is_some()),
+    }
 }
 
 /// Show what a re-pin under `lock` (`None`: missing or unreadable) would accept of the
-/// policy and ask `command`'s person; `accept_widening` is the person's
-/// `--accept-widening`. `control_plane`: the control plane the release was
-/// built for asked (`installer.rs`, ADR-104); the change is still shown and a
-/// loosening still needs `--accept-widening`, but nobody is asked `[y/N]`.
+/// policy (`declared`, else the installed one; see [`changed`]) and ask
+/// `command`'s person; `accept_widening` is the person's `--accept-widening`.
+/// `control_plane`: the control plane the release was built for asked
+/// (`installer.rs`, ADR-104); the change is still shown and a loosening still
+/// needs `--accept-widening`, but nobody is asked `[y/N]`.
 pub(super) fn policy(
     home: &Home,
     lock: Option<&Lock>,
+    declared: Option<&str>,
     command: &str,
     accept_widening: bool,
     control_plane: bool,
     out: &mut Deferred,
 ) -> Result<Review> {
-    if !changed(home, lock) {
+    if !changed(home, lock, declared) {
         return Ok(Review::Unchanged);
     }
-    let current = read_policy(&home.policy_path())?;
+    let current = match declared {
+        Some(text) => text.to_owned(),
+        None => read_policy(&home.policy_path())?,
+    };
     let previous = lock.and_then(|lock| accepted::previous(home, lock));
     let found = match &previous {
         Some(previous) => against_previous(previous, &current, out)?,

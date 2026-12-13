@@ -69,19 +69,20 @@ const LIFECYCLE: &[&str] = &[
     "openmoat sandbox sync",
 ];
 
-/// Validate the policy `init` declares and install it only on an authorized apply.
-pub(crate) fn install_declared_policy(
-    home: &crate::home::Home,
+/// The policy `init --policy` declares, read and linted; nothing is written.
+/// The caller must be the control plane the release was built for or a person
+/// at a terminal, except for a dry run, which only validates. `init` reviews
+/// the text against the pinned policy (`init/refuse.rs`) before it
+/// [`install_declared_policy`]s it, so a refused re-pin leaves the policy and
+/// its lock as they were.
+pub(crate) fn declared_policy(
     file: Option<&std::path::Path>,
     dry_run: bool,
-    detail: &mut crate::render::Deferred,
-) -> anyhow::Result<()> {
-    use std::io::Write as _;
-
+) -> anyhow::Result<Option<String>> {
     use anyhow::{Context, bail};
 
     let Some(file) = file else {
-        return Ok(());
+        return Ok(None);
     };
     if !dry_run && !authorized() && !crate::terminal::interactive() {
         bail!(
@@ -91,26 +92,31 @@ pub(crate) fn install_declared_policy(
     }
     let bytes =
         std::fs::read(file).with_context(|| format!("reading policy {}", file.display()))?;
-    let text = std::str::from_utf8(&bytes)
+    let text = String::from_utf8(bytes)
         .with_context(|| format!("policy {} is not UTF-8", file.display()))?;
-    openmoat_core::Policy::parse(text)
+    openmoat_core::Policy::parse(&text)
         .with_context(|| format!("policy {} does not lint", file.display()))?;
-    if dry_run {
-        return Ok(());
-    }
-    if home.install_policy(&bytes)? {
-        writeln!(
-            detail,
-            "✔ policy           {} (installed)",
-            home.policy_path().display()
-        )?;
+    Ok(Some(text))
+}
+
+/// Install the [`declared_policy`] the re-pin review let through.
+pub(crate) fn install_declared_policy(
+    home: &crate::home::Home,
+    text: &str,
+    detail: &mut crate::render::Deferred,
+) -> anyhow::Result<()> {
+    use std::io::Write as _;
+
+    let how = if home.install_policy(text.as_bytes())? {
+        "installed"
     } else {
-        writeln!(
-            detail,
-            "✔ policy           {} (unchanged)",
-            home.policy_path().display()
-        )?;
-    }
+        "unchanged"
+    };
+    writeln!(
+        detail,
+        "✔ policy           {} ({how})",
+        home.policy_path().display()
+    )?;
     Ok(())
 }
 

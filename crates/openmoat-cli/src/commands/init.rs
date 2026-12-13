@@ -83,15 +83,22 @@ pub fn run(args: &InitArgs) -> Result<Code> {
             home.environment_path().display()
         )?;
     }
+    // The policy the declared control plane rendered (ADR-104), read and
+    // linted. The re-pin review runs on it before it is written, so a
+    // loosening in it still needs `--accept-widening` and a refusal leaves the
+    // installed policy and its lock as they were.
+    let declared = installer::declared_policy(args.policy.as_deref(), dry_run)?;
     // Whether a lock existed before this run; `repin` below always leaves one.
-    // The declared control plane installs the policy it rendered (ADR-104).
-    // It is written before the re-pin review, so the review shows it and a
-    // loosening in it still needs `--accept-widening`.
-    installer::install_declared_policy(&home, args.policy.as_deref(), dry_run, &mut detail)?;
     let repin = if dry_run {
         refuse::Repin::default()
     } else {
-        refuse_repin(&home, args.accept_widening, json, &mut out)?
+        refuse_repin(
+            &home,
+            declared.as_deref(),
+            args.accept_widening,
+            json,
+            &mut out,
+        )?
     };
     let lock_existed = repin.lock_existed;
     // No person over an existing lock: what the lock trusts stays (`unattended.rs`).
@@ -110,6 +117,9 @@ pub fn run(args: &InitArgs) -> Result<Code> {
     // but OpenMoat's own state directory.
     let hosts = choose_hosts(&home, args, &binary, &mut out)?;
 
+    if let Some(text) = declared.as_deref().filter(|_| !dry_run) {
+        installer::install_declared_policy(&home, text, &mut detail)?;
+    }
     let mut steps = summary::Steps {
         update: state::write(&home, dry_run, unattended, snapshot.as_ref(), &mut detail)?,
         ..summary::Steps::default()
