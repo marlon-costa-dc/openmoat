@@ -77,6 +77,7 @@ mod options;
 mod path_options;
 pub(crate) mod powershell;
 mod process_env;
+pub(crate) mod programs;
 pub(crate) mod push;
 pub(crate) mod replaced;
 mod sed;
@@ -228,6 +229,26 @@ pub fn classify(command: &str, ctx: &ShellContext<'_>) -> ParseOutcome {
 /// (`crate::expand`), each with whether a last component starting with `.`
 /// may name `.` and `..` ([`Sink::refuse_dot_dirs`]), and the commands with
 /// a word it expands as a glob ([`glob_commands`]).
+/// Each command of `command` that a wrapper runs in a directory of its own
+/// (`env -C DIR cmd`), with that directory ([`Sink::in_dir`]), or whose
+/// program word keeps its `~` literal (`'~/bin/tool'`): a path relative to it.
+pub(crate) fn command_dirs(
+    command: &str,
+    ctx: &ShellContext<'_>,
+) -> Vec<(AtomicAction, Option<std::path::PathBuf>, bool)> {
+    let mut sink = Sink::default();
+    commands::classify_into(command, ctx, &mut sink, 0).ok();
+    let Sink {
+        atoms,
+        command_dirs,
+        ..
+    } = sink;
+    command_dirs
+        .into_iter()
+        .map(|(i, dir, tilde)| (atoms[i].clone(), dir, tilde))
+        .collect()
+}
+
 #[must_use]
 pub fn classify_globs(
     command: &str,
@@ -323,6 +344,22 @@ pub(crate) fn is_lowercase(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
+/// Where the command being classified runs its program from.
+#[derive(Debug, Default)]
+struct Site {
+    /// The directory a wrapper runs it in (`env -C DIR`), which only its
+    /// child sees.
+    child_dir: Option<String>,
+    /// Its program word keeps its `~` literal (`'~/bin/tool'`).
+    literal_tilde: bool,
+    /// It runs in a directory each run chooses (`find -execdir`), so a
+    /// relative program is found where the line does not say.
+    unknown_dir: bool,
+    /// Whether it is a `find -exec` child, where find puts each matched path in
+    /// place of `{}`, or a shell that child runs.
+    find_scope: options::FindScope,
+}
+
 /// Accumulates atomic actions with de-duplication and a hard size bound.
 ///
 /// Every classifier function writes through a `&mut Sink`, never a bare
@@ -355,6 +392,12 @@ pub(crate) struct Sink {
     locals: Vec<(String, u8, Option<Vec<String>>)>,
     /// The nesting depth of the simple command being classified.
     depth: u8,
+    /// Where the command being classified runs its program from.
+    site: Site,
+    /// Each `Shell` atom pushed under a [`Site::child_dir`] or for a
+    /// [`Site::literal_tilde`] program: its index in the atoms, the directory
+    /// it runs in and whether its program word keeps its `~` literal.
+    command_dirs: Vec<(usize, Option<std::path::PathBuf>, bool)>,
     /// Commands that publish commits (`push.rs`).
     pushes: Vec<push::Push>,
     /// Installs that read a lockfile or requirements file (`installs/locked.rs`).
@@ -362,6 +405,8 @@ pub(crate) struct Sink {
     /// Files the command runs as code (`executes.rs`), each with whether its
     /// word is a glob the shell expands.
     executed: Vec<(String, bool)>,
+    /// Program words the shell decides at run time (`programs.rs`).
+    unresolved_programs: Vec<String>,
     /// The write being classified puts no chosen content in the file
     /// ([`tables::NO_CONTENT_WRITES`]).
     no_content: bool,
@@ -424,8 +469,26 @@ impl Sink {
         if self.atoms.len() >= MAX_ATOMS {
             return Err(ClassifyError::TooManyActions);
         }
+        if matches!(atom, AtomicAction::Shell { .. })
+            && (self.site.child_dir.is_some() || self.site.literal_tilde)
+        {
+            let dir = self.site.child_dir.as_ref().map(Into::into);
+            self.command_dirs
+                .push((self.atoms.len(), dir, self.site.literal_tilde));
+        }
         self.atoms.push(atom);
         Ok(())
+    }
+
+    /// Classify what follows in `dir` (`env -C DIR`); the directory it
+    /// replaces is returned so the wrapper can restore it.
+    pub(crate) fn in_dir(&mut self, dir: Option<String>) -> Option<String> {
+        std::mem::replace(&mut self.site.child_dir, dir)
+    }
+
+    /// The directory a wrapper runs the command being classified in.
+    pub(crate) fn child_dir(&self) -> Option<&str> {
+        self.site.child_dir.as_deref()
     }
 
     /// Note a part that could not be classified and carry on with the rest:
@@ -456,6 +519,14 @@ impl Sink {
 
     /// Every path `word` may name, or none when one of them is not known (skipped).
     fn paths(&mut self, ctx: &ShellContext<'_>, word: &str) -> Vec<String> {
+        if self.site.find_scope.expands(word) {
+            // A whole match is supplied by find, not a file literally named `{}`.
+            // A composed path still has an unknown value, even when absolute.
+            if word == "{}" {
+                return Vec::new();
+            }
+            self.skip(ClassifyError::UnknownValue(word.to_owned()));
+        }
         // `cat $d/id_rsa`: the literal path is still checked, so a deny on it wins,
         // but the file the shell opens is not known
         if (paths::has_unexpanded_variable(word) || self.overrides_a_known_name(word))
@@ -526,12 +597,26 @@ impl Sink {
     /// ([`executes`]), in every directory it may run in. A word whose value is
     /// not known names no file; the classifier holds it for review or defers it already.
     pub(crate) fn execute(&mut self, ctx: &ShellContext<'_>, word: &str) {
+        if self.site.find_scope.expands(word)
+            || (self.site.find_scope != options::FindScope::Outside
+                && word.contains(['$', '`'])
+                && self.dollar_words.iter().any(|value| value.contains(word)))
+        {
+            self.opaque_find_code(ClassifyError::UnknownValue(word.to_owned()));
+            return;
+        }
         if word.is_empty() || word.contains(['$', '`']) || self.executed.len() >= MAX_ATOMS {
             return;
         }
         let glob = self.is_glob(ctx, word);
-        let Ok(paths) = ctx.paths(word) else {
-            return;
+        let paths = match ctx.paths(word) {
+            Ok(paths) => paths,
+            Err(error) => {
+                if self.site.find_scope != options::FindScope::Outside {
+                    self.opaque_find_code(error);
+                }
+                return;
+            }
         };
         for path in paths.into_iter().chain(ctx.traversals(word)) {
             let entry = (path, glob);

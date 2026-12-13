@@ -9,8 +9,11 @@
 
 use std::collections::BTreeMap;
 
+use crate::action::Action;
+use crate::engine::EvalContext;
 use crate::packages::Ecosystem;
 use crate::rule_id::EXECUTABLES as RULE;
+use crate::shell::ShellContext;
 use crate::verdict::{Decision, Verdict};
 
 /// Resolves the project root a directory belongs to.
@@ -41,6 +44,13 @@ pub trait ProgramResolver {
     /// Path recorded for `program` when the kernel was installed, if any.
     fn pinned(&self, _program: &str) -> Option<String> {
         None
+    }
+
+    /// Whether this resolver may hold installation pins. A resolver with a
+    /// complete, empty inventory can return false; the default is conservative
+    /// for existing implementations that cannot enumerate their pins.
+    fn has_pins(&self) -> bool {
+        true
     }
 
     /// Whether two absolute spellings name the same file on disk.
@@ -93,6 +103,10 @@ impl ProgramResolver for NoResolver {
     fn resolve(&self, _program: &str) -> Option<String> {
         None
     }
+
+    fn has_pins(&self) -> bool {
+        false
+    }
 }
 
 /// In-memory resolver for tests and conformance fixtures.
@@ -111,6 +125,10 @@ impl ProgramResolver for MapResolver {
 
     fn pinned(&self, program: &str) -> Option<String> {
         self.pins.get(program).cloned()
+    }
+
+    fn has_pins(&self) -> bool {
+        !self.pins.is_empty()
     }
 }
 
@@ -151,6 +169,46 @@ pub fn check(
         ),
     };
     Some(Decision::single(Verdict::Deny, RULE, reason))
+}
+
+/// Review every program word the shell decides at run time.
+///
+/// Why: `$CMD status` or `$(printf git) status` runs a program the line does
+/// not name, so no pin can be checked against it; passing it as an unpinned
+/// literal would let any pinned program hide behind an expansion. With no
+/// executable pin to protect there is nothing to hide, so no decision.
+pub(crate) fn unresolved(
+    action: &Action,
+    ctx: &EvalContext,
+    policy_pins: &BTreeMap<String, Vec<String>>,
+    resolver: &dyn ProgramResolver,
+) -> Vec<Decision> {
+    if policy_pins.values().all(Vec::is_empty) && !resolver.has_pins() {
+        return Vec::new();
+    }
+    let commands: &[String] = match action.shown() {
+        Action::Shell { command } => std::slice::from_ref(command),
+        Action::McpTool { commands, .. } | Action::UnknownTool { commands, .. } => commands,
+        _ => &[],
+    };
+    let cwd = [Some(ctx.cwd.clone())];
+    let shell = ShellContext {
+        home: &ctx.home,
+        cwd: &cwd,
+    };
+    commands
+        .iter()
+        .flat_map(|command| crate::shell::programs::unresolved_in(command, &shell))
+        .map(|word| {
+            Decision::single(
+                Verdict::Review,
+                crate::rule_id::UNPARSEABLE,
+                format!(
+                    "the shell decides the program `{word}` at run time: no pin can be checked"
+                ),
+            )
+        })
+        .collect()
 }
 
 fn basename(program: &str) -> &str {

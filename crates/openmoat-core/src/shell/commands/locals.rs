@@ -522,6 +522,20 @@ fn substitute(
         word.literal.iter_mut().for_each(shift);
         word.unquoted.iter_mut().for_each(shift);
         fields.iter_mut().for_each(shift);
+        // Keep the existing unknown-path treatment of a remaining own-name
+        // dollar. Other expansion output stays literal and is never expanded again.
+        // An empty value keeps its empty span: it still marks where the
+        // expansion was (`~$x` is no tilde prefix).
+        let mut literal_start = 0;
+        for (at, _) in references(value, name, &[], &[]) {
+            if literal_start < at {
+                word.literal.push(pos + literal_start..pos + at);
+            }
+            literal_start = at + 1;
+        }
+        if literal_start < value.len() || value.is_empty() {
+            word.literal.push(pos + literal_start..pos + value.len());
+        }
         if unquoted {
             fields.push(pos..pos + value.len());
         }

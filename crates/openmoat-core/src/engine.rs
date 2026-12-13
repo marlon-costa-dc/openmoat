@@ -500,6 +500,18 @@ impl CompiledPolicy<'_> {
         let expanded = self.expanded_commands(&globbed);
         // a runner's package the project installed or declared (ADR-102)
         let atoms = packages::on_hand(atoms, &self.ctx, resolver);
+        // `env -C DIR cmd`: the commands a wrapper runs in a directory of
+        // their own, which no later command of the line is in
+        let command_dirs = match action {
+            Action::Shell { command } => crate::shell::command_dirs(
+                command,
+                &crate::shell::ShellContext {
+                    home: &self.ctx.home,
+                    cwd: &[Some(self.ctx.cwd.clone())],
+                },
+            ),
+            _ => Vec::new(),
+        };
         let mut cwd = self.ctx.cwd.clone();
         let pins = atoms.iter().filter_map(|atom| match atom {
             AtomicAction::Shell { argv } => {
@@ -512,13 +524,23 @@ impl CompiledPolicy<'_> {
                 if let Some(next) = cd_target(argv, &self.ctx, &cwd) {
                     cwd = next;
                 }
-                let written = &argv[0];
+                let site = command_dirs.iter().find(|(command, ..)| command == atom);
+                let child = site
+                    .and_then(|(_, dir, _)| dir.as_ref())
+                    .map(|dir| dir.to_string_lossy().into_owned());
+                let here = child.as_ref().unwrap_or(&cwd);
+                // a quoted `~` names a directory called `~` (`'~/bin/tool'`)
+                let written = &if site.is_some_and(|(_, _, tilde)| *tilde) {
+                    format!("./{}", argv[0])
+                } else {
+                    argv[0].clone()
+                };
                 let program = if written.contains('/') || written.contains('\\') {
                     crate::paths::normalise(
                         written,
                         &self.ctx.home,
                         self.ctx.project.as_deref(),
-                        &cwd,
+                        here,
                     )
                 } else {
                     written.clone()
@@ -534,7 +556,7 @@ impl CompiledPolicy<'_> {
                     crate::pattern::GlobPattern::compile(&pattern, self.ctx.case_insensitive_paths)
                         .is_ok_and(|pattern| pattern.is_match(&program))
                 };
-                if projects.root_of(&cwd).as_deref().is_some_and(under) {
+                if projects.root_of(here).as_deref().is_some_and(under) {
                     return None;
                 }
                 programs::check(&program, &self.policy.executables, resolver)
@@ -602,6 +624,12 @@ impl CompiledPolicy<'_> {
             .chain(expanded)
             .chain(value_reads)
             .chain(pins)
+            .chain(programs::unresolved(
+                action,
+                &self.ctx,
+                &self.policy.executables,
+                resolver,
+            ))
             .chain(unparsed)
             .chain(unchecked)
             .chain(partial)

@@ -8,18 +8,120 @@
 
 pub(super) mod transfer;
 
-use super::commands::classify_wrapped;
+use super::commands::{classify_into, classify_wrapped};
 use super::{ClassifyError, ShellContext, Sink};
+use crate::action::AtomicAction;
+use crate::lexer::Word;
 
 /// `find` actions whose arguments, up to `;` or `+`, are a command to run.
 const FIND_EXEC: &[&str] = &["-exec", "-execdir", "-ok", "-okdir"];
 
-/// `outer` holds the command substitutions of each of `argv`'s words, as the
-/// shell that runs the command expands them (empty when unknown), so `find
-/// -exec sh -c "$(curl URL)" \;` still runs what curl prints.
+/// Where a word stands relative to a `find -exec` child.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FindScope {
+    #[default]
+    Outside,
+    /// find puts each matched path in place of `{}`.
+    Child,
+    /// The child shell has parsed its code; find no longer replaces its braces,
+    /// but its arguments (`"$1"`) may still hold a matched name.
+    Shell,
+}
+
+impl FindScope {
+    /// Whether find replaces the `{}` in `word` with a matched name.
+    pub(super) fn expands(self, word: &str) -> bool {
+        self == Self::Child && word.contains("{}")
+    }
+}
+
+impl Sink {
+    /// A script whose identity find chooses cannot be compared with session writes.
+    pub(super) fn opaque_find_code(&mut self, error: ClassifyError) {
+        self.skip(error);
+        if let Err(full) = self.push(AtomicAction::Shell {
+            argv: vec!["@opaque-code".to_owned(), "find".to_owned()],
+        }) {
+            self.skip(full);
+        }
+    }
+}
+
+/// The child argv up to find's terminator. Its words belong to the child,
+/// not to find's search paths; both classification passes use these bounds.
+fn find_command_end(argv: &[String], start: usize) -> usize {
+    argv[start..]
+        .iter()
+        .position(|a| a == ";" || a == "+")
+        .map_or(argv.len(), |end| start + end)
+}
+
+/// The indexes of every `find -exec` child word and its terminator: data for
+/// find itself, classified as the child command's own operands instead.
+fn find_command_words(argv: &[String], program: &str) -> Vec<usize> {
+    if program != "find" {
+        return Vec::new();
+    }
+    let mut data = Vec::new();
+    let mut i = 1;
+    while let Some(arg) = argv.get(i) {
+        i += 1;
+        if FIND_EXEC.contains(&arg.as_str()) {
+            let end = find_command_end(argv, i);
+            let after = (end + 1).min(argv.len());
+            data.extend(i..after);
+            i = after;
+        }
+    }
+    data
+}
+
+/// The words of `argv` that are data to `program`, not paths: an `fd` or
+/// `grep` pattern and every `find -exec` child word.
+pub(super) fn data_words(argv: &[String], program: &str) -> Vec<usize> {
+    let mut data = find_command_words(argv, program);
+    data.extend(fd_pattern(argv, program).or(grep_pattern(argv, program)));
+    data
+}
+
+/// Classify `code`, which the shell `program` runs. In a `find -exec` child,
+/// find inserts each matched name before the shell parses it: the code is not
+/// known, `<shell> @stdin` (`opaque-code`), and its text is still classified.
+pub(super) fn shell_code(
+    code: &str,
+    program: &str,
+    ctx: &ShellContext<'_>,
+    sink: &mut Sink,
+    depth: u8,
+) -> Result<(), ClassifyError> {
+    let previous = sink.site.find_scope;
+    let replaced = previous.expands(code);
+    sink.site.find_scope = if replaced {
+        FindScope::Child
+    } else if previous == FindScope::Outside {
+        FindScope::Outside
+    } else {
+        FindScope::Shell
+    };
+    let marked = if replaced {
+        sink.skip(ClassifyError::UnknownValue(code.to_owned()));
+        sink.push(AtomicAction::Shell {
+            argv: vec![program.to_owned(), "@stdin".to_owned()],
+        })
+    } else {
+        Ok(())
+    };
+    let classified = marked.and_then(|()| classify_into(code, ctx, sink, depth + 1));
+    sink.site.find_scope = previous;
+    classified
+}
+
+/// `outer` holds the original expansion metadata of `argv`'s words, so
+/// `find -exec` retains unknown program names and the substitutions whose
+/// output a nested shell runs as code.
 pub(super) fn classify(
     argv: &[String],
-    outer: &[&[String]],
+    outer: &[Word],
     program: &str,
     ctx: &ShellContext<'_>,
     sink: &mut Sink,
@@ -51,18 +153,32 @@ pub(super) fn classify(
     while let Some(arg) = argv.get(i) {
         i += 1;
         if program == "find" && FIND_EXEC.contains(&arg.as_str()) {
-            let rest = &argv[i..];
-            let end = rest
-                .iter()
-                .position(|a| a == ";" || a == "+")
-                .unwrap_or(rest.len());
-            if end > 0 {
-                let substituted: Vec<Vec<String>> = (i..i + end)
-                    .map(|k| outer.get(k).map_or_else(Vec::new, |s| s.to_vec()))
-                    .collect();
-                classify_wrapped(&rest[..end], &substituted, ctx, sink, depth)?;
+            let end = find_command_end(argv, i);
+            if end > i {
+                let child = &argv[i..end];
+                let source = outer.get(i..end).unwrap_or_default();
+                let previous = std::mem::replace(&mut sink.site.find_scope, FindScope::Child);
+                let done = if matches!(arg.as_str(), "-execdir" | "-okdir") {
+                    // Each match chooses the child directory: no project or
+                    // outer `env -C` directory can exempt its programs.
+                    let outer = sink.in_dir(None);
+                    // Its relative operands name no known file either.
+                    let here = ShellContext {
+                        cwd: &[None],
+                        ..*ctx
+                    };
+                    let unknown = std::mem::replace(&mut sink.site.unknown_dir, true);
+                    let done = classify_wrapped(child, source, &here, sink, depth);
+                    sink.site.unknown_dir = unknown;
+                    sink.in_dir(outer);
+                    done
+                } else {
+                    classify_wrapped(child, source, ctx, sink, depth)
+                };
+                sink.site.find_scope = previous;
+                done?;
             }
-            i += end + 1;
+            i = end + 1;
             continue;
         }
         if client.is_some() {

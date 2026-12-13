@@ -97,6 +97,16 @@ fn absolute(raw: &str, home: &str, project: Option<&str>, cwd: Option<&str>) -> 
     }
 }
 
+/// Expand only a leading shell tilde prefix, without rewriting the rest of
+/// a word. env's split string may contain arguments, not just a path.
+pub(crate) fn expand_tilde(raw: &str, home: &str, cwd: Option<&str>) -> Option<String> {
+    match dir_stack_tilde(raw) {
+        Some(('+', rest)) => Some(format!("{}{rest}", cwd?)),
+        Some(_) => None,
+        None => expand_home(raw, home, home),
+    }
+}
+
 /// Whether `raw` still names a variable after the ones [`resolve`] expands
 /// in a shell word (`HOME`, `PWD`), or holds the output of a command (`$( … )`,
 /// backticks): the shell replaces it with a value the path itself does not

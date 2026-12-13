@@ -2393,7 +2393,44 @@ The declared control plane records the PATH it renders as the snapshot in the sa
 transaction as the policy and the lock; its plan reports the snapshot as changed when it
 differs, so a deploy converges it. A pin matches the file it names, not one spelling, and
 a program named by a path inside the project root the caller resolves is the project's
-choice, not a search-path hijack.
+choice, not a search-path hijack. A program word known only at run time (`$CMD status`,
+`$(printf git) status`, a glob) cannot match a pin; the command is reviewed under rule
+`UNPARSEABLE` instead of passing as an unpinned name.
+Relative programs are checked in every working directory the shell classifier considers
+possible: a failed or conditional `cd` keeps the earlier directory, and a subshell restores it
+when it closes. `env -C` / `--chdir` changes only its child's directory, including nested
+wrappers and options supplied through `-S`; the parent shell keeps its directory. Its last
+directory option is resolved against the caller's directory, and an unknown target cannot
+exempt a relative program. A leading unquoted tilde expands before env changes directory or
+splits its string, including `~+` in nested wrappers. A tilde inside the split string, in an
+attached option value or quoted by the outer shell stays literal, and empty quoted or variable
+prefixes do not make a later tilde eligible for expansion. A lone `env -` ends option parsing;
+the next non-assignment word is its program even when that name begins with `-`.
+`find -execdir` and `-okdir` choose their child directory from the search results; the
+classifier keeps it unknown, so a pinned relative program needs review. `-exec` and `-ok`
+keep the caller's directory, and absolute programs still meet their pins normally.
+The `{}` operand supplied by `find` is a matched path, not a literal file in the caller's
+project. Other relative file operands still have an unknown directory under `-execdir`
+and `-okdir`; paths composed with `{}` stay unknown even when absolute. A program name
+containing `{}` is dynamic and needs review when executable pins may be present.
+A shell code string containing a `find` placeholder (for example,
+`find . -exec sh -c 'echo {}' \;`) also reaches the existing opaque-code check: a
+matched file name is inserted as code, whereas passing names through `"$@"` keeps
+them as arguments. Executing a matched file (`find . -exec sh {} \;`) or sourcing
+one through a shell argument (`find . -exec sh -c '. "$1"' sh {} \;`) also needs
+review. The same applies to a relative script in a directory chosen by `-execdir`
+(`find /elsewhere -execdir sh local.sh \;`): its path is unknown, so the
+session-written-code check cannot compare it with the session's recorded writes.
+An absolute, known script path stays tracked. The classifier uses the existing `@opaque-code`
+check and does not reinterpret braces produced only after a child shell parses escapes as
+find replacements.
+Known local values remain available to prefix/suffix trimming and are expanded only
+once. If the result used as a path still contains a reference to its own name, the
+classifier retains its conservative unknown-path outcome; this does not describe
+an additional shell expansion. Literal text printed by `echo` or `printf` remains data.
+Every possible path must either belong to that directory's project or meet the pin.
+The classifier does not predict which conditional branch runs: a command can be refused if
+any possible directory violates its pin, even when it would execute only in another one.
 
 On Windows the snapshot also records `PATHEXT`; a bare program name resolves as written, then with each recorded extension in order (default `.com`, `.exe`, `.bat`, `.cmd`).
 
@@ -3153,6 +3190,11 @@ review:
 
 - Only `version`, `deny`, `review` (or its old name `ask`), `allow`, `require` and `requests` are accepted. `defaults`, `executables`,
   `sandbox` and `requests_untrusted` stay yours, and any other key is an error. Rules follow §1–§3.
+- A linked git worktree without its own `.moat/policy.yaml` inherits the main checkout's, but
+  only after its identity is validated: its `.git` file, `commondir` and reverse `gitdir`
+  pointer must lead back to that checkout. Metadata that is missing, malformed or
+  inconsistent is a `kernel-error` deny, never the absence of a policy. Trust stays bound to
+  the main checkout's root.
 - `require` raises the protection level an agent must be at in the project (§9.2), never
   lowers it, and needs no trust.
 - `requests` entries (§2.3) may list `deny` rules only, which join yours under `repo:` ids
@@ -3187,6 +3229,7 @@ review:
 openmoat trust                   # trust the repository policy of the current directory's project
 openmoat trust ~/code/app        # or of another project
 openmoat trust --revoke          # its allow rules stop applying; deny and review stay
+                                 # (in a linked worktree: for it and its validated main checkout)
 ```
 
 `openmoat trust` first shows what it would trust: the file's path and SHA-256, whether
