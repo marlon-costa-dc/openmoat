@@ -385,6 +385,22 @@ when it started, and an older binary denies every call over a lock written by a 
 release (from 0.9.0 the lock also records state files that do not exist yet, which an
 older binary reads as files gone missing).
 
+### AI Hub managed upgrades
+
+AI Hub keeps the OpenMoat hook cohort disabled until the engine can stage the exact
+settings and lock together under its declared installer identity.
+[AI Hub ADR-0030](https://github.com/datacosmos-br/ai-hub/blob/dev/docs/adr/0030-install-worktree-deploy-published-release.md#amendment-2026-11-24-later-the-engine-stays-off-until-the-deploy-can-re-pin-atomically)
+records that rollout condition. A successful policy preview alone does not qualify an
+upgrade of pinned settings. The candidate lock must describe the rendered settings bytes
+and the released binary. The native installer must refuse without changing either
+protected file when the observed baseline diverges from the plan. Accepted changes and
+interrupted publication also need to leave a coherent state for readers of the lock.
+
+Qualify the installer in a disposable home first. Run the installed guard against the
+new settings after a successful managed upgrade, and compare the settings and lock
+bytes before and after a refusal. Exercise a concurrent change and an interrupted
+publication before enabling a host cohort.
+
 From a release before 0.9.0, run `openmoat init` once and restart your agents. The
 [CHANGELOG](../CHANGELOG.md) lists what 0.9.0 breaks: MCP tools are held once, session
 grants need approving again, repository policies and packs must be signed again in their

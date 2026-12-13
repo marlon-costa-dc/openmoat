@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use openmoat_core::rule_id::KERNEL_INTEGRITY;
 

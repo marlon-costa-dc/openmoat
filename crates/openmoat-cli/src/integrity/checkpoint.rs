@@ -9,11 +9,13 @@
 //! and re-pins with [`repin_after`], which verifies it again but for the files
 //! the command wrote.
 
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use openmoat_core::rule_id::KERNEL_INTEGRITY;
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 
 use super::{Drift, HookPins, Lock, key, repin, split, verify_state};
 use crate::home::Home;
@@ -21,17 +23,28 @@ use crate::home::Home;
 /// The lock read just after the command found it intact; `None` when there
 /// was none, as before the first `openmoat init`.
 #[derive(Debug)]
-pub struct Checkpoint(Option<Lock>);
+pub struct Checkpoint(Option<(Vec<u8>, Lock)>);
+
+fn lock_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => fs::read(path)
+            .map(Some)
+            .with_context(|| format!("reading lock {}", path.display())),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("checking lock {}", path.display())),
+    }
+}
 
 impl Checkpoint {
     /// The lock on disk now. Take it right after the drift check, before the
     /// question.
     pub fn take(home: &Home) -> Result<Self> {
         let path = home.lock_path();
-        if !path.exists() {
+        let Some(bytes) = lock_bytes(&path)? else {
             return Ok(Self(None));
-        }
-        Ok(Self(Some(Lock::load(&path)?)))
+        };
+        let lock = Lock::parse(&bytes, &path)?;
+        Ok(Self(Some((bytes, lock))))
     }
 
     /// Refuse when, since [`Self::take`], the lock itself changed or a file it
@@ -40,17 +53,18 @@ impl Checkpoint {
     /// `relaxed.rs` lists, which Claude Code may write while the person reads).
     /// Nothing new is asked: the refusal names the file, `openmoat doctor` shows it.
     pub fn verify(&self, home: &Home, written: &[PathBuf]) -> Result<()> {
-        let Some(before) = &self.0 else {
-            return Ok(());
-        };
         let lock_path = home.lock_path();
-        if !Lock::load(&lock_path).is_ok_and(|now| now == *before) {
+        let expected = self.0.as_ref().map(|(bytes, _)| bytes.as_slice());
+        if lock_bytes(&lock_path)?.as_deref() != expected {
             bail!(
                 "refusing to re-pin: {} changed while OpenMoat waited for your answer, so it \
                  no longer pins what was checked; run `openmoat doctor` to see it",
                 lock_path.display()
             );
         }
+        let Some((_, before)) = &self.0 else {
+            return Ok(());
+        };
         let written: Vec<String> = written.iter().map(|p| key(p)).collect();
         let (drift, kept) = verify_state(home, before);
         let drift: Vec<Drift> = drift
