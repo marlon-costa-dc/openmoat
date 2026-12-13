@@ -1042,31 +1042,31 @@ unlisted hosts. The atom never appears in a session that read no secret.
   included) to that list. It only extends: a policy cannot remove a built-in path, and
   `openmoat policy lint` rejects a `!` exclusion as well as a glob that does not compile.
   Without the key, the built-in list applies alone.
-- **Metadata tools.** A few MCP tools return only host bookkeeping. Their result
-  does not taint the session. A file written after only such a result carries no
-  provenance (§4.1.1). The built-in list
-  (`taint.rs`, generated from each host spec's `builtin_mcp`) includes Claude in
-  Chrome's tab, window, browser and shortcut lists:
+- **Metadata tools.** A few MCP tools return the host's own bookkeeping,
+  not what a page says: their result does not taint the session, and a file the session
+  writes after only such a result carries no provenance (§4.1.1). The built-in list
+  (`taint.rs`, generated from each host spec's `builtin_mcp`, a server the agent provides
+  itself) is Claude in Chrome's tab, window, browser and shortcut lists:
   `mcp__claude-in-chrome__tabs_context_mcp`, `tabs_create_mcp`, `tabs_close_mcp`,
   `list_connected_browsers`, `select_browser`, `switch_browser`, `resize_window` and
-  `shortcuts_list`, and the Claude desktop app's task list and closing box,
-  `mcp__ccd_turn__update_plan` and `mcp__ccd_turn__wrap_up`, which the app provides to
-  the Claude Code session it runs. OpenMoat still checks for injected input (§4.1.2).
-  It keeps a host, path or command in a tab's title or URL with the
+  `shortcuts_list`, plus the Claude desktop app's task list and closing box,
+  `mcp__ccd_turn__update_plan` and `mcp__ccd_turn__wrap_up`. A page sets its own
+  title and URL, so browser metadata output is still read for
+  injected input (§4.1.2): a host, path or command in a tab's title or URL is kept with the
   tool as its source, and a later `curl` to that host needs review (`injected-input`).
   Every tool that returns a page's content still taints the session as before:
   `get_page_text`, `read_page`, `find`, `navigate`, `javascript_tool`,
   `read_console_messages`, `read_network_requests`, `computer` (screenshots),
   `gif_creator`, `upload_image`, `form_input`, `file_upload`, `shortcuts_execute`, and every
   tool of every other server, a tool of the same name on another server included.
-  The built-in list applies only to servers the host provides itself. An agent's MCP
-  configuration may define another program as `claude-in-chrome` or `ccd_turn`.
-  OpenMoat denies its calls (`mcp-server-changed`) until a person accepts it.
-  After acceptance, OpenMoat adds its name to `taint.defined_servers` when deciding
-  a call. Every result from that server then taints the session, including metadata.
-  `openmoat mcp accept` explains this when it shows such a server (ADR-069).
-  `taint: { defined_servers: [claude-in-chrome] }` disables the built-in exemption
-  for that server by hand. The list can only make more results taint.
+  The built-in list is for servers the host provides itself, which no MCP configuration
+  file defines. A server an agent's MCP configuration defines under the name
+  `claude-in-chrome` or `ccd_turn` is another program that took the name: once a person accepted
+  it (until then its calls are denied, `mcp-server-changed`), OpenMoat adds its name to
+  `taint.defined_servers` when it decides a call, and every result of it taints the
+  session, its tab lists too (the same holds for any server a host spec names as its own); `openmoat mcp accept` says so when it shows such a server
+  (ADR-069). `taint: { defined_servers: [claude-in-chrome, ccd_turn] }` in the policy turns the
+  built-in list off by hand; the list can only make more results taint.
   `taint: { metadata_tools: [<name>, …] }` adds another server's tools, each by its full
   name (`mcp__<server>__<tool>`, compared exactly; `openmoat policy lint` rejects a
   wildcard and warns while the list names a tool). List only a tool whose result is the
@@ -1077,7 +1077,11 @@ unlisted hosts. The atom never appears in a session that read no secret.
 - `openmoat guard` reads the history from the audit log: the earlier events of the same host
   session that may have run. Those are allowed calls, and reviews on a host that can prompt. A
   declined review is not recorded, so it counts as run. Codex turns a review into a deny, so
-  a review under Codex never taints. The agent cannot reset its session's taint, and a log
+  a review under Codex never taints. When a host gets a review as a refusal, the audit
+  row keeps the policy's `review` and an exact refusal receipt in its reasons. Only that
+  receipt excludes it from later taint; changing the host's mode never reclassifies old
+  calls. An older review without a receipt still counts as possibly executed.
+  The agent cannot reset its session's taint, and a log
   that cannot be read denies the call (`kernel-error`).
 - `openmoat run`'s proxy applies the same taint to every request of the run (ADR-027). The
   run's hooks link each agent session to the run's audit session (`MOAT_RUN_SESSION`),
@@ -2391,17 +2395,27 @@ program is pinned, either by `executables:` in the policy or by the snapshot, an
 resolves somewhere else (a `git` planted in `node_modules/.bin`, an absolute path to a copy
 in `/tmp`), the command is denied with rule `executables`. Unpinned programs are not checked.
 After installing a tool in a new location, re-run `openmoat init` or `openmoat doctor --accept`.
-The declared control plane records the PATH it renders as the snapshot in the same
-transaction as the policy and the lock; its plan reports the snapshot as changed when it
-differs, so a deploy converges it. A pin matches the file it names, not one spelling, and
-a program vendored under the resolved project root in `.venv/bin` or
-`node_modules/.bin` is the project's choice. Other local copies still meet the pin. A program word known only at run time (`$CMD status`,
-`$(printf git) status`, a glob) cannot match a pin; the command is reviewed under rule
-`UNPARSEABLE` instead of passing as an unpinned name.
+The declared control plane plans a snapshot of the PATH it renders alongside the policy
+and lock update. The plan reports a snapshot change only when resolution differs and the
+caller may record it. A change in `PATHEXT` counts too; capture time alone does not.
+An empty or broken PATH keeps an existing snapshot; without a recorded snapshot, `init`
+refuses the run. Managed upgrades must meet the qualification in
+[INSTALL.md](INSTALL.md#ai-hub-managed-upgrades).
+A pin matches the file it names, not one spelling. On Unix the CLI compares device and
+inode, accepting symbolic links and hardlinks to the pinned file. Other platforms,
+including Windows, compare canonical paths: symbolic links match, but a different
+hardlink name still fails the pin. A program vendored under the resolved project root
+in `.venv/bin` or `node_modules/.bin` is the project's choice. Other local copies still
+meet the pin.
+A program word known only at run time (`$CMD status`, `$(printf git) status`, a glob)
+cannot match a pin. When the policy or resolver may hold executable pins, the command is
+reviewed under rule `UNPARSEABLE` instead of passing as an unpinned name. If the policy
+has no pins and the resolver confirms its complete pin inventory is empty, ordinary
+policy decisions apply without an additional pin verdict. Resolvers without that evidence
+stay conservative.
 Relative programs are checked in every working directory the shell classifier considers
-possible. Pin checks conservatively retain earlier and nested directories across
-conditional commands and subshells. If the candidate limit is exceeded, a pinned
-relative path needs review. `env -C` / `--chdir` changes only its child's directory, including nested
+possible: a failed or conditional `cd` keeps the earlier directory, and a subshell restores it
+when it closes. `env -C` / `--chdir` changes only its child's directory, including nested
 wrappers and options supplied through `-S`; the parent shell keeps its directory. Its last
 directory option is resolved against the caller's directory, and an unknown target cannot
 exempt a relative program. A leading unquoted tilde expands before env changes directory or
@@ -2434,6 +2448,10 @@ an additional shell expansion. Literal text printed by `echo` or `printf` remain
 Every possible path must either belong to that directory's project or meet the pin.
 The classifier does not predict which conditional branch runs: a command can be refused if
 any possible directory violates its pin, even when it would execute only in another one.
+An unknown directory cannot exempt a pinned relative program; it needs review. Separate
+command strings in a tool call each start in the call's working directory. Known shell
+variables are expanded once before their program names are checked. Project containment
+uses the caller's case sensitivity and preserves directory boundaries.
 
 On Windows the snapshot also records `PATHEXT`; a bare program name resolves as written, then with each recorded extension in order (default `.com`, `.exe`, `.bat`, `.cmd`).
 
@@ -2445,6 +2463,12 @@ absolute path. Checked against the installed policy (no `--policy`), it also ver
 `policy.lock` first and, when a pinned file changed beyond the Claude Code settings
 above, reports the `kernel-integrity` deny (exit 2) that `guard` answers instead of the
 policy's verdict.
+
+Fork reconciliation for `0.32.0-dc1`, 2026-12-13, by Marlon Costa
+([marlon.costa@datacosmos.com.br](mailto:marlon.costa@datacosmos.com.br)): preserves the
+[file-identity pinning](https://github.com/marlon-costa-dc/openmoat/commit/3c1fb5fde9b78bc2c1c0e57505b58d26144b4967)
+and [shell-scope protections](https://github.com/marlon-costa-dc/openmoat/commit/4e7f9c475fde3b2d6b4bb7e79abf8c40009bdd58)
+in the current resolver.
 
 ### 8.2 Approvals
 
@@ -3195,9 +3219,20 @@ review:
   `sandbox` and `requests_untrusted` stay yours, and any other key is an error. Rules follow §1–§3.
 - A linked git worktree without its own `.moat/policy.yaml` inherits the main checkout's, but
   only after its identity is validated: its `.git` file, `commondir` and reverse `gitdir`
-  pointer must lead back to that checkout. Metadata that is missing, malformed or
-  inconsistent is a `kernel-error` deny, never the absence of a policy. Trust stays bound to
-  the main checkout's root.
+  pointer must identify that same worktree under the common repository's `worktrees`
+  directory. These files must resolve to regular files no larger than 1 MiB. Missing
+  required metadata, malformed pointers, oversized or non-regular files and inconsistent
+  identities are a `kernel-error` deny, never the absence of a policy. Relative pointers
+  and a symlink spelling of the same checkout remain supported. Trust stays bound to the
+  main checkout's root.
+- A submodule or separate Git directory without linked-worktree metadata has no inferred
+  main checkout. Neither does a bare repository: OpenMoat never takes an arbitrary parent
+  of a bare or separate Git directory as the main checkout. For a common `.git` directory,
+  the CLI uses Git from the recorded environment snapshot to read the common configuration
+  and its includes, plus `config.worktree` when enabled and present. OpenMoat checks the
+  common configuration and `config.worktree` files against the same regular-file and 1 MiB
+  limits before querying Git. The read-only Git runner bounds its output and uses a shared
+  deadline for the lookup; an unavailable Git, failed query or exceeded limit is an error.
 - `require` raises the protection level an agent must be at in the project (§9.2), never
   lowers it, and needs no trust.
 - `requests` entries (§2.3) may list `deny` rules only, which join yours under `repo:` ids
@@ -3234,6 +3269,10 @@ openmoat trust ~/code/app        # or of another project
 openmoat trust --revoke          # its allow rules stop applying; deny and review stay
                                  # (in a linked worktree: for it and its validated main checkout)
 ```
+
+Inside a linked worktree, `openmoat trust --revoke` removes trust for its own root and
+every validated main root without parsing their policies. Revocation still works when
+either policy has been removed or is malformed; it still requires valid worktree metadata.
 
 `openmoat trust` first shows what it would trust: the file's path and SHA-256, whether
 it replaces an earlier trust of another version, each allow rule it lets in (marked when

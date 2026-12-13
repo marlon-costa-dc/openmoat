@@ -10,6 +10,7 @@ mod labels;
 mod literal_dirs;
 mod moved_dirs;
 mod paths;
+mod patterns;
 mod personal;
 mod programs;
 mod staging;
@@ -429,17 +430,19 @@ fn owned_and_borrowed_compilation_decide_the_same() {
 
 #[test]
 fn a_cd_moves_where_a_relative_program_resolves() {
-    let ctx = ctx();
-    assert_eq!(
-        ctx.cd_target(&["cd".into(), "repo".into()], &ctx.cwd),
-        Some("/p/repo".into())
+    let p = policy(
+        "version: 1\ndefaults: allow\nexecutables:\n  python3: ['/p/python3', '/p/repo/python3']\n",
     );
-    assert_eq!(
-        ctx.cd_target(&["cd".into(), "/tmp/x".into()], &ctx.cwd),
-        Some("/tmp/x".into())
-    );
-    assert_eq!(ctx.cd_target(&["cd".into(), "-".into()], &ctx.cwd), None);
-    assert_eq!(ctx.cd_target(&["ls".into()], &ctx.cwd), None);
+    let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
+    for (command, verdict) in [
+        ("cd repo; ./python3", Verdict::Allow),
+        ("cd /tmp/x; ./python3", Verdict::Deny),
+        ("cd -; ./python3", Verdict::Review),
+        ("ls; ./python3", Verdict::Allow),
+    ] {
+        let d = compiled.decide(&shell(command));
+        assert_eq!(d.verdict, verdict, "{command}: {d:?}");
+    }
 }
 
 /// A program the project vendors is the project's choice: a pin is about the

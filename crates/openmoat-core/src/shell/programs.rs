@@ -1,4 +1,4 @@
-//! Program words whose value only the running shell knows.
+//! Program words, their possible directories and values only the shell knows.
 //!
 //! `$CMD status`, `$(printf git) status` and `g?t status` run a program the
 //! line does not name: no pin can be checked against it, so it must not pass
@@ -7,9 +7,21 @@
 use super::{ClassifyError, MAX_ATOMS, ShellContext, Sink, commands};
 use crate::lexer::Word;
 
+/// One program word with the classifier's possible working directories.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Invocation {
+    pub word: String,
+    pub dirs: Vec<Option<String>>,
+}
+
 /// Note `word`, a command's program word, when the shell decides its value at
-/// run time. Known locals were already substituted once (`locals.rs`).
-pub(super) fn note(word: &Word, sink: &mut Sink) {
+/// run time, and its possible directories. Known locals were already
+/// substituted once (`locals.rs`).
+pub(super) fn note(
+    word: &Word,
+    ctx: &ShellContext<'_>,
+    sink: &mut Sink,
+) -> Result<(), ClassifyError> {
     // a relative path under `find -execdir` is found from each match
     let home = word.text.starts_with('~') && !word.literal_tilde();
     let relative = word.text.contains('/') && !word.text.starts_with('/') && !home;
@@ -21,6 +33,21 @@ pub(super) fn note(word: &Word, sink: &mut Sink) {
     if replaced || unresolved(word) || (sink.site.unknown_dir && relative) {
         note_found_at_run_time(word, sink);
     }
+    let invocation = Invocation {
+        word: if word.literal_tilde() && word.text.contains(['/', '\\']) {
+            format!("./{}", word.text)
+        } else {
+            word.text.clone()
+        },
+        dirs: ctx.cwd.to_vec(),
+    };
+    if !sink.programs.contains(&invocation) {
+        if sink.programs.len() >= MAX_ATOMS {
+            return Err(ClassifyError::TooManyActions);
+        }
+        sink.programs.push(invocation);
+    }
+    Ok(())
 }
 
 /// Note `word`, a command's program word, whatever its text: the shell finds
@@ -79,4 +106,29 @@ pub(crate) fn unresolved_in(command: &str, ctx: &ShellContext<'_>) -> Vec<String
         let _ = commands::classify_into(&split, ctx, &mut sink, 0);
     }
     sink.unresolved_programs
+}
+
+/// Every invocation, with the same nested, IFS and folded commands the
+/// classifier visits. Directories stay attached before atoms are deduplicated.
+pub(crate) fn in_command(command: &str, ctx: &ShellContext<'_>) -> Vec<Invocation> {
+    let mut sink = Sink::default();
+    let _ = commands::classify_into(command, ctx, &mut sink, 0);
+    let split = command.replace("${IFS}", " ").replace("$IFS", " ");
+    if split != command {
+        let _ = commands::classify_into(&split, ctx, &mut sink, 0);
+    }
+    if let Some(folded) = super::fold::substitutions(command)
+        && folded != command
+    {
+        let _ = commands::classify_into(&folded, ctx, &mut sink, 0);
+    }
+    sink.programs
+}
+
+/// The PowerShell reader records invocations through the same sink when it
+/// translates a statement. Keep those pins without parsing PowerShell as POSIX.
+pub(crate) fn in_powershell(command: &str, ctx: &ShellContext<'_>) -> Vec<Invocation> {
+    let mut sink = Sink::default();
+    let _ = super::powershell::classify_into(command, ctx, &mut sink, 0);
+    sink.programs
 }

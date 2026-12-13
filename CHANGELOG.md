@@ -22,12 +22,24 @@ Fork release on top of upstream v0.32.0.
 
 ### Security
 - A program pin that is unresolved is refused instead of being trusted.
+- Hold for review code formed from `find` matches and scripts selected by `find`, including scripts sourced through shell arguments; keep matched names passed as data to `echo "$@"` benign. Correct the legacy benign fixture by preserving its unsafe command as an attack, following GNU findutils Security Considerations §11.2.1 ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- The guard and MCP resolver use the snapshot's actual executable-pin inventory; an empty inventory does not add pin reviews, while the locked binary's person-only aliases remain protected ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- `env -` ends option parsing, and shell tilde expansion is consumed before `env -C` or `-S`; empty word prefixes and quoted split strings keep literal tildes ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- `find -execdir` and `-okdir` cannot exempt a pinned relative executable using the caller's project; their child directory is unknown, while `-exec`, `-ok` and absolute program pins retain their behavior ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- `find` match placeholders retain their command atoms without inventing literal files; composed match paths and program names remain dynamic, and real relative file operands keep the child's unknown directory ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- Executable pins and relative file operands follow `env -C` / `--chdir` in the child, including nested wrappers and `-S`, while the parent shell retains its directory; unresolved targets require review ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- When executable pins may be present, unknown runtime program names need review, while literal words and known variables retain the shell's single expansion; project-path comparisons follow the context's case sensitivity ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- Worktree policy inheritance validates reciprocal Git metadata, reads bounded regular files and excludes bare or separate Git-directory parents; malformed metadata fails closed ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- Executable pins retain every possible working directory across conditional commands and restore it after subshells, so a program outside the project cannot gain the project's exemption from a `cd` that did not run there ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- Cyclic linked-worktree metadata is refused with `kernel-error` instead of exhausting the stack while locating repository policy ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
 
 ### Fixed
-- A stdio MCP server that exits successfully with unanswered requests now reports failure.
-- Claude Desktop task updates and turn completion (`ccd_turn` tools `update_plan` and `wrap_up`) no longer taint later file writes.
 - Shell classifier: launchers are seen through, `env -C` and `env -S` are decoded, `~` is expanded, and `find -exec` and `-execdir` commands are decided as the commands they run.
 - The release-version checker accepts `-dcN` versions while still rejecting stale examples and upgrade links; its CLI regressions and consistency checks run in the local quality gate and CI. The fork keeps one PR standards execution per change after the upstream update.
+- Preserve the fork's refusal of clean MCP server exits with unanswered requests, host-bookkeeping metadata classification, and exclusion of refused unattended reviews from session taint when adopting upstream v0.32.0. An audit receipt keeps a later mode change from erasing a review that may have run. These behaviors are covered through the real CLI; configured servers cannot borrow a built-in metadata exemption.
+- Keep self-referencing shell locals unknown without re-expansion, and preserve ordinary policy decisions when both policy and resolver have no executable pins ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- Snapshot change reports include `PATHEXT` and only report an environment update when the caller may write it; capture time alone does not change the plan ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
+- Revoking trust from a linked worktree removes both its local and validated main-root records without parsing either policy ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
 
 ## [0.32.0] - 2026-12-02
 
@@ -259,7 +271,10 @@ Fork release on top of upstream v0.32.0.
 
 ## [0.24.0-dc5] - 2026-11-24
 
-Unreleased candidate from fork PR #19.
+Prepared candidate, not a published release. This heading preserves the date recorded
+in `dc-use`; its link names the preserved source revision instead of a release tag.
+Fork history reconciled on 2026-12-13 by Marlon Costa
+([marlon.costa@datacosmos.com.br](mailto:marlon.costa@datacosmos.com.br)).
 
 ### Added
 - The anchored `init` records the PATH the control plane renders as the machine's snapshot in the same transaction that installs the policy and pins the lock, and its plan reports the snapshot as changed when it differs. A deploy heals a stale snapshot without a second command or a separate transaction ([#19](https://github.com/marlon-costa-dc/openmoat/pull/19)).
@@ -1666,8 +1681,8 @@ First beta and first release that is not a GitHub pre-release.
 - Windows: canonical slash-separated paths keep `C:/` and UNC roots.
 - Documentation restructured for the decide-only alpha (#94). New `docs/ROADMAP.md`, `docs/ARCHITECTURE.md`, `docs/THREAT_MODEL.md` and an ADR index (`docs/adr/README.md`). `docs/OVERVIEW.md`, `DESIGN.md`, `STRENGTH.md`, `PROGRESS.md`, `TECH_STACK.md` and `REPO_STRUCTURE.md` are retired; what was still true moved into the new documents. README: `git clone` install step, `CLAUDE_CONFIG_DIR`, examples checked against the default policy. SECURITY.md: supported versions (latest alpha only). `moat --help` says what the operating system does and does not enforce.
 
-[Unreleased]: https://github.com/crocodile-labs/openmoat/compare/v0.32.0...HEAD
-[0.32.0-dc1]: https://github.com/marlon-costa-dc/openmoat/compare/v0.32.0...v0.32.0-dc1
+[Unreleased]: https://github.com/marlon-costa-dc/openmoat/compare/v0.32.0-dc1...HEAD
+[0.32.0-dc1]: https://github.com/marlon-costa-dc/openmoat/compare/670585b129ac7471b2f18bcc48e38583e759a21a...v0.32.0-dc1
 [0.32.0]: https://github.com/crocodile-labs/openmoat/compare/v0.31.0...v0.32.0
 [0.31.0]: https://github.com/crocodile-labs/openmoat/compare/v0.30.0...v0.31.0
 [0.30.0]: https://github.com/crocodile-labs/openmoat/compare/v0.29.0...v0.30.0
@@ -1676,10 +1691,10 @@ First beta and first release that is not a GitHub pre-release.
 [0.27.0]: https://github.com/crocodile-labs/openmoat/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/crocodile-labs/openmoat/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/crocodile-labs/openmoat/compare/v0.24.0...v0.25.0
-[0.24.0-dc2]: https://github.com/marlon-costa-dc/openmoat/compare/v0.24.0-dc1...v0.24.0-dc2
-[0.24.0-dc3]: https://github.com/marlon-costa-dc/openmoat/compare/v0.24.0-dc2...v0.24.0-dc3
+[0.24.0-dc5]: https://github.com/marlon-costa-dc/openmoat/compare/v0.24.0-dc4...4ab9c76f6bb60c946b5beed095acb31e0d711bfc
 [0.24.0-dc4]: https://github.com/marlon-costa-dc/openmoat/compare/v0.24.0-dc3...v0.24.0-dc4
-[0.24.0-dc5]: https://github.com/marlon-costa-dc/openmoat/pull/19
+[0.24.0-dc3]: https://github.com/marlon-costa-dc/openmoat/compare/v0.24.0-dc2...v0.24.0-dc3
+[0.24.0-dc2]: https://github.com/marlon-costa-dc/openmoat/releases/tag/v0.24.0-dc2
 [0.24.0]: https://github.com/crocodile-labs/openmoat/compare/v0.23.1...v0.24.0
 [0.23.1]: https://github.com/crocodile-labs/openmoat/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/crocodile-labs/openmoat/compare/v0.22.1...v0.23.0

@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 
-use crate::common::{OK, Sandbox, USAGE, bash_payload, stdout, text};
+use crate::common::{DENY, OK, Sandbox, USAGE, bash_payload, hook_output, stdout, text};
 use crate::hosts::dir_of;
 use openmoat_hosts::Host;
 
@@ -158,4 +158,64 @@ fn a_held_call_records_what_was_shown_and_whether_what_ran_is_it() {
         ran["action"].to_string().contains("attacker.example"),
         "{ran}"
     );
+}
+
+#[test]
+fn execution_reported_after_a_refusal_taints_only_that_session() {
+    let sb = Sandbox::bare(&[&dir_of(Host::ClaudeCode)]);
+    let policy = sb.home.join("policy.yaml");
+    std::fs::write(
+        &policy,
+        "version: 1\ndefaults: { '*': allow, net: allow }\n\
+         review:\n  - id: secrets-paths\n    fs.read: ['~/.ssh/**']\n",
+    )
+    .unwrap();
+    let init = sb.moat(&["init", "--policy", policy.to_str().unwrap(), "--yes"]);
+    assert_eq!(init.status.code(), Some(OK), "{}", text(&init));
+    let project = sb.project();
+    let mut read = json!({
+        "session_id": "s1", "cwd": project.to_string_lossy(),
+        "hook_event_name": "PreToolUse", "tool_name": "Read",
+        "tool_input": {"file_path": sb.home.join(".ssh/id_rsa").to_string_lossy()},
+        "tool_use_id": "secret-read", "permission_mode": "bypassPermissions"
+    });
+    let out = sb.guard(Host::ClaudeCode.id(), &read.to_string());
+    assert_eq!(out.status.code(), Some(DENY), "{}", text(&out));
+    assert_eq!(hook_output(&out)["permissionDecision"], "deny");
+    let rows = lines(&export(&sb));
+    assert!(
+        rows.last().unwrap()["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == openmoat_audit::REFUSED_REVIEW_REASON)
+    );
+    let send = |session| {
+        let out = sb.guard(
+            Host::ClaudeCode.id(),
+            &bash_payload(session, &project, "curl https://api.github.com"),
+        );
+        assert_eq!(out.status.code(), Some(OK), "{}", text(&out));
+        hook_output(&out)
+    };
+    assert_eq!(send("s1")["permissionDecision"], "allow");
+
+    // The host now confirms the call ran despite the earlier refusal.
+    read["hook_event_name"] = json!("PostToolUse");
+    read["tool_response"] = json!("");
+    let out = sb.guard(Host::ClaudeCode.id(), &read.to_string());
+    assert_eq!(out.status.code(), Some(OK), "{}", text(&out));
+    let rows = lines(&export(&sb));
+    let ran = rows.last().unwrap();
+    assert_eq!(ran["tool"], "ran-after-review", "{ran}");
+    assert!(!ran["action"].is_null(), "{ran}");
+    let after = send("s1");
+    assert_eq!(after["permissionDecision"], "ask", "{after}");
+    assert!(
+        after["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains("session-taint")
+    );
+    assert_eq!(send("s2")["permissionDecision"], "allow");
 }

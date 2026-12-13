@@ -6,10 +6,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::common::{OK, Sandbox, USAGE, output, text, verdict_and_reason};
 use crate::hosts::{dir_of, hook_file, mcp_user_file};
+use crate::taint::{call, decide};
 use openmoat_hosts::Host;
 
 /// A copy of the built binary at `path`.
@@ -180,4 +181,50 @@ fn init_checks_the_binary_against_the_declared_policy() {
     fs::write(&declared, granting("work")).unwrap();
     let out = init();
     assert_eq!(out.status.code(), Some(OK), "{}", text(&out));
+}
+
+fn empty_pin_inventory(sandbox: &Sandbox) {
+    let path = sandbox.home.join(".moat/environment.json");
+    let mut snapshot: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    snapshot["programs"] = json!({});
+    fs::write(&path, serde_json::to_vec_pretty(&snapshot).unwrap()).unwrap();
+    let accepted = sandbox.accept_policy();
+    assert_eq!(accepted.status.code(), Some(OK), "{}", text(&accepted));
+    let recorded: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(recorded["programs"], json!({}));
+}
+
+#[test]
+fn an_empty_pin_inventory_preserves_ordinary_guard_decisions() {
+    let sandbox = Sandbox::installed(&[&dir_of(Host::ClaudeCode)]);
+    let project = sandbox.project();
+    let arguments = json!({"command": "$CMD status"});
+    let decision = |session| {
+        decide(
+            &sandbox,
+            Host::ClaudeCode.id(),
+            &call(session, &project, "Bash", &arguments),
+        )
+    };
+    let (verdict, reason) = decision("pinned");
+    assert_eq!(verdict, "ask", "{reason}");
+    empty_pin_inventory(&sandbox);
+    let (verdict, reason) = decision("empty-pins");
+    assert_eq!(verdict, "defer", "{reason}");
+}
+
+#[test]
+fn an_empty_pin_inventory_keeps_own_binary_aliases_protected() {
+    let sandbox = Sandbox::installed(&[&dir_of(Host::ClaudeCode)]);
+    empty_pin_inventory(&sandbox);
+    let alias = sandbox.home.join("maintenance");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_openmoat"), &alias).unwrap();
+    let arguments = json!({"command": format!("{} allow --last", alias.display())});
+    let (verdict, reason) = decide(
+        &sandbox,
+        Host::ClaudeCode.id(),
+        &call("own-alias", &sandbox.project(), "Bash", &arguments),
+    );
+    assert_eq!(verdict, "deny", "{reason}");
+    assert!(reason.contains("kernel-self"), "{reason}");
 }

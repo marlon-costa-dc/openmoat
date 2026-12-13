@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::action::{Action, AtomicAction};
 use crate::kind::Kind;
-use crate::pattern::{Built, GlobPattern, ShellPattern, Unbuilt, any_match};
+use crate::pattern::{Built, GlobPattern, ShellPattern, Unbuilt};
 use crate::policy::{Policy, PolicyError, RuleGroup};
 use crate::programs::{self, NoResolver, ProgramResolver};
 use crate::realpath::PathResolver;
@@ -23,6 +23,7 @@ mod contents;
 mod context;
 mod egress;
 mod expanded;
+mod explain;
 mod injection;
 mod labels;
 mod packages;
@@ -224,7 +225,7 @@ impl<'p> CompiledPolicy<'p> {
     /// [`Self::evaluate_atomic`] before the failure mark is read.
     fn atomic(&self, action: &AtomicAction) -> Option<Decision> {
         if let Some(deny) = Self::hit(&self.deny, Verdict::Deny, action) {
-            return Some(deny);
+            return Some(self.with_allow_hint(deny, action));
         }
         let own = self.own_rules(action).or_else(|| {
             (!matches!(action, AtomicAction::Pipeline { .. })).then(|| {
@@ -236,13 +237,14 @@ impl<'p> CompiledPolicy<'p> {
                 )
             })
         });
-        match Self::hit(&self.repo_review, Verdict::Review, action) {
+        let decision = match Self::hit(&self.repo_review, Verdict::Review, action) {
             Some(repo) => Some(match own {
                 Some(own) if own.verdict > repo.verdict => own,
                 _ => repo,
             }),
             None => own,
-        }
+        };
+        decision.map(|decision| self.with_allow_hint(decision, action))
     }
 
     /// The first of deny, repository review, allow, review and defer whose rules
@@ -264,12 +266,14 @@ impl<'p> CompiledPolicy<'p> {
     /// when none does.
     fn hit(groups: &[CompiledGroup], verdict: Verdict, action: &AtomicAction) -> Option<Decision> {
         let mut hit = Decision::new(verdict);
-        for g in groups.iter().filter(|g| g.matches(action)) {
-            let why = g.reason.as_ref().map_or_else(
-                || action.describe(),
-                |r| format!("{r}: {}", action.describe()),
-            );
-            hit.push(&g.id, why);
+        for g in groups.iter().filter(|g| g.when.is_none()) {
+            if let Some(pattern) = g.matched_pattern(action) {
+                let why = g.reason.as_ref().map_or_else(
+                    || action.describe(),
+                    |r| format!("{r}: {}", action.describe()),
+                );
+                hit.push(&g.id, format!("{why} [pattern `{pattern}`]"));
+            }
         }
         (!hit.rules.is_empty()).then_some(hit)
     }
@@ -327,30 +331,7 @@ impl CompiledGroup {
 
     /// Whether one of the group's patterns matches `action`.
     fn matches_patterns(&self, action: &AtomicAction) -> bool {
-        match (action, action.subject()) {
-            (AtomicAction::Shell { argv } | AtomicAction::Pipeline { argv }, _) => {
-                any_match(&self.shell, argv.as_slice())
-            }
-            (_, Some(subject)) => {
-                let globs = match &self.bare_hosts {
-                    Some(bare)
-                        if matches!(
-                            action,
-                            AtomicAction::Net { .. } | AtomicAction::Fetch { .. }
-                        ) && crate::host::port_pattern(subject).is_none() =>
-                    {
-                        bare
-                    }
-                    _ => &self.globs,
-                };
-                action
-                    .kind()
-                    .rule_kinds()
-                    .iter()
-                    .any(|k| any_match(&globs[*k as usize], subject))
-            }
-            (_, None) => false,
-        }
+        self.matched_pattern(action).is_some()
     }
 }
 
@@ -500,70 +481,13 @@ impl CompiledPolicy<'_> {
         let expanded = self.expanded_commands(&globbed);
         // a runner's package the project installed or declared (ADR-102)
         let atoms = packages::on_hand(atoms, &self.ctx, resolver);
-        // `env -C DIR cmd`: the commands a wrapper runs in a directory of
-        // their own, which no later command of the line is in
-        let command_dirs = match action {
-            Action::Shell { command } => crate::shell::command_dirs(
-                command,
-                &crate::shell::ShellContext {
-                    home: &self.ctx.home,
-                    cwd: &[Some(self.ctx.cwd.clone())],
-                },
-            ),
-            _ => Vec::new(),
-        };
-        // Every directory the line may be in: a `cd` inside a subshell
-        // (`(cd ~/p); ./tool`) does not move the commands after it, and which
-        // one ran is not tracked here, so each relative program must pass in
-        // all of them (as `shell::cwd` keeps every directory for paths).
-        let mut dirs = vec![self.ctx.cwd.clone()];
-        let mut overflow = false;
-        let pins = atoms.iter().filter_map(|atom| match atom {
-            AtomicAction::Shell { argv } => {
-                // Why: a path-invoked program is written relative to the
-                // directory the shell is in when it runs, and one command
-                // line may move there first (`cd repo && .venv/bin/python`).
-                // Follow a `cd` so the identity check below compares the file
-                // that actually runs, not the call's starting directory.
-                let moved: Vec<String> = dirs
-                    .iter()
-                    .filter_map(|cwd| self.ctx.cd_target(argv, cwd))
-                    .collect();
-                for next in moved {
-                    if !dirs.contains(&next) {
-                        if dirs.len() == crate::shell::MAX_DIRS {
-                            overflow = true;
-                            break;
-                        }
-                        dirs.push(next);
-                    }
-                }
-                let site = command_dirs.iter().find(|(command, ..)| command == atom);
-                let child = site
-                    .and_then(|(_, dir, _)| dir.as_ref())
-                    .map(|dir| dir.to_string_lossy().into_owned());
-                if overflow
-                    && child.is_none()
-                    && programs::needs_directory(&argv[0], &self.policy.executables, resolver)
-                {
-                    return Some(unparseable(
-                        Verdict::Review,
-                        crate::shell::ClassifyError::TooManyDirectories.to_string(),
-                    ));
-                }
-                let candidates = child.map_or_else(|| dirs.clone(), |dir| vec![dir]);
-                // a quoted `~` names a directory called `~` (`'~/bin/tool'`)
-                let written = &if site.is_some_and(|(_, _, tilde)| *tilde) {
-                    format!("./{}", argv[0])
-                } else {
-                    argv[0].clone()
-                };
-                candidates
-                    .iter()
-                    .find_map(|here| self.pin_in(written, here, resolver, projects))
-            }
-            _ => None,
-        });
+        let pins = programs::decisions(
+            action,
+            &self.ctx,
+            &self.policy.executables,
+            resolver,
+            projects,
+        );
         // Another spelling of a command (OpenMoat's binary under another name
         // or case) adds the deny or review its rules give, and nothing else.
         let aliased = aliases::aliases(&atoms, &self.ctx, resolver, paths)
@@ -643,48 +567,6 @@ impl CompiledPolicy<'_> {
         self.checked(decided)
     }
 }
-
-impl CompiledPolicy<'_> {
-    /// The pin decision for program word `written` run from directory `here`.
-    fn pin_in(
-        &self,
-        written: &str,
-        here: &str,
-        resolver: &dyn ProgramResolver,
-        projects: &dyn crate::programs::ProjectResolver,
-    ) -> Option<Decision> {
-        let program = if written.contains('/') || written.contains('\\') {
-            crate::paths::normalise(written, &self.ctx.home, self.ctx.project.as_deref(), here)
-        } else {
-            written.to_owned()
-        };
-        // Why (operator 2026-11-24): a program the project itself vendors (a
-        // virtualenv's interpreter, `node_modules/.bin`) is the project's
-        // choice, like the package runner ADR-102 already trusts inside it.
-        // Only those directories under the resolved project root exempt it: a
-        // copy of a pinned program planted anywhere else in the project
-        // (`./git`) still meets the pin (ADR-008), as do a bare name and a
-        // path outside the root.
-        let vendored = |root: &str| {
-            let root = globset::escape(root.trim_end_matches('/'));
-            VENDORED_BIN_DIRS.iter().any(|bin| {
-                crate::pattern::GlobPattern::compile(
-                    &format!("{root}/**/{bin}/*"),
-                    self.ctx.case_insensitive_paths,
-                )
-                .is_ok_and(|pattern| pattern.is_match(&program))
-            })
-        };
-        if projects.root_of(here).as_deref().is_some_and(vendored) {
-            return None;
-        }
-        programs::check(&program, &self.policy.executables, resolver)
-    }
-}
-
-/// The directories a project vendors its own programs into, relative to any
-/// directory below its root.
-const VENDORED_BIN_DIRS: [&str; 2] = [".venv/bin", "node_modules/.bin"];
 
 /// Input that cannot be classified: the policy's catch-all, never `allow` (ADR-025).
 fn unparseable(verdict: Verdict, reason: String) -> Decision {

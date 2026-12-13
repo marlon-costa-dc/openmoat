@@ -229,26 +229,6 @@ pub fn classify(command: &str, ctx: &ShellContext<'_>) -> ParseOutcome {
 /// (`crate::expand`), each with whether a last component starting with `.`
 /// may name `.` and `..` ([`Sink::refuse_dot_dirs`]), and the commands with
 /// a word it expands as a glob ([`glob_commands`]).
-/// Each command of `command` that a wrapper runs in a directory of its own
-/// (`env -C DIR cmd`), with that directory ([`Sink::in_dir`]), or whose
-/// program word keeps its `~` literal (`'~/bin/tool'`): a path relative to it.
-pub(crate) fn command_dirs(
-    command: &str,
-    ctx: &ShellContext<'_>,
-) -> Vec<(AtomicAction, Option<std::path::PathBuf>, bool)> {
-    let mut sink = Sink::default();
-    commands::classify_into(command, ctx, &mut sink, 0).ok();
-    let Sink {
-        atoms,
-        command_dirs,
-        ..
-    } = sink;
-    command_dirs
-        .into_iter()
-        .map(|(i, dir, tilde)| (atoms[i].clone(), dir, tilde))
-        .collect()
-}
-
 #[must_use]
 pub fn classify_globs(
     command: &str,
@@ -350,8 +330,6 @@ struct Site {
     /// The directory a wrapper runs it in (`env -C DIR`), which only its
     /// child sees.
     child_dir: Option<String>,
-    /// Its program word keeps its `~` literal (`'~/bin/tool'`).
-    literal_tilde: bool,
     /// It runs in a directory each run chooses (`find -execdir`), so a
     /// relative program is found where the line does not say.
     unknown_dir: bool,
@@ -394,10 +372,8 @@ pub(crate) struct Sink {
     depth: u8,
     /// Where the command being classified runs its program from.
     site: Site,
-    /// Each `Shell` atom pushed under a [`Site::child_dir`] or for a
-    /// [`Site::literal_tilde`] program: its index in the atoms, the directory
-    /// it runs in and whether its program word keeps its `~` literal.
-    command_dirs: Vec<(usize, Option<std::path::PathBuf>, bool)>,
+    /// Program words with every directory the classifier may run them in.
+    programs: Vec<programs::Invocation>,
     /// Commands that publish commits (`push.rs`).
     pushes: Vec<push::Push>,
     /// Installs that read a lockfile or requirements file (`installs/locked.rs`).
@@ -468,13 +444,6 @@ impl Sink {
         }
         if self.atoms.len() >= MAX_ATOMS {
             return Err(ClassifyError::TooManyActions);
-        }
-        if matches!(atom, AtomicAction::Shell { .. })
-            && (self.site.child_dir.is_some() || self.site.literal_tilde)
-        {
-            let dir = self.site.child_dir.as_ref().map(Into::into);
-            self.command_dirs
-                .push((self.atoms.len(), dir, self.site.literal_tilde));
         }
         self.atoms.push(atom);
         Ok(())

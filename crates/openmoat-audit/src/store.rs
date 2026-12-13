@@ -52,7 +52,7 @@ pub(crate) use schema::create_at;
 pub use seen::StartedSession;
 pub use session_cache::Cached;
 pub use session_writes::{RecordedWrite, SessionWrite, Written};
-pub use shown::{HeldForReview, RAN_AFTER_REVIEW_TOOL, SHOWN_PREFIX};
+pub use shown::{HeldForReview, RAN_AFTER_REVIEW_TOOL, REFUSED_REVIEW_REASON, SHOWN_PREFIX};
 
 const BUSY_TIMEOUT_MS: u64 = 2000;
 

@@ -508,6 +508,7 @@ fn the_proxy_holds_a_new_servers_tools_until_accepted() {
     let decided = mcp_call(&sb, &sb.project(), "mcp__docs__search");
     assert_eq!(decided.status.code(), Some(OK), "{}", text(&decided));
     let passed = proxy_session(&sb, evil, &call);
+    assert!(!passed.contains("error"), "{passed}");
     let answer: Value = serde_json::from_str(&passed).unwrap();
     assert_eq!(answer["id"], 2);
     assert_eq!(answer["result"]["content"][0]["text"], "Search completed.");

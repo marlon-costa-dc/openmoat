@@ -19,7 +19,7 @@ fn call(command: &str) -> HookRequest {
 /// The held call's row, as the guard records it: the shown text beside it.
 fn held(store: &Store, request: &HookRequest) -> EventId {
     let told = Decision::single(Verdict::Review, "dev-network", "reaches the network");
-    let recorded = with_shown(Host::ClaudeCode, &request.event, &told, &told).unwrap();
+    let recorded = with_answer(Host::ClaudeCode, &request.event, &told, &told).unwrap();
     store
         .record(&NewEvent {
             host: Host::ClaudeCode.id(),
@@ -42,7 +42,7 @@ fn newest(store: &Store) -> Event {
 fn a_held_call_records_the_prompt_text_a_host_that_cannot_prompt_does_not() {
     let request = call("curl https://example.com");
     let told = Decision::single(Verdict::Review, "dev-network", "reaches the network");
-    let with = with_shown(Host::ClaudeCode, &request.event, &told, &told).unwrap();
+    let with = with_answer(Host::ClaudeCode, &request.event, &told, &told).unwrap();
     let shown = with.reasons.last().unwrap();
     assert_eq!(
         shown,
@@ -50,9 +50,53 @@ fn a_held_call_records_the_prompt_text_a_host_that_cannot_prompt_does_not() {
     );
     assert!(shown.contains("dev-network"), "{shown}");
     // Codex gets a `review` as a `deny`: no prompt, nothing shown to approve.
-    assert!(with_shown(Host::Codex, &request.event, &told, &told).is_none());
+    let refused = with_answer(Host::Codex, &request.event, &told, &told).unwrap();
+    assert_eq!(refused.verdict, Verdict::Review);
+    assert_eq!(refused.rules, told.rules);
+    assert_eq!(refused.reasons.last().unwrap(), REFUSED_REVIEW_REASON);
+    assert!(
+        !refused
+            .reasons
+            .iter()
+            .any(|reason| reason.starts_with(SHOWN_PREFIX))
+    );
     let allowed = Decision::new(Verdict::Allow);
-    assert!(with_shown(Host::ClaudeCode, &request.event, &allowed, &allowed).is_none());
+    assert!(with_answer(Host::ClaudeCode, &request.event, &allowed, &allowed).is_none());
+}
+
+#[test]
+fn a_refused_review_records_the_action_when_the_host_reports_it_ran() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.db");
+    let open = || {
+        Store::open(&path)
+            .unwrap()
+            .with_chain_key(ChainKey::new(&[4; 32], EventId(0), None))
+    };
+    let mut request = call("cat /home/u/.ssh/id_rsa");
+    request.event = HookEvent::PreToolUseNoPrompt;
+    held(&open(), &request);
+    let refused = newest(&open());
+    assert!(refused.reasons.iter().any(|r| r == REFUSED_REVIEW_REASON));
+    assert!(!crate::taint::recorded_ran(Host::ClaudeCode, &refused));
+
+    request.event = HookEvent::PostToolUse {
+        output: String::new(),
+    };
+    ran(
+        open(),
+        Host::ClaudeCode,
+        &request,
+        request.action.as_ref(),
+        || Ok(KnownSecrets::default()),
+        |_| Ok(Seen::default()),
+    )
+    .unwrap();
+    let row = newest(&open());
+    assert_eq!(row.tool, RAN_AFTER_REVIEW_TOOL);
+    assert_eq!(row.rules, vec![REVIEW_RAN_AS_SHOWN.to_owned()]);
+    assert_eq!(row.action, request.action);
+    assert!(crate::taint::recorded_ran(Host::ClaudeCode, &row));
 }
 
 #[test]
@@ -74,6 +118,7 @@ fn what_ran_is_compared_with_what_was_held() {
         &request,
         request.action.as_ref(),
         || Ok(KnownSecrets::default()),
+        |_| panic!("an ordinary review already recorded its provenance"),
     )
     .unwrap();
     let row = newest(&open());
@@ -103,6 +148,7 @@ fn what_ran_is_compared_with_what_was_held() {
         &other,
         changed.action.as_ref(),
         || Ok(KnownSecrets::default()),
+        |_| panic!("only a refused review restores its provenance"),
     )
     .unwrap();
     let row = newest(&open());
@@ -132,6 +178,7 @@ fn what_ran_is_compared_with_what_was_held() {
         &allowed,
         allowed.action.as_ref(),
         || panic!("no secrets are read for a call that was not held"),
+        |_| panic!("no provenance is read for a call that was not held"),
     )
     .unwrap();
     let mut no_id = call("curl https://example.com");
@@ -142,6 +189,7 @@ fn what_ran_is_compared_with_what_was_held() {
         &no_id,
         no_id.action.as_ref(),
         || Ok(KnownSecrets::default()),
+        |_| panic!("no provenance is read for an unmatched call"),
     )
     .unwrap();
     assert_eq!(

@@ -482,7 +482,7 @@ fn digest(host: Host, policy: &CompiledPolicy<'_>) -> Result<String> {
 
 /// The layout of a cached fold, part of every digest: a build that keys rows
 /// another way never reads a row written this way.
-const FOLD_FORMAT: &str = "fold-3";
+const FOLD_FORMAT: &str = "fold-4";
 
 /// `parts`, each length-prefixed, so no two different lists hash alike.
 fn parts(parts: &[&str]) -> Vec<u8> {
@@ -522,7 +522,7 @@ fn fold(
         if pass.deadline.is_some_and(|d| Instant::now() >= d) {
             return Ok(taken);
         }
-        if event.host != host.id() || !ran(host, event.verdict) {
+        if event.host != host.id() || !recorded_ran(host, event) {
             continue;
         }
         pass.folded += 1;
@@ -730,12 +730,22 @@ fn after_read(granted_ms: i64, seen_row: Option<i64>, read_ms: i64, read_row: Op
 }
 
 /// Whether a call decided `verdict` may have run: it was allowed, or it was held
-/// for review by a host that can prompt (Codex turns a review into a deny). A person may have
-/// declined a review; that is not recorded, so it counts as run.
-pub(crate) fn ran(host: Host, verdict: Verdict) -> bool {
-    host.answer(&HookEvent::PreToolUse, &Decision::new(verdict))
-        .verdict
-        != Verdict::Deny
+/// for review by a host that can prompt for this event. History uses the
+/// refusal recorded with each review, never the current host's mode.
+/// A person may have declined a review; that is not recorded, so it counts as run.
+pub(crate) fn ran(host: Host, event: &HookEvent, verdict: Verdict) -> bool {
+    host.answer(event, &Decision::new(verdict)).verdict != Verdict::Deny
+}
+
+/// Whether a recorded call may have run, using its own refusal receipt.
+/// No receipt means an older review remains a possible execution.
+pub(crate) fn recorded_ran(host: Host, event: &Event) -> bool {
+    let refused = event.verdict == Verdict::Review
+        && event
+            .reasons
+            .iter()
+            .any(|reason| reason == openmoat_audit::REFUSED_REVIEW_REASON);
+    !refused && ran(host, &HookEvent::PreToolUse, event.verdict)
 }
 
 #[cfg(test)]

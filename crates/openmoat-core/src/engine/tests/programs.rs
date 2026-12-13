@@ -1,6 +1,7 @@
 //! Program-resolution decisions for the engine.
 
 mod find;
+mod scope;
 
 use std::collections::BTreeMap;
 
@@ -447,7 +448,7 @@ fn program_directory_tracking_is_bounded_across_subshells() {
     for (rules, command, expected) in [
         ("", "echo ok", Verdict::Allow),
         (pins, "echo ok", Verdict::Allow),
-        (pins, ".venv/bin/python3", Verdict::Review),
+        (pins, ".venv/bin/python3", Verdict::Deny),
     ] {
         let p = policy(&format!("version: 1\ndefaults: allow\n{rules}"));
         let compiled = CompiledPolicy::compile(&p, &outside()).unwrap();
@@ -458,6 +459,33 @@ fn program_directory_tracking_is_bounded_across_subshells() {
             &NoResolver,
             &Projects,
         );
-        assert_eq!(decision.verdict, expected);
+        // Independent subshells leave the outer cwd known: the relative
+        // program is denied there, not reviewed against invented directories.
+        assert_eq!(decision.verdict, expected, "{line}: {decision:?}");
     }
+}
+
+#[test]
+fn program_directory_tracking_reviews_overflow_in_the_same_scope() {
+    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
+    let compiled = CompiledPolicy::compile(&p, &outside()).unwrap();
+    let dirs: Vec<String> = (0..crate::shell::MAX_DIRS)
+        .map(|i| format!("cd /d{i}"))
+        .collect();
+    let decision = compiled.decide_with_projects(
+        &shell(&format!("{}; .venv/bin/python3", dirs.join("; "))),
+        &MapResolver::default(),
+        &NoResolver,
+        &Projects,
+    );
+    assert_eq!(decision.verdict, Verdict::Review, "{decision:?}");
+    assert!(
+        decision
+            .rules
+            .iter()
+            .any(|rule| rule == crate::rule_id::UNPARSEABLE)
+    );
+    assert!(decision.reasons.iter().any(|reason| {
+        reason.contains(&crate::shell::ClassifyError::TooManyDirectories.to_string())
+    }));
 }

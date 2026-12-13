@@ -4,7 +4,54 @@
 
 use std::time::{Duration, Instant};
 
-use super::{Gateway, Live};
+use serde_json::json;
+
+use super::{Gateway, Live, list};
+use crate::common::{FAILED, OK, stderr, stdout, text};
+
+#[test]
+fn an_upstream_that_exits_cleanly_without_a_reply_reports_failure() {
+    let gateway = Gateway::new();
+    let request = list(1);
+    let out = gateway.run("silent", std::slice::from_ref(&request));
+    assert_eq!(
+        gateway.received(),
+        vec![serde_json::from_str::<serde_json::Value>(&request).unwrap()]
+    );
+    assert!(stdout(&out).is_empty(), "{}", text(&out));
+    assert_eq!(out.status.code(), Some(FAILED), "{}", text(&out));
+    assert!(stderr(&out).contains("closed its output with unanswered requests"));
+}
+
+#[test]
+fn a_notification_needs_no_reply_at_eof() {
+    let gateway = Gateway::new();
+    let notification = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    let out = gateway.run("silent", &[notification.to_string()]);
+    assert_eq!(out.status.code(), Some(OK), "{}", text(&out));
+    assert!(stdout(&out).is_empty(), "{}", text(&out));
+    assert!(stderr(&out).is_empty(), "{}", text(&out));
+    assert_eq!(gateway.received(), vec![notification]);
+}
+
+#[test]
+fn a_cancelled_request_needs_no_reply_at_eof() {
+    let gateway = Gateway::new();
+    let request = list(1);
+    let cancelled = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": {"requestId": 1}});
+    let out = gateway.run("silent", &[request.clone(), cancelled.to_string()]);
+    assert_eq!(out.status.code(), Some(OK), "{}", text(&out));
+    assert!(stdout(&out).is_empty(), "{}", text(&out));
+    assert!(stderr(&out).is_empty(), "{}", text(&out));
+    assert_eq!(
+        gateway.received(),
+        vec![
+            serde_json::from_str::<serde_json::Value>(&request).unwrap(),
+            cancelled
+        ]
+    );
+}
 
 #[test]
 fn closing_stdin_reaps_an_upstream_that_ignores_eof() {
@@ -43,28 +90,4 @@ fn closing_stdin_reaps_an_upstream_that_ignores_eof() {
         rustix::process::test_kill_process(pid),
         Err(rustix::io::Errno::SRCH)
     );
-}
-
-#[test]
-fn an_upstream_that_exits_cleanly_without_a_reply_reports_failure() {
-    let gateway = Gateway::new();
-    let out = gateway.run("silent", &[super::list(1)]);
-    assert_eq!(
-        out.status.code(),
-        Some(crate::common::FAILED),
-        "{}",
-        super::text(&out)
-    );
-    assert!(super::text(&out).contains("closed its output with unanswered requests"));
-    assert_eq!(gateway.received()[0]["id"], 1);
-}
-
-#[test]
-fn a_cancelled_request_needs_no_reply_at_eof() {
-    let gateway = Gateway::new();
-    let cancel = serde_json::json!({
-        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}
-    });
-    gateway.session("silent", &[super::list(1), cancel.to_string()]);
-    assert_eq!(gateway.received()[1], cancel);
 }

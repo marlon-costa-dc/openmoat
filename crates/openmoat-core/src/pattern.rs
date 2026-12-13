@@ -5,6 +5,7 @@ use std::sync::Arc;
 mod built;
 mod check;
 mod expands_to;
+mod inspect;
 mod lazy;
 mod literal;
 mod sequence;
@@ -161,7 +162,8 @@ impl GlobPattern {
 
     /// The pattern as it was compiled, `!` included: for a policy's pattern,
     /// one of its spellings ([`crate::EvalContext::spellings`]).
-    pub(crate) fn source(&self) -> &str {
+    #[must_use]
+    pub fn source(&self) -> &str {
         &self.source
     }
 

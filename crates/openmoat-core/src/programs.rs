@@ -13,7 +13,7 @@ use crate::action::Action;
 use crate::engine::EvalContext;
 use crate::packages::Ecosystem;
 use crate::rule_id::EXECUTABLES as RULE;
-use crate::shell::ShellContext;
+use crate::shell::{self, ShellContext};
 use crate::verdict::{Decision, Verdict};
 
 /// Resolves the project root a directory belongs to.
@@ -132,19 +132,6 @@ impl ProgramResolver for MapResolver {
     }
 }
 
-/// Only a pinned relative program needs a directory to check its identity.
-pub(crate) fn needs_directory(
-    word: &str,
-    pins: &BTreeMap<String, Vec<String>>,
-    resolver: &dyn ProgramResolver,
-) -> bool {
-    let name = basename(word);
-    !word.starts_with('/')
-        && word.contains(['/', '\\'])
-        && (pins.get(name).is_some_and(|paths| !paths.is_empty())
-            || resolver.pinned(name).is_some())
-}
-
 /// Check one command's program against policy pins and installation pins.
 ///
 /// `argv0` is the command as written; `policy_pins` is the policy's
@@ -182,6 +169,109 @@ pub fn check(
         ),
     };
     Some(Decision::single(Verdict::Deny, RULE, reason))
+}
+
+/// Pin decisions for every directory each program may run in. Separate tool
+/// command strings each start in the action's cwd, just as their atoms do.
+pub(crate) fn decisions(
+    action: &Action,
+    ctx: &EvalContext,
+    policy_pins: &BTreeMap<String, Vec<String>>,
+    resolver: &dyn ProgramResolver,
+    projects: &dyn ProjectResolver,
+) -> Vec<Decision> {
+    if policy_pins.values().all(Vec::is_empty) && !resolver.has_pins() {
+        return Vec::new();
+    }
+    let (commands, powershell): (&[String], bool) = match action.shown() {
+        Action::Shell { command } => (std::slice::from_ref(command), false),
+        Action::ForeignShell { shell, command } if shell::powershell::is_powershell(shell) => {
+            (std::slice::from_ref(command), true)
+        }
+        Action::McpTool { commands, .. } | Action::UnknownTool { commands, .. } => {
+            (commands, false)
+        }
+        _ => return Vec::new(),
+    };
+    let cwd = [Some(ctx.cwd.clone())];
+    let shell = ShellContext {
+        home: &ctx.home,
+        cwd: &cwd,
+    };
+    let mut decisions = Vec::new();
+    for command in commands {
+        let invocations = if powershell {
+            shell::programs::in_powershell(command, &shell)
+        } else {
+            shell::programs::in_command(command, &shell)
+        };
+        for invocation in invocations {
+            for cwd in &invocation.dirs {
+                if let Some(decision) = in_directory(
+                    &invocation.word,
+                    cwd.as_deref(),
+                    ctx,
+                    policy_pins,
+                    resolver,
+                    projects,
+                ) {
+                    decisions.push(decision);
+                }
+            }
+        }
+    }
+    decisions
+}
+
+/// The directories a project vendors its own programs into, relative to any
+/// directory below its root.
+const VENDORED_BIN_DIRS: [&str; 2] = [".venv/bin", "node_modules/.bin"];
+
+/// Only an explicit vendored path inside this possible cwd's project may skip
+/// a pin. An unknown cwd cannot turn a relative program into an exemption.
+fn in_directory(
+    written: &str,
+    cwd: Option<&str>,
+    ctx: &EvalContext,
+    policy_pins: &BTreeMap<String, Vec<String>>,
+    resolver: &dyn ProgramResolver,
+    projects: &dyn ProjectResolver,
+) -> Option<Decision> {
+    let name = basename(written);
+    if policy_pins.get(name).is_none_or(Vec::is_empty) && resolver.pinned(name).is_none() {
+        return None;
+    }
+    if !written.contains(['/', '\\']) {
+        return check(written, policy_pins, resolver);
+    }
+    let Some(program) = crate::paths::resolve(written, &ctx.home, ctx.project.as_deref(), cwd)
+    else {
+        return Some(Decision::single(
+            Verdict::Review,
+            crate::rule_id::UNPARSEABLE,
+            format!("cannot resolve program `{written}` in an unknown working directory"),
+        ));
+    };
+    // A copy of a pinned program planted elsewhere in the project (`./git`)
+    // still meets the pin, as do a bare name and a path outside the root.
+    let vendored = |root: &str| {
+        let root = globset::escape(root.trim_end_matches('/'));
+        VENDORED_BIN_DIRS.iter().any(|bin| {
+            crate::pattern::GlobPattern::compile(
+                &format!("{root}/**/{bin}/*"),
+                ctx.case_insensitive_paths,
+            )
+            .is_ok_and(|pattern| pattern.is_match(&program))
+        })
+    };
+    if cwd
+        .and_then(|dir| projects.root_of(dir))
+        .as_deref()
+        .is_some_and(vendored)
+    {
+        return None;
+    }
+    check(&program, policy_pins, resolver)
 }
 
 /// Review every program word the shell decides at run time.
