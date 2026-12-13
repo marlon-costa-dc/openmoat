@@ -25,6 +25,7 @@ Fork release on top of upstream v0.32.0.
 
 ### Fixed
 - Shell classifier: launchers are seen through, `env -C` and `env -S` are decoded, `~` is expanded, and `find -exec` and `-execdir` commands are decided as the commands they run.
+- The release-version checker accepts `-dcN` versions while still rejecting stale examples and upgrade links; its CLI regressions and consistency checks run in the local quality gate and CI. The fork keeps one PR standards execution per change after the upstream update.
 
 ## [0.32.0] - 2026-12-02
 

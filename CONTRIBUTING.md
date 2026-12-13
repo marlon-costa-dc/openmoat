@@ -21,10 +21,10 @@ in `AGENTS.md`, the working contract for people and coding agents.
 ```bash
 git clone https://github.com/crocodile-labs/openmoat && cd openmoat
 git config core.hooksPath .githooks        # runs the quality gate before every push
-scripts/ci/quality-gate.sh                 # fmt, clippy -D warnings, tests: what CI runs
+scripts/ci/quality-gate.sh                 # release versions, fmt, clippy -D warnings, tests: what CI runs
 ```
 
-Rust 1.99 (pinned in `rust-toolchain.toml`). No other tooling is required.
+Rust 1.99 (pinned in `rust-toolchain.toml`) and Python 3.11 or later for the release-version checks. The Python checks use only the standard library.
 
 ## Toolchain and MSRV
 
@@ -56,7 +56,7 @@ is pushed to `main` directly.
    - conformance fixtures in `tests/conformance/` for every rule or parser change,
    - end-to-end tests in `crates/openmoat-cli/tests/` for CLI and hook behaviour,
    - architecture tests (`crates/*/tests/architecture.rs`, `crates/openmoat-hosts/tests/architecture/`) when crate boundaries move.
-4. **Run `scripts/ci/quality-gate.sh`.** It runs what CI's `lint` and `test` jobs run;
+4. **Run `scripts/ci/quality-gate.sh`.** It runs CI's release-version checks and what its `lint` and `test` jobs run;
    CI runs the tests on macOS, Linux and Windows.
 5. **Open the PR with the template.** The title follows Conventional Commits
    (`fix(cli): …`); **Testing** and **Security impact** are required sections, and the
@@ -71,7 +71,7 @@ is pushed to `main` directly.
 
 | Job | Runner | What it does |
 |---|---|---|
-| `changes` | `ubuntu-latest` | `code=false` when a pull request changes documentation only (`*.md`, `docs/**`, `LICENSE*`, `changelog.d/**`); `true` on a push, a run by hand and any error |
+| `changes` | `ubuntu-latest` | Always checks release-version consistency and its CLI regressions; then sets `code=false` when a pull request changes documentation only (`*.md`, `docs/**`, `LICENSE*`, `changelog.d/**`); `true` on a push, a run by hand and any error |
 | `lint` | `ubuntu-latest` | `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` |
 | `test` | `ubuntu-latest`, `macos-15`, `windows-latest` | `cargo test --workspace --all-features --locked`; Linux installs bubblewrap first |
 | `required` | `ubuntu-latest` | fails when any job above failed or was cancelled; a skipped job is fine |

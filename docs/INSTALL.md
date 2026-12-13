@@ -231,7 +231,7 @@ agent's protection, the steps left to you (only the ones this run needs) and how
 undo:
 
 ```
-OpenMoat 0.32.0 · protecting the agents on this machine
+OpenMoat 0.32.0-dc1 · protecting the agents on this machine
 
   Each file is backed up first · d shows the full diff · openmoat uninstall undoes it
 
@@ -631,6 +631,17 @@ Then, in a terminal of your own:
    accept` once after the upgrade: it records what OpenMoat now also reads (your own git
    configuration, the agents' plugin folders), so nothing you already had is held
    ([POLICY.md §5.5](POLICY.md#55-other-hooks-the-agents-run-hooksforeign), ADR-138).
+
+### From 0.32.0 to 0.32.0-dc1
+
+Datacosmos fork · 2026-12-13 · Marlon Costa ·
+[marlon.costa@datacosmos.com.br](mailto:marlon.costa@datacosmos.com.br).
+
+This fork adds the declared control-plane installer, re-pin checkpoints and the
+pin and shell-classifier changes listed in [CHANGELOG.md](../CHANGELOG.md).
+Its `-dc` tags publish GitHub release assets; they do not publish to the upstream
+Homebrew tap, crates.io or npm. Select the fork's artefact when installing this
+version. The upstream 0.32.0 changes and migration notes remain below.
 
 ### From 0.31.0 to 0.32.0
 
