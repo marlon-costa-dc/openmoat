@@ -170,7 +170,7 @@ fn execution_reported_after_a_refusal_taints_only_that_session() {
          review:\n  - id: secrets-paths\n    fs.read: ['~/.ssh/**']\n",
     )
     .unwrap();
-    let init = sb.moat(&["init", "--policy", policy.to_str().unwrap(), "--yes"]);
+    let init = sb.moat_as_person(&["init", "--policy", policy.to_str().unwrap(), "--yes"]);
     assert_eq!(init.status.code(), Some(OK), "{}", text(&init));
     let project = sb.project();
     let mut read = json!({

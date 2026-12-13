@@ -39,10 +39,25 @@ fn relative_program_pins_keep_subshell_scope_and_unexecuted_branches() {
 fn an_unknown_directory_cannot_exempt_a_relative_program() {
     let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
     let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
-    for command in [
-        "cd \"$TARGET\"; ./python3",
-        "cd -; ./python3",
-        "popd; ./python3",
+    for (command, expected, reason) in [
+        ("cd \"$TARGET\"; ./python3", Verdict::Deny, "/p/python3"),
+        ("cd -; ./python3", Verdict::Deny, "/p/python3"),
+        ("popd; ./python3", Verdict::Deny, "/p/python3"),
+        (
+            "cd \"$TARGET\"; .venv/bin/python3",
+            Verdict::Review,
+            "unknown working directory",
+        ),
+        (
+            "cd -; .venv/bin/python3",
+            Verdict::Review,
+            "unknown working directory",
+        ),
+        (
+            "popd; .venv/bin/python3",
+            Verdict::Review,
+            "unknown working directory",
+        ),
     ] {
         let decision = compiled.decide_with_projects(
             &shell(command),
@@ -50,7 +65,13 @@ fn an_unknown_directory_cannot_exempt_a_relative_program() {
             &NoResolver,
             &Projects,
         );
-        assert_eq!(decision.verdict, Verdict::Review, "{command}");
+        // The known cwd remains possible when a move fails. Its pin denial
+        // wins over the unknown cwd; a vendored path still needs review there.
+        assert_eq!(decision.verdict, expected, "{command}: {decision:?}");
+        assert!(
+            decision.reasons.iter().any(|found| found.contains(reason)),
+            "{command}: {decision:?}"
+        );
     }
     let bare = compiled.decide_with_projects(
         &shell("python3 -c 'print(1)'"),

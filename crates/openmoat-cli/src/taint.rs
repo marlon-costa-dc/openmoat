@@ -18,7 +18,7 @@ use anyhow::{Context as _, Result, bail};
 use openmoat_audit::{Cached, Event, EventId, Store};
 use openmoat_core::rule_id::SESSION_TAINT;
 use openmoat_core::{Action, CompiledPolicy, Decision, Staging, Taint, Verdict};
-use openmoat_hosts::{HookEvent, Host};
+use openmoat_hosts::Host;
 use serde::{Deserialize, Serialize};
 
 use crate::approvals::{self, Grants};
@@ -27,11 +27,14 @@ use crate::home::Home;
 use crate::integrity::sha256_hex;
 use crate::realpath::FsPathResolver;
 
+mod execution;
 pub mod file_labels;
 pub mod injected;
 pub mod issued;
 pub mod provenance;
 pub mod run;
+
+pub(crate) use execution::{ran, recorded_ran};
 
 /// What a session was exposed to, and when it last read untrusted content.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -727,25 +730,6 @@ fn after_read(granted_ms: i64, seen_row: Option<i64>, read_ms: i64, read_row: Op
         (Some(seen), Some(read)) => seen >= read,
         _ => granted_ms > read_ms,
     }
-}
-
-/// Whether a call decided `verdict` may have run: it was allowed, or it was held
-/// for review by a host that can prompt for this event. History uses the
-/// refusal recorded with each review, never the current host's mode.
-/// A person may have declined a review; that is not recorded, so it counts as run.
-pub(crate) fn ran(host: Host, event: &HookEvent, verdict: Verdict) -> bool {
-    host.answer(event, &Decision::new(verdict)).verdict != Verdict::Deny
-}
-
-/// Whether a recorded call may have run, using its own refusal receipt.
-/// No receipt means an older review remains a possible execution.
-pub(crate) fn recorded_ran(host: Host, event: &Event) -> bool {
-    let refused = event.verdict == Verdict::Review
-        && event
-            .reasons
-            .iter()
-            .any(|reason| reason == openmoat_audit::REFUSED_REVIEW_REASON);
-    !refused && ran(host, &HookEvent::PreToolUse, event.verdict)
 }
 
 #[cfg(test)]

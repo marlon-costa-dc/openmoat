@@ -1047,10 +1047,13 @@ and `report` do not count these rows as an agent's calls.
 
 A policy review delivered as a deny keeps its `review` verdict and carries the exact
 `host-answer: policy review was refused` reason. The receipt is part of the same keyed
-event, not inferred from a later environment or host mode. Session taint and file
-provenance exclude only a review carrying that exact receipt; an older review without
-one remains a possible execution. The guard uses the request's actual hook event when
-recording provenance, and the session-cache format changes so older folds are rebuilt.
+event, not inferred from a later environment or host mode. `taint/execution.rs` keeps
+that decision shared by session taint and file provenance: only a review carrying that
+exact receipt is excluded; an older review without one remains a possible execution.
+If a matching `PostToolUse` later confirms execution despite the refusal, the guard
+records the action and its file provenance with the confirmed event. The guard uses
+the request's actual hook event when recording provenance. The exact fold uses a new
+cache format; a carried older fold can remain conservative until catch-up rebuilds it.
 
 **Session cache** (`store/session_cache.rs`). Session taint is the fold of a session's
 earlier events (POLICY.md §4.1). `guard` keeps that fold in a `session_folds` table,
