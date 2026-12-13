@@ -13,8 +13,6 @@
 //! compare against counts as tampering, and the guard denies every call.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
 
 use anyhow::{Result, bail};
 use openmoat_core::rule_id::KERNEL_INTEGRITY;
@@ -102,19 +100,17 @@ pub fn split(home: &Home, lock: &Lock, drift: Vec<Drift>) -> Checked {
 }
 
 /// The digests of the keys of the object the dotted relaxed keys of
-/// `install` are in (Claude Code's `permissions`), in its hook file at
-/// `path`, pinned with it; `None` for a host whose keys are compared
+/// `install` are in (Claude Code's `permissions`), pinned with the file;
+/// `None` for a host whose keys are compared
 /// otherwise, a link, or a file without that object.
 pub(super) fn parent_digests(
-    path: &Path,
+    file: &super::digest::ReadOnce,
     install: &InstallSpec,
 ) -> Option<BTreeMap<String, String>> {
-    if install.relaxed_check != RelaxedCheck::ByKey
-        || !fs::symlink_metadata(path).ok()?.file_type().is_file()
-    {
+    if install.relaxed_check != RelaxedCheck::ByKey || !file.regular {
         return None;
     }
-    let root = object(&fs::read(path).ok()?)?;
+    let root = object(&file.contents)?;
     let parent = RelaxedCheck::parent(install.relaxed_keys)?;
     object_digests(root.get(parent)?.as_object()?, &[])
 }

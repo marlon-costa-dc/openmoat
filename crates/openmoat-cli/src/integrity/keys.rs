@@ -3,19 +3,13 @@
 //! drifted is still decided by its digest in [`super::Lock::entries`].
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 
 use super::sha256_hex;
 
 /// Top-level key → SHA-256 of its value, for a `.json` file holding an object or
 /// a `.toml` file, without the `unpinned` keys its digest leaves out. `None`
-/// for any other file, or one that cannot be read or parsed.
-pub(super) fn key_digests(path: &Path, unpinned: &[&str]) -> Option<BTreeMap<String, String>> {
-    key_digests_of(path, &fs::read(path).ok()?, unpinned)
-}
-
-/// [`key_digests`] of `contents`, already read from `path`.
+/// for any other file or contents that cannot be parsed.
 pub(super) fn key_digests_of(
     path: &Path,
     contents: &[u8],
@@ -102,6 +96,7 @@ pub(super) fn describe(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::PathBuf;
 
     use super::super::{Drift, Lock};

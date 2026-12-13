@@ -10,9 +10,6 @@
 //! else in the file, a value of another shape, a file that no longer parses or
 //! a lock without the rest's digest denies, as all drift does.
 
-use std::fs;
-use std::path::Path;
-
 use openmoat_hosts::{InstallSpec, RelaxedCheck, RelaxedKey};
 use serde_json::{Map, Value};
 
@@ -24,15 +21,15 @@ fn by_rest(install: &InstallSpec) -> Option<&InstallSpec> {
         .then_some(install)
 }
 
-/// The digest to pin for the regular file at `path`, the hook file of the
+/// The digest to pin for the regular hook file of the
 /// host `install` is of, without its relaxed keys; `None` for a host whose
 /// keys are compared otherwise, a link, or a file that holds no JSON object.
-pub(super) fn pinned_rest(path: &Path, install: &InstallSpec) -> Option<String> {
+pub(super) fn pinned_rest(file: &super::digest::ReadOnce, install: &InstallSpec) -> Option<String> {
     let install = by_rest(install)?;
-    if !fs::symlink_metadata(path).ok()?.file_type().is_file() {
+    if !file.regular {
         return None;
     }
-    rest_digest(&fs::read(path).ok()?, install)
+    rest_digest(&file.contents, install)
 }
 
 /// Whether `bytes`, the drifted hook file of the host `install` is of as the

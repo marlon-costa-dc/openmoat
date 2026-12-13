@@ -36,7 +36,7 @@ mod spec_keys;
 
 pub use checkpoint::{Checkpoint, repin_after};
 pub use digest::sha256_hex;
-use digest::{digest, digests};
+use digest::{ReadOnce, digests};
 pub use kept::{Kept, verify_state};
 pub use relaxed::{check, split};
 
@@ -502,6 +502,7 @@ impl Lock {
         );
         let mut hook_owners = BTreeMap::new();
         for path in paths.iter().filter(|path| path.is_file()) {
+            let file = ReadOnce::from(path)?;
             let owner = owners.get(&key(path)).copied();
             let form = owner.and_then(forms::form_of);
             if let Some(host) = owner {
@@ -511,17 +512,17 @@ impl Lock {
                 }
             }
             let unpinned = owner::unpinned_of(owner);
-            entries.insert(key(path), digest(path, unpinned, form)?);
-            if let Some(digests) = keys::key_digests(path, unpinned) {
+            entries.insert(key(path), file.digests(unpinned, form).swap_remove(0));
+            if let Some(digests) = keys::key_digests_of(path, &file.contents, unpinned) {
                 keys.insert(key(path), digests);
             }
             let Some(install) = owner.and_then(|host| host.spec().install.as_ref()) else {
                 continue;
             };
-            if let Some(digests) = relaxed::parent_digests(path, install) {
+            if let Some(digests) = relaxed::parent_digests(&file, install) {
                 permission_keys.insert(key(path), digests);
             }
-            if let Some(rest) = spec_keys::pinned_rest(path, install) {
+            if let Some(rest) = spec_keys::pinned_rest(&file, install) {
                 relaxed_rest.insert(key(path), rest);
             }
         }

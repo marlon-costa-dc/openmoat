@@ -8,11 +8,6 @@ use sha2::{Digest as _, Sha256};
 
 use super::forms::Form;
 
-/// The digest to pin for the file at `path`: the first of [`digests`].
-pub(super) fn digest(path: &Path, unpinned: &[&str], form: Option<Form>) -> Result<String> {
-    Ok(digests(path, unpinned, form)?.swap_remove(0))
-}
-
 /// Every digest the file at `path` verifies against, the one to pin first.
 ///
 /// With `unpinned` keys (its owner's
