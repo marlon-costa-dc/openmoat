@@ -136,13 +136,13 @@ impl Snapshot {
         write_private(path, text.as_bytes())
     }
 
-    /// Whether the programs or search path differ, ignoring capture time.
+    /// Whether program resolution differs, ignoring capture time.
     ///
     /// Why: the plan compares the PATH the control plane renders with the one
     /// the machine recorded; `captured_at_ms` alone never means a change.
     #[must_use]
     pub fn differs(&self, other: &Self) -> bool {
-        self.path != other.path || self.programs != other.programs
+        self.path != other.path || self.programs != other.programs || self.pathext != other.pathext
     }
 }
 
@@ -437,6 +437,22 @@ mod tests {
             old.pathext.is_empty(),
             "snapshots without pathext still load"
         );
+    }
+
+    #[test]
+    fn snapshot_comparison_ignores_time_but_tracks_extension_order() {
+        let recorded = Snapshot {
+            version: SNAPSHOT_VERSION,
+            captured_at_ms: 0,
+            path: Vec::new(),
+            programs: BTreeMap::new(),
+            pathext: vec![".exe".to_owned(), ".cmd".to_owned()],
+        };
+        let mut next = recorded.clone();
+        next.captured_at_ms = 1;
+        assert!(!next.differs(&recorded));
+        next.pathext.reverse();
+        assert!(next.differs(&recorded));
     }
 
     #[test]

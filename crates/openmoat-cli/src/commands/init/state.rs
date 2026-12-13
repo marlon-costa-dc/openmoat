@@ -81,16 +81,16 @@ pub(super) fn write(
         )?;
     }
 
-    if dry_run {
-        writeln!(
-            out,
-            "would environment      {}",
-            home.environment_path().display()
-        )?;
-    } else if unattended && !trusted && home.environment_path().is_file() {
+    if keep_environment(home, unattended, trusted) {
         writeln!(
             out,
             "· environment      {} kept: no person at a terminal to record a new search path",
+            home.environment_path().display()
+        )?;
+    } else if dry_run {
+        writeln!(
+            out,
+            "would environment      {}",
             home.environment_path().display()
         )?;
     } else if let Some(snapshot) = snapshot {
@@ -131,4 +131,21 @@ pub(super) fn search_path(home: &Home) -> Result<Option<Snapshot>> {
          there is no search path to record and nothing was changed; run `openmoat init` from a \
          normal shell"
     )
+}
+
+fn keep_environment(home: &Home, unattended: bool, trusted: bool) -> bool {
+    unattended && !trusted && home.environment_path().is_file()
+}
+
+/// Whether the snapshot this run may write differs from the recorded one.
+pub(super) fn environment_changed(
+    home: &Home,
+    snapshot: Option<&Snapshot>,
+    unattended: bool,
+    trusted: bool,
+) -> bool {
+    !keep_environment(home, unattended, trusted)
+        && snapshot.is_some_and(|captured| {
+            Snapshot::load_in(home).map_or(true, |stored| captured.differs(&stored))
+        })
 }

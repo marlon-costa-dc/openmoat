@@ -15,7 +15,6 @@ use openmoat_core::{DEFAULT_POLICY, Policy};
 use openmoat_hosts::Host;
 
 use crate::cli::InitArgs;
-use crate::environment::Snapshot;
 use crate::exit::Code;
 use crate::home::Home;
 use crate::install::{HookLayout, HostConfig, Outcome, Recorded, dir_variable, env_config_dir};
@@ -67,9 +66,6 @@ pub fn run(args: &InitArgs) -> Result<Code> {
     let control_plane = installer::authorized();
     let trusted = person || control_plane;
     let snapshot = state::search_path(&home)?;
-    let environment_changed = snapshot.as_ref().is_some_and(|captured| {
-        Snapshot::load_in(&home).map_or(true, |stored| captured.differs(&stored))
-    });
     // In JSON the document is the output: the text is not printed.
     let mut out = if json {
         Deferred::quiet()
@@ -117,6 +113,8 @@ pub fn run(args: &InitArgs) -> Result<Code> {
     // A person may run a binary the lock does not record yet: moving the hooks
     // to it is what `init` is for.
     let unattended = unattended::applies(lock_existed, person);
+    let environment_changed =
+        state::environment_changed(&home, snapshot.as_ref(), unattended, trusted);
     // The declared control plane installs an engine release, so moving the
     // hooks to its binary is its job; every other unattended run keeps the
     // recorded binary (ADR-104).
