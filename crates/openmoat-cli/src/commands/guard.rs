@@ -4,23 +4,24 @@
 //! Every failure path produces a `deny` response and exit code 2: a kernel
 //! that cannot evaluate must not let the action through.
 
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Write as _};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use openmoat_audit::KnownSecrets;
 use openmoat_core::rule_id::{APPROVED_SESSION, HOOK_DEADLINE, KERNEL_ERROR, UNGOVERNED};
 use openmoat_core::{CompiledPolicy, Decision, Verdict};
 use openmoat_hosts::{HookEvent, HookRequest, Host};
 use record::Recorded;
 use relayed::relayed;
+use stdin::read_stdin;
 
 use crate::approvals::{self, Grants};
 use crate::cli::GuardArgs;
 use crate::context;
 use crate::environment::{Snapshot, WithOwnBinary};
 use crate::exit::Code;
-use crate::guard_relay::{self, MAX_PAYLOAD_BYTES};
+use crate::guard_relay;
 use crate::hangs::{self, Phase};
 use crate::home::Home;
 use crate::integrity::{self, Drift};
@@ -43,6 +44,7 @@ mod required;
 mod session_end;
 mod session_start;
 mod shown;
+mod stdin;
 mod unattended;
 mod unbuilt;
 mod unseen;
@@ -620,38 +622,6 @@ fn evaluate(
     let decision = decoys.checked_text(payload, decoys.checked(action, decision));
     out.titles = notice::Titles::of(compiled.policy(), &decision);
     Ok((Some(request), decision))
-}
-
-/// The hook payload on stdin, up to the limit for `host`: [`MAX_PAYLOAD_BYTES`]
-/// for each copy of the call's arguments its payload carries
-/// ([`openmoat_hosts::HostSpec::payload_copies`]), so a file is refused at the
-/// same size whichever agent writes it.
-fn read_stdin(host: Host) -> Result<String> {
-    if let Some(payload) = entry::kept_payload() {
-        return Ok(payload);
-    }
-    let limit = guard_relay::payload_limit(host);
-    let mut payload = String::new();
-    // One byte past the limit tells a payload that is too large from one that
-    // only ends there; cut off, it would fail as malformed JSON instead.
-    io::stdin()
-        .lock()
-        .take(limit + 1)
-        .read_to_string(&mut payload)
-        .context("reading hook payload from stdin (must be UTF-8)")?;
-    if payload.len() as u64 > limit {
-        bail!(
-            "this tool call's arguments are larger than {} MiB, more than OpenMoat checks in \
-             one call, so it is refused unchecked; write the file in smaller parts (create \
-             it, then append to it)",
-            MAX_PAYLOAD_BYTES / (1024 * 1024)
-        );
-    }
-    if payload.trim().is_empty() {
-        bail!("empty hook payload on stdin");
-    }
-    capture::keep(host, &payload);
-    Ok(payload)
 }
 
 /// A tool OpenMoat does not govern is recorded, and the host decides it as if no
