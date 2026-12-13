@@ -155,6 +155,10 @@ impl ProgramResolver for Snapshot {
         self.programs.get(program).map(|p| path_string(p))
     }
 
+    fn has_pins(&self) -> bool {
+        !self.programs.is_empty()
+    }
+
     fn same_file(&self, a: &str, b: &str) -> bool {
         same_file(a, b)
     }
@@ -364,6 +368,22 @@ mod tests {
             snap.resolve("git").as_deref(),
             Some(planted.to_str().unwrap())
         );
+    }
+
+    /// The snapshot holds the full pin inventory, so with no executable pins it
+    /// proves none exist; with one, the pins stay active.
+    #[test]
+    fn has_pins_is_true_only_when_the_snapshot_pins_an_executable() {
+        let snap = |programs: BTreeMap<String, PathBuf>| Snapshot {
+            version: SNAPSHOT_VERSION,
+            captured_at_ms: 0,
+            path: Vec::new(),
+            programs,
+            pathext: Vec::new(),
+        };
+        assert!(!snap(BTreeMap::new()).has_pins());
+        let pinned = BTreeMap::from([("git".to_owned(), PathBuf::from("/usr/bin/git"))]);
+        assert!(snap(pinned).has_pins());
     }
 
     /// A program OpenMoat runs itself (`git` for the push check, `ssh-keygen`)
