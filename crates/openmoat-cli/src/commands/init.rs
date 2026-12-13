@@ -56,14 +56,14 @@ pub fn run(args: &InitArgs) -> Result<Code> {
     // loosening in it still needs `--accept-widening` and a refusal leaves the
     // installed policy and its lock as they were; the sandboxes it grants are
     // the ones the binary is checked against.
-    let declared = installer::declared_policy(args.policy.as_deref(), dry_run)?;
+    let control_plane = installer::authorized();
+    let declared = installer::declared_policy(args.policy.as_deref(), dry_run, control_plane)?;
     refuse_writable_binary(&home, &binary, declared.as_deref())?;
     // Why (operator 2026-11-24): the environment snapshot is part of what the
     // install trusts, so the control plane that renders the PATH records it in
     // this same transaction. A person at a terminal may too; every other
     // unattended run keeps the recorded snapshot (`unattended.rs`).
     let person = crate::terminal::person_for("openmoat init");
-    let control_plane = installer::authorized();
     let trusted = person || control_plane;
     let snapshot = state::search_path(&home)?;
     // In JSON the document is the output: the text is not printed.
