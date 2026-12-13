@@ -80,8 +80,10 @@ pub(super) fn changed(home: &Home, lock: Option<&Lock>, declared: Option<&str>) 
     let policy = home.policy_path();
     match declared {
         Some(text) => lock.is_none_or(|lock| {
+            // no pin for the policy: what it replaces is unknown, so it is
+            // reviewed as a change against the default (a widening)
             lock.pinned_digest(&policy)
-                .is_some_and(|pin| sha256_hex(text.as_bytes()) != pin)
+                .is_none_or(|pin| sha256_hex(text.as_bytes()) != pin)
         }),
         None => policy.is_file() && lock.is_none_or(|lock| lock.verify_one(&policy).is_some()),
     }
@@ -268,6 +270,33 @@ mod tests {
             assert!(text.contains(shown), "{text}");
             assert!(found.widens, "an unknown previous version is held: {text}");
         }
+    }
+
+    /// A lock with no pin for the policy cannot vouch for what a declared
+    /// policy replaces: it is reviewed, held as a loosening, not installed.
+    #[test]
+    fn a_declared_policy_the_lock_does_not_pin_is_reviewed_as_a_widening() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("state"));
+        let other = dir.path().join("other");
+        std::fs::write(&other, "x").unwrap();
+        let lock = Lock::pin(&other, std::slice::from_ref(&other)).unwrap();
+        assert!(lock.pinned_digest(&home.policy_path()).is_none());
+        assert!(changed(&home, Some(&lock), Some(DEFAULT_POLICY)));
+        let mut out = Deferred::capturing();
+        let review = policy(
+            &home,
+            Some(&lock),
+            Some(DEFAULT_POLICY),
+            "openmoat init",
+            false,
+            true,
+            &mut out,
+        )
+        .unwrap();
+        let text = out.captured();
+        assert!(matches!(review, Review::Declined), "{text}");
+        assert!(text.contains("--accept-widening"), "{text}");
     }
 
     #[test]
