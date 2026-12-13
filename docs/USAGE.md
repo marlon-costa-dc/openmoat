@@ -1307,8 +1307,9 @@ Under the summary, the upgrade says whether it moves any call toward allow, chec
 bundled calls, cases from both policies' rules and a search over every path, host, name,
 command and request (docs/POLICY.md §8.3). An upgrade that widens is listed case by case and applied only with
 `--accept-widening`; without it nothing changes and the command exits 3. What else
-0.32.0 changes for you (`openmoat policy edit`, `doctor --accept` showing the diff, a new
-Claude Code hook to add with `openmoat init`): [INSTALL.md](INSTALL.md#from-0310-to-0320).
+0.32.0-dc1 changes for you (the Datacosmos fork over upstream 0.32.0, including
+`openmoat policy edit`, `doctor --accept` showing the diff, and a new Claude Code
+hook to add with `openmoat init`): [INSTALL.md](INSTALL.md#from-0320-to-0320-dc1).
 
 The changes are grouped by what they do, read from the policy before and after:
 
@@ -2090,7 +2091,7 @@ openmoat init --hooks-only --hosts codex --format json
 
 ```json
 {
-  "version": "0.32.0", "dry_run": false, "hooks_only": true,
+  "version": "0.32.0-dc1", "dry_run": false, "hooks_only": true,
   "home": "/Users/you/.moat", "binary": "/usr/local/bin/openmoat",
   "binary_sha256": "<the hash the lock records>",
   "lock_path": "/Users/you/.moat/policy.lock", "policy_path": "/Users/you/.moat/policy.yaml",

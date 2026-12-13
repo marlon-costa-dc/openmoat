@@ -33,6 +33,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
+      - name: release version consistency
+        run: |
+          python3 -I scripts/ci/test_check_versions.py
+          python3 -I scripts/ci/check-versions.py
       - id: diff
         env:
           EVENT: ${{ github.event_name }}
