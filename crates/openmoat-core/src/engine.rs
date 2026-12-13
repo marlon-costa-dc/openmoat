@@ -529,8 +529,11 @@ impl CompiledPolicy<'_> {
                 // already trusts inside it. Only the resolved project root
                 // exempts it; a bare name, or a path outside that root, still
                 // meets the pin.
-                let under =
-                    |root: &str| program == root || program.starts_with(&format!("{root}/"));
+                let under = |root: &str| {
+                    let pattern = format!("{}/**", globset::escape(root.trim_end_matches('/')));
+                    crate::pattern::GlobPattern::compile(&pattern, self.ctx.case_insensitive_paths)
+                        .is_ok_and(|pattern| pattern.is_match(&program))
+                };
                 if projects.root_of(&cwd).as_deref().is_some_and(under) {
                     return None;
                 }

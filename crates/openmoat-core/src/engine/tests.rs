@@ -10,6 +10,7 @@ mod labels;
 mod literal_dirs;
 mod moved_dirs;
 mod personal;
+mod programs;
 mod staging;
 mod taint;
 mod trifecta;
