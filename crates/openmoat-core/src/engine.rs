@@ -526,7 +526,7 @@ impl CompiledPolicy<'_> {
                 // that actually runs, not the call's starting directory.
                 let moved: Vec<String> = dirs
                     .iter()
-                    .filter_map(|cwd| cd_target(argv, &self.ctx, cwd))
+                    .filter_map(|cwd| self.ctx.cd_target(argv, cwd))
                     .collect();
                 for next in moved {
                     if !dirs.contains(&next) {
@@ -677,27 +677,6 @@ impl CompiledPolicy<'_> {
 /// The directories a project vendors its own programs into, relative to any
 /// directory below its root.
 const VENDORED_BIN_DIRS: [&str; 2] = [".venv/bin", "node_modules/.bin"];
-
-/// The directory a plain `cd <word>` moves to, resolved against `cwd`; `None`
-/// for any other command, `cd -`, or `cd` with no word.
-///
-/// Why: a program named by a relative path runs in the directory the shell is
-/// in at that moment, and one command line may move there first.
-fn cd_target(argv: &[String], ctx: &EvalContext, cwd: &str) -> Option<String> {
-    if argv.first().map(String::as_str) != Some("cd") {
-        return None;
-    }
-    let word = argv.get(1)?;
-    if word.starts_with('-') {
-        return None;
-    }
-    Some(crate::paths::normalise(
-        word,
-        &ctx.home,
-        ctx.project.as_deref(),
-        cwd,
-    ))
-}
 
 /// Input that cannot be classified: the policy's catch-all, never `allow` (ADR-025).
 fn unparseable(verdict: Verdict, reason: String) -> Decision {

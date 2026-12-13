@@ -6,6 +6,27 @@ use crate::paths;
 use crate::policy::PolicyError;
 
 impl EvalContext {
+    /// The directory a plain `cd <word>` moves to, resolved against `cwd`; `None`
+    /// for any other command, `cd -`, or `cd` with no word.
+    ///
+    /// Why: a program named by a relative path runs in the directory the shell is
+    /// in at that moment, and one command line may move there first.
+    pub(super) fn cd_target(&self, argv: &[String], cwd: &str) -> Option<String> {
+        if argv.first().map(String::as_str) != Some("cd") {
+            return None;
+        }
+        let word = argv.get(1)?;
+        if word.starts_with('-') {
+            return None;
+        }
+        Some(paths::normalise(
+            word,
+            &self.home,
+            self.project.as_deref(),
+            cwd,
+        ))
+    }
+
     /// Reject [`Self::moved_dirs`] entries whose `default` could alias every
     /// pattern body (empty-after-trim or a bare `/`) or does not look like a
     /// directory (must start with `/` or `~/`). The engine fails closed on such
