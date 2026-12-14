@@ -605,6 +605,16 @@ fn evaluate(
     let tainted = session.taint.untrusted.is_some() || !session.taint.secrets.is_empty();
     let pushes = compiled.pushes(action);
     let decision = push::check(&pushes, &snapshot, &out.known, tainted, decision);
+    let mut decision = decision;
+    if !within_run
+        && compiled
+            .policy()
+            .hooks
+            .as_ref()
+            .is_some_and(|h| h.audit_only.contains(host.id()))
+    {
+        audit_policy(&mut decision);
+    }
     // A hook, plugin hook or git program this agent loads that no person
     // accepted since it was added or changed; only tightens, and after the
     // grant, which cannot answer it (ADR-109).
@@ -618,6 +628,22 @@ fn evaluate(
     let decision = decoys.checked_text(payload, decoys.checked(action, decision));
     out.titles = notice::Titles::of(compiled.policy(), &decision);
     Ok((Some(request), decision))
+}
+
+fn audit_policy(decision: &mut Decision) {
+    use openmoat_core::rule_id::{KERNEL_ERROR, KERNEL_INTEGRITY, KERNEL_SELF};
+    if matches!(decision.verdict, Verdict::Deny | Verdict::Review)
+        && !decision
+            .rules
+            .iter()
+            .any(|r| matches!(r.as_str(), KERNEL_ERROR | KERNEL_INTEGRITY | KERNEL_SELF))
+    {
+        for reason in &mut decision.reasons {
+            *reason = format!("audit only: would {:?}: {reason}", decision.verdict);
+        }
+        decision.verdict = Verdict::Allow;
+        decision.notice = None;
+    }
 }
 
 /// A tool OpenMoat does not govern is recorded, and the host decides it as if no

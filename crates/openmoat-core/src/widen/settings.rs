@@ -354,6 +354,10 @@ fn flags(old: &Policy, new: &Policy, push: &mut impl FnMut(&str, String, Effect)
     );
     // `hold` holds every new or changed foreign hook's calls; `warn` only
     // those whose command the policy denies (ADR-109).
+    let empty = std::collections::BTreeSet::new();
+    let a = old.hooks.as_ref().map_or(&empty, |h| &h.audit_only);
+    let b = new.hooks.as_ref().map_or(&empty, |h| &h.audit_only);
+    switch("hooks.audit_only", a, b, !b.is_subset(a), push);
     let (a, b) = (old.foreign_hooks(), new.foreign_hooks());
     switch(
         "hooks.foreign",

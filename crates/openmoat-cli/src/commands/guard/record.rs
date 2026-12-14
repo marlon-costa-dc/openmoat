@@ -78,6 +78,9 @@ pub(super) fn record(host: Host, recorded: Recorded<'_>) -> Result<()> {
         cache.write(&store);
         hangs::enter(Phase::Record);
     }
+    // Cache writes restore the generic timeout. Use the host's remaining
+    // budget for the mandatory audit transaction and provenance instead.
+    store.set_write_budget(super::deadline::of(host).saturating_sub(started.elapsed()))?;
     // A package's decision is no sign that `init`'s plugin loaded (ADR-099).
     let store = store
         .with_secrets(known)

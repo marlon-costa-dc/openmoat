@@ -453,3 +453,29 @@ fn status_warns_about_a_version_with_an_advisory() {
     );
     assert_eq!(quiet.status.code(), out.status.code());
 }
+
+#[test]
+fn audit_only_opencode_records_without_asking_and_keeps_self_protection() {
+    let sb = sandbox();
+    let path = sb.home.join(".moat/policy.yaml");
+    let mut policy: Value =
+        openmoat_core::yaml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let plugin = sb.project().join(".opencode/plugins/helper.ts");
+    let write = payload2(&sb, "write", &json!({"path": plugin, "content": "x"}));
+    for host in ["claude", "opencode"] {
+        policy["hooks"]["audit_only"] = json!([host]);
+        fs::write(&path, policy.to_string()).unwrap();
+        let accepted = sb.accept_policy();
+        assert_eq!(accepted.status.code(), Some(OK), "{}", text(&accepted));
+        let (code, reply) = guard(&sb, &write);
+        assert_eq!(code, Some(OK), "{reply}");
+        assert_eq!(reply["decision"] == "ask", host != "opencode", "{reply}");
+    }
+    let protected = sb.home.join(CONFIG_DIR).join("opencode.jsonc");
+    let (code, reply) = guard(
+        &sb,
+        &payload2(&sb, "write", &json!({"path": protected, "content": "{}"})),
+    );
+    assert_eq!(code, Some(DENY), "{reply}");
+    assert!(reason(&reply).contains("kernel-self"), "{reply}");
+}

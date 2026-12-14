@@ -332,6 +332,7 @@ fn a_review_rule_under_a_deny_default_and_a_new_exclusion_widen() {
 /// `hooks.foreign: warn` are the wider values.
 #[test]
 fn strict_and_foreign_hooks_are_ranked() {
+    let audit = format!("{BASE}hooks:\n  audit_only: [opencode]\n");
     let strict = format!("{BASE}sandbox:\n  strict: true\nhooks:\n  foreign: hold\n");
     let effect = |report: &Report, setting: &str| {
         report
@@ -340,6 +341,14 @@ fn strict_and_foreign_hooks_are_ranked() {
             .find(|c| c.setting == setting)
             .map(|c| c.effect)
     };
+    assert_eq!(
+        effect(&compare_yaml(BASE, &audit), "hooks.audit_only"),
+        Some(Effect::Widens)
+    );
+    assert_eq!(
+        effect(&compare_yaml(&audit, BASE), "hooks.audit_only"),
+        Some(Effect::Narrows)
+    );
     let narrowed = compare_yaml(BASE, &strict);
     assert_eq!(effect(&narrowed, "sandbox.strict"), Some(Effect::Narrows));
     assert_eq!(effect(&narrowed, "hooks.foreign"), Some(Effect::Narrows));

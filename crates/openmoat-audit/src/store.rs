@@ -301,6 +301,12 @@ pub struct Store {
 }
 
 impl Store {
+    /// Bound SQLite writer contention by the calling hook's remaining budget.
+    pub fn set_write_budget(&self, remaining: std::time::Duration) -> Result<(), StoreError> {
+        self.conn.busy_timeout(remaining)?;
+        Ok(())
+    }
+
     /// Open (creating if needed) the audit database at `path`.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE

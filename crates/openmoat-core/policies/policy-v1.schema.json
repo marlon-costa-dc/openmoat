@@ -100,6 +100,12 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "audit_only": {
+          "description": "Hook hosts that log policy interventions without enforcing them.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
         "foreign": {
           "description": "`hold`, the default policy's: holds the calls for review until `openmoat hooks accept` (a git program's: the agent's commands). `warn`, which a policy without the key means: `openmoat status`, `doctor` and `watch` name it, and only one whose command the policy denies denies the calls.",
           "enum": ["warn", "hold"]

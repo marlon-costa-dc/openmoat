@@ -510,9 +510,12 @@ pub enum Unattended {
 }
 
 /// The `hooks:` section (ADR-109).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HookSettings {
+    /// Host IDs that record policy interventions without prompting or blocking.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub audit_only: std::collections::BTreeSet<String>,
     /// What a hook the foreign-hook ledger finds new or changed does to the
     /// agent's calls; absent, [`ForeignHooks::Warn`].
     #[serde(default)]
@@ -610,7 +613,7 @@ impl Policy {
     /// own policy says `hold`.
     #[must_use]
     pub fn foreign_hooks(&self) -> ForeignHooks {
-        self.hooks.map(|h| h.foreign).unwrap_or_default()
+        self.hooks.as_ref().map(|h| h.foreign).unwrap_or_default()
     }
 
     /// Whether `moat mcp proxy` pins a new server's tools without a person

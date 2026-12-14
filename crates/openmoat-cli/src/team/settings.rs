@@ -110,6 +110,7 @@ impl Settings {
         if self.hooks_foreign == Some(ForeignHooks::Hold) {
             policy.hooks = Some(HookSettings {
                 foreign: ForeignHooks::Hold,
+                ..Default::default()
             });
         }
         if self.unattended == Some(Unattended::Review) {
