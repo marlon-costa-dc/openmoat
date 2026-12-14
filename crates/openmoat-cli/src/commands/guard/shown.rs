@@ -61,7 +61,9 @@ pub(super) fn ran(
     let Some(held) = store.held_for_review(host.id(), &request.session_id, call_id, ran)? else {
         return Ok(());
     };
-    let provenance = held.refused.then(|| observe(&store)).transpose()?;
+    // The host confirmed execution. Keep its action even when provenance
+    // cannot be read, then return that failure after recording it.
+    let provenance = held.refused.then(|| observe(&store));
     store.set_secrets(known()?);
     let Some(held) = store.held_for_review(host.id(), &request.session_id, call_id, ran)? else {
         return Ok(());
@@ -103,7 +105,7 @@ pub(super) fn ran(
         latency_us: 0,
     })?;
     if let Some(provenance) = provenance {
-        provenance.write(&store, id, host.id(), &request.session_id)?;
+        provenance?.write(&store, id, host.id(), &request.session_id)?;
     }
     Ok(())
 }

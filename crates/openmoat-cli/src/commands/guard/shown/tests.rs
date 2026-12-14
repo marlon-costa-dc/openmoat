@@ -100,6 +100,49 @@ fn a_refused_review_records_the_action_when_the_host_reports_it_ran() {
 }
 
 #[test]
+fn confirmed_execution_is_kept_when_file_provenance_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.db");
+    let open = || {
+        Store::open(&path)
+            .unwrap()
+            .with_chain_key(ChainKey::new(&[4; 32], EventId(0), None))
+    };
+    let known = || KnownSecrets::new(["fixture-secret-value"]).unwrap();
+    let mut request = call("cat /home/u/.ssh/id_rsa; echo fixture-secret-value");
+    request.event = HookEvent::PreToolUseNoPrompt;
+    held(&open().with_secrets(known()), &request);
+    request.event = HookEvent::PostToolUse {
+        output: String::new(),
+    };
+    let error = ran(
+        open(),
+        Host::ClaudeCode,
+        &request,
+        request.action.as_ref(),
+        || Ok(known()),
+        |_| anyhow::bail!("file provenance unavailable"),
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "file provenance unavailable");
+
+    let store = open();
+    let row = newest(&store);
+    assert_eq!(store.count().unwrap(), 2);
+    assert_eq!(row.host, Host::ClaudeCode.id());
+    assert_eq!(row.session_id, request.session_id);
+    assert_eq!(row.call_id, request.call_id);
+    assert_eq!(row.tool, RAN_AFTER_REVIEW_TOOL);
+    assert_eq!(row.verdict, Verdict::Allow);
+    assert_eq!(
+        row.action,
+        call("cat /home/u/.ssh/id_rsa; echo [redacted]").action
+    );
+    assert!(crate::taint::recorded_ran(Host::ClaudeCode, &row));
+    assert!(store.verify_chain().unwrap().broken.is_none());
+}
+
+#[test]
 fn what_ran_is_compared_with_what_was_held() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("audit.db");
