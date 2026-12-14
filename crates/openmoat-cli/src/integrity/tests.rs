@@ -418,3 +418,18 @@ fn keys_of_paths_are_their_own_keys() {
     let one_by_one: Vec<String> = paths.iter().map(|p| key(p)).collect();
     assert_eq!(keys_of(paths.iter().map(PathBuf::as_path)), one_by_one);
 }
+
+#[test]
+fn pinned_opencode_settings_are_not_a_hook_in_another_shell() {
+    let (dir, home, binary) = two_agents_installed();
+    let config = HostConfig::for_host(&home, Host::PUBLICATION_HOST).unwrap();
+    let settings = config.user_settings().unwrap();
+    fs::create_dir_all(config.dir()).unwrap();
+    fs::write(&settings, "{}").unwrap();
+    let other = write(dir.path(), "other.json", "{}");
+    let lock = Lock::pin(&binary, &[settings.clone(), other.clone()]).unwrap();
+    let gap = HookPinGap::new(&lock, &home, &[]);
+    assert_eq!(gap.elsewhere, [other]);
+    fs::write(&settings, "changed").unwrap();
+    assert_eq!(lock.verify().len(), 1);
+}

@@ -20,7 +20,7 @@ use crate::integrity::{self, Checkpoint, HookPins, Lock, sha256_hex};
 use crate::mcp::{self, pins, provenance, servers};
 use crate::render::Deferred;
 
-const HOST: Host = Host::OpenCode;
+const HOST: Host = Host::PUBLICATION_HOST;
 
 #[derive(Serialize)]
 struct Receipt {
@@ -39,12 +39,7 @@ struct Candidate {
 }
 
 fn settings(config: &HostConfig) -> Result<PathBuf> {
-    let spec = HOST
-        .spec()
-        .project_settings
-        .as_ref()
-        .context("no user settings")?;
-    Ok(config.dir().join(spec.user_file))
+    config.user_settings().context("no user settings")
 }
 
 fn destinations(home: &Home, config: &HostConfig) -> Result<Vec<PathBuf>> {
@@ -83,13 +78,17 @@ fn exclusive_host(home: &Home, binary: &Path, old: Option<&Lock>) -> Result<()> 
 // bytes stayed identical. A new configuration directory may be absent.
 fn settings_identity(path: &Path) -> Result<Vec<(u64, u64)>> {
     let mut identity = Vec::new();
+    // Other staged surfaces may create the directory before the first install.
+    if !path.try_exists()? {
+        return Ok(identity);
+    }
     for entry in path.ancestors().take(2) {
         if entry.try_exists()? {
             let metadata = entry.symlink_metadata()?;
             if entry == path {
                 ensure!(
                     metadata.mode() & 0o7777 == 0o600,
-                    "OpenCode settings require mode 0600"
+                    "user settings require mode 0600"
                 );
             }
             identity.push((metadata.dev(), metadata.ino()));

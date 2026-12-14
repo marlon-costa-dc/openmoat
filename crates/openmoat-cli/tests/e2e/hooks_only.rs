@@ -311,8 +311,8 @@ fn declared_policy_preview_refuses_unrelated_hook_drift_without_writes() {
 #[cfg(target_os = "linux")]
 #[test]
 fn publication_binds_settings_without_printing_them_or_authorizing_its_caller() {
-    let host = Host::OpenCode;
-    let sb = Sandbox::bare(&[&dir_of(host)]);
+    let host = Host::PUBLICATION_HOST;
+    let sb = Sandbox::bare(&[]);
     let policy = sb.home.join("candidate.yaml");
     std::fs::write(&policy, "version: 1\ndefaults: allow\n").unwrap();
     let mut args = vec![
@@ -334,6 +334,7 @@ fn publication_binds_settings_without_printing_them_or_authorizing_its_caller() 
     assert!(!text(&first).contains("fixture-private"));
     let plan: Value = serde_json::from_slice(&first.stdout).unwrap();
     assert_eq!(plan["mcp_changes"], 1);
+    std::fs::create_dir_all(sb.home.join(dir_of(host))).unwrap();
     assert_eq!(first.stdout, sb.moat_stdin(&args, input).stdout);
     assert_ne!(first.stdout, sb.moat_stdin(&args, "{}").stdout);
     assert!(!sb.home.join(".moat/policy.lock").exists());
@@ -363,7 +364,7 @@ fn publication_binds_settings_without_printing_them_or_authorizing_its_caller() 
 #[test]
 fn publication_refuses_exposed_settings_and_a_hook_for_an_older_binary() {
     use std::os::unix::fs::PermissionsExt as _;
-    let host = Host::OpenCode;
+    let host = Host::PUBLICATION_HOST;
     let sb = Sandbox::bare(&[&dir_of(host), &dir_of(OTHER)]);
     let policy = sb.home.join("candidate.yaml");
     std::fs::write(&policy, "version: 1\ndefaults: allow\n").unwrap();
@@ -385,7 +386,10 @@ fn publication_refuses_exposed_settings_and_a_hook_for_an_older_binary() {
             "{}",
         )
     };
-    let target = sb.home.join(dir_of(host)).join("opencode.json");
+    let target = sb
+        .home
+        .join(dir_of(host))
+        .join(host.spec().project_settings.as_ref().unwrap().user_file);
     std::fs::write(&target, "{}").unwrap();
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
     let exposed = preview();
@@ -402,6 +406,6 @@ fn publication_refuses_exposed_settings_and_a_hook_for_an_older_binary() {
     std::fs::write(hook_file(&sb, OTHER), stale).unwrap();
     let blocked = preview();
     assert!(!blocked.status.success(), "{}", text(&blocked));
-    assert!(text(&blocked).contains("claude-code"), "{}", text(&blocked));
+    assert!(text(&blocked).contains(OTHER.id()), "{}", text(&blocked));
     assert!(!sb.home.join(".moat/policy.lock").exists());
 }
