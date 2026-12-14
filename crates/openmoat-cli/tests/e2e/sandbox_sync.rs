@@ -10,6 +10,20 @@ use crate::common::{DENY, OK, Sandbox, USAGE, stdout, text};
 use crate::hosts::{dir_of, hook_file, mcp_user_file};
 use openmoat_hosts::Host;
 
+// The binary itself may live under .codex/worktrees. Only the sandbox
+// home's agent directories are relevant to these lock assertions.
+fn assert_unpinned(sb: &Sandbox, hosts: &[Host]) {
+    let lock = fs::read_to_string(sb.home.join(".moat/policy.lock")).unwrap();
+    for host in hosts {
+        let dir = sb.home.join(dir_of(*host));
+        let quoted = serde_json::to_string(&dir).unwrap();
+        assert!(
+            !lock.contains(quoted.trim_end_matches('"')),
+            "{dir:?}: {lock}"
+        );
+    }
+}
+
 fn claude_settings(sb: &Sandbox) -> PathBuf {
     hook_file(sb, Host::ClaudeCode)
 }
@@ -331,9 +345,7 @@ fn sync_leaves_agents_init_left_out_untouched() {
         Vec::<String>::new()
     );
     assert!(!sb.home.join(".cursor/sandbox.json").exists());
-    let lock = fs::read_to_string(sb.home.join(".moat/policy.lock")).unwrap();
-    assert!(!lock.contains(".codex"), "{lock}");
-    assert!(!lock.contains(".cursor"), "{lock}");
+    assert_unpinned(&sb, &[Host::Codex, Host::Cursor]);
 }
 
 #[cfg(not(windows))] // #327: no Claude Code sandbox on native Windows
@@ -399,8 +411,5 @@ fn sync_after_a_full_uninstall_writes_no_agent() {
         "{shown}"
     );
     assert_eq!(agent_files(&sb), before);
-    let lock = fs::read_to_string(sb.home.join(".moat/policy.lock")).unwrap();
-    for dir in [".claude", ".codex", ".cursor"] {
-        assert!(!lock.contains(dir), "{dir}: {lock}");
-    }
+    assert_unpinned(&sb, &[Host::ClaudeCode, Host::Codex, Host::Cursor]);
 }
