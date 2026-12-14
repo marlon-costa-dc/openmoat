@@ -198,6 +198,32 @@ fn nothing_is_accepted_without_pins() {
     assert!(accepted(&pinned, "/f#/x"));
 }
 
+/// ADR-137: a remote server reached directly is told how to put the gateway
+/// in its place; one behind the gateway is protected, and neither is a local
+/// server the full-boundary requirement counts.
+#[test]
+fn a_remote_server_names_the_gateway_and_one_behind_it_is_protected() {
+    let direct = status_of(
+        Host::ClaudeCode,
+        server(json!({"type": "http", "url": "https://mcp.example.com/mcp"})),
+        true,
+        true,
+    );
+    assert!(
+        direct.why.contains("`openmoat mcp wrap gh`"),
+        "{}",
+        direct.why
+    );
+    assert!(!direct.local, "{direct:?}");
+    let gateway = json!({"type": "stdio", "command": "/b/openmoat",
+        "args": ["mcp", "remote", "--server", "gh", "--url", "https://mcp.example.com/mcp"]});
+    let behind = status_of(Host::ClaudeCode, server(gateway.clone()), true, true);
+    assert!(behind.protected && !behind.local, "{behind:?}");
+    assert!(behind.why.contains("openmoat mcp remote"), "{}", behind.why);
+    let changed = status_of(Host::ClaudeCode, server(gateway), false, true);
+    assert!(!changed.protected, "{changed:?}");
+}
+
 #[test]
 fn the_description_says_protected_or_unprotected() {
     let line = status_of(

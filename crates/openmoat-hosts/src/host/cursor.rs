@@ -56,6 +56,14 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         // Cursor's hooks have no "no decision"; the tools it sends ungoverned
         // are checked by their own hook events or name no path (`pre_tool.rs`).
         ungoverned: Verdict::Allow,
+        // The hook input names no run mode (hooks reference).
+        modes: crate::Modes {
+            payload: None,
+            not_shown: "Run Everything (auto-run) and the CLI's headless runs; what Cursor \
+                        does with a hook's `ask` there is not documented",
+            sources: &["https://cursor.com/docs/agent/hooks"],
+            refusal: None,
+        },
         ..Reviews::BASE
     },
     on_hook_failure: "runs the call when the hook is missing, crashes or times out, unless \
@@ -81,6 +89,27 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         config_file: "hooks.json",
         hooks: HOOKS,
         hook_file: HookLayout::Entries(&hook_file::Cursor),
+        // The Cursor CLI keeps each chat in `chats/<workspace hash>/<chat id>/
+        // store.db`. The editor keeps its chats in its own application data,
+        // so an editor session is not seen here: fewer warnings, never more.
+        // Not verified from documentation: Cursor's CLI docs do not say where
+        // chats go. Cursor staff on its forum name `~/.cursor/chats/
+        // <workspace hash>/<chat id>/`
+        // (https://forum.cursor.com/t/cursor-agent-create-chat-and-how-to-delete-old-chats/156640)
+        // and a CLI session's `store.db`
+        // (https://forum.cursor.com/t/local-ide-agent-chats-and-the-agent-cli-still-use-separate-session-stores/165486); whether
+        // `CURSOR_CONFIG_DIR` moves them is not stated. The weekly job cannot
+        // check it: every `cursor-agent` run needs an account.
+        liveness: Some(crate::Liveness {
+            settings: &[],
+            sessions: crate::Sessions::Known(&[crate::Activity::new(&[
+                "chats",
+                crate::Activity::ANY,
+                crate::Activity::ANY,
+            ])
+            .ending("store.db")]),
+            started: None,
+        }),
         ..InstallSpec::BASE
     }),
     mcp: Some(McpSpec {
@@ -88,7 +117,22 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         user_reader: &McpServersJson,
         project_files: &[(".cursor/mcp.json", &McpServersJson)],
         tool_names: &Prefixed,
+        call_ids: None,
         auto_start: None,
+        // A `url` (Streamable HTTP or SSE) with `headers` and its own sign-in
+        // in `auth`; a stdio server has a `command`.
+        remote: Some(crate::contract::McpRemoteForm {
+            url_keys: &[("url", crate::contract::McpTransport::Either)],
+            kind_key: "type",
+            kinds: &[
+                ("http", crate::contract::McpTransport::Either),
+                ("sse", crate::contract::McpTransport::Sse),
+            ],
+            kind_required: false,
+            remote_keys: &["headers", "auth"],
+            stdio_kind: None,
+            source: "https://cursor.com/docs/context/mcp",
+        }),
     }),
     // Cursor documents its sandbox for macOS and Linux only.
     sandbox: Some(SandboxSpec {
@@ -99,6 +143,18 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         ),
         windows_modes: None,
         tiocsti_open_on_linux: false,
+        // Run Modes (<https://cursor.com/docs/agent/security/run-modes>): Landlock
+        // and seccomp, which need "unprivileged user namespaces enabled"; where
+        // they are missing "Cursor falls back to asking for approval before
+        // running commands".
+        linux_needs: Some(crate::contract::LinuxSandboxNeeds {
+            programs: &[],
+            user_namespaces: true,
+            without: "Cursor asks before running each command instead",
+            // The same page: the desktop app needs no setup; remote environments
+            // and the standalone CLI install `cursor-sandbox-apparmor`.
+            apparmor: crate::contract::UsernsProfileFix::OwnPackage("cursor-sandbox-apparmor"),
+        }),
         // `sandbox.json` has no proxy setting.
         proxy_sessions: ProxySessions::NotProxied,
         own_sandbox_off: None,
@@ -134,6 +190,18 @@ pub(crate) static SPEC: HostSpec = HostSpec {
     // `kernel-self`'s lines for Cursor stay hand-written among Claude Code's
     // and Codex's.
     protect: crate::contract::Protect {
+        // The CLI keeps its login in the OS keychain by default; with
+        // `AGENT_CLI_CREDENTIAL_STORE=file`, or where it has no keychain, in
+        // `auth.json` (Cursor forum, staff replies:
+        // forum.cursor.com/t/167325 for `~/.cursor/auth.json` on macOS,
+        // forum.cursor.com/t/173376 for `${XDG_CONFIG_HOME:-~/.config}/cursor/auth.json`
+        // on Linux). Cursor's documentation names no file. The agent reads it,
+        // its terminal commands have no reason to (ADR-141).
+        credentials: &[crate::contract::Paths::new(
+            "Cursor: the CLI's login, where it keeps it in a file rather than the\n\
+             keychain (`AGENT_CLI_CREDENTIAL_STORE=file`, or no keychain)",
+            &["~/.cursor/auth.json", "~/.config/cursor/auth.json"],
+        )],
         taint: &[crate::contract::Paths::new(
             "Cursor: its directory (hooks, MCP servers, rules) and a project's, and the\n\
              rules file it loads into every session",
@@ -162,6 +230,12 @@ pub(crate) static SPEC: HostSpec = HostSpec {
     weekly: weekly::WEEKLY,
     hook_off: hook_off::HOOK_OFF,
     plugin: crate::contract::Plugin::Package(&plugin::SPEC),
+    // The project's own files that hold hooks laid out as the hook file
+    // (ADR-109).
+    ledger: crate::Ledger {
+        project_hook_files: &["hooks.json"],
+        ..crate::Ledger::BASE
+    },
     ..HostSpec::BASE
 };
 

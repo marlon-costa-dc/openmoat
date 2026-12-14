@@ -12,7 +12,7 @@ use crate::home::Home;
 use crate::install::{HookState, HostConfig, Recorded};
 use crate::integrity::Lock;
 use crate::report::{Mark, Row};
-use crate::sandbox::{Plan, install as host_sandbox};
+use crate::sandbox::{Plan, install as host_sandbox, linux_needs};
 
 /// Each host's hook, then the agents OpenMoat finds but cannot hook; `false`
 /// on any problem.
@@ -85,16 +85,26 @@ pub(super) fn hooks(shown: &mut Shown, home: &Home, binary: &Path) -> Result<boo
             };
             shown.attention.push(row);
         }
-        // Whether the host loaded the plugin (ADR-042): a warning, like the
-        // protection level it changes, that leaves `healthy` alone.
+        // Whether the host loaded the plugin (ADR-042) or still runs the hook
+        // (ADR-104): a warning, like the protection level it changes, that
+        // leaves `healthy` alone.
         if let Some(loaded) = installed
             .then(|| crate::heartbeat::check(home, &config))
             .flatten()
         {
-            let (mark, text) = crate::heartbeat::line(name, &loaded);
+            let (mark, text) = crate::heartbeat::line(host, &loaded);
             match mark {
                 crate::heartbeat::Mark::Note => shown.agents.push(Row::new(Mark::Info, name, text)),
-                crate::heartbeat::Mark::Warning => shown.needs(Mark::Attention, name, text),
+                crate::heartbeat::Mark::Detail => {}
+                crate::heartbeat::Mark::Warning => {
+                    let row = Row::new(Mark::Attention, name, text);
+                    shown
+                        .attention
+                        .push(match crate::heartbeat::fix(host, &loaded) {
+                            Some(fix) => row.fix(fix),
+                            None => row,
+                        });
+                }
             }
         }
     }
@@ -144,6 +154,15 @@ pub(super) fn sandboxes(shown: &mut Shown, home: &Home, plan: &Plan, binary: &Pa
             }
         }
     }
+    // On Linux, an agent whose own sandbox cannot start a command here (#784):
+    // a warning that leaves `healthy` alone; `doctor` names the fixes.
+    if let Some(facts) = linux_needs::Facts::here() {
+        for finding in linux_needs::findings(&with_sandbox, &facts) {
+            let row = Row::new(Mark::Attention, finding.agent, finding.short())
+                .fix("openmoat doctor lists the fixes");
+            shown.attention.push(row);
+        }
+    }
     if let Some(port) = plan.proxy_port.filter(|_| !with_sandbox.is_empty()) {
         // A warning that leaves `healthy` alone: a stopped proxy fails closed.
         let (ok, text) = crate::commands::proxy::listening_line(port);
@@ -160,6 +179,11 @@ pub(super) fn sandboxes(shown: &mut Shown, home: &Home, plan: &Plan, binary: &Pa
                 let text = text.strip_prefix("request rules: ").unwrap_or(&text);
                 proxy_row(shown, ok, "Request rules", text.to_owned());
             }
+            // HTTPS the proxy reads for Claude Code sessions (ADR-141 §4).
+            for (ok, text) in crate::proxy_ca::tls_session_lines(home, &policy) {
+                let text = text.strip_prefix("TLS sessions: ").unwrap_or(&text);
+                proxy_row(shown, ok, "TLS sessions", text.to_owned());
+            }
         }
     }
     for (ok, text) in crate::commands::proxy::service_lines(home) {
@@ -173,6 +197,33 @@ pub(super) fn sandboxes(shown: &mut Shown, home: &Home, plan: &Plan, binary: &Pa
         healthy &= ok;
     }
     healthy
+}
+
+/// `status --format json`'s `own_sandbox_linux`: on Linux, the agents whose
+/// own sandbox OpenMoat wrote and which cannot start a command here; empty
+/// elsewhere, and without a policy that loads.
+pub(super) fn own_sandbox_linux(home: &Home, binary: &Path) -> Vec<linux_needs::Finding> {
+    let Some(facts) = linux_needs::Facts::here() else {
+        return Vec::new();
+    };
+    let Some(plan) = home
+        .load_policy()
+        .ok()
+        .and_then(|policy| Plan::new(home, &policy).ok())
+    else {
+        return Vec::new();
+    };
+    let lock = Lock::load(&home.lock_path()).ok();
+    let hosts: Vec<Host> = host_sandbox::hosts()
+        .filter(|h| HostConfig::for_host(home, *h).is_ok_and(|c| c.set_up(binary)))
+        .filter(|h| {
+            !matches!(
+                host_sandbox::problems(home, *h, &plan, lock.as_ref()),
+                Ok(None)
+            )
+        })
+        .collect();
+    linux_needs::findings(&hosts, &facts)
 }
 
 /// A proxy row: in the `OpenMoat` section when fine, else a warning.

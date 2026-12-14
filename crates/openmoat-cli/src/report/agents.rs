@@ -5,7 +5,7 @@
 use openmoat_hosts::Host;
 
 use super::{Attention, Mark, Row};
-use crate::protection::{Level, Protection, Required};
+use crate::protection::{Level, OsSandbox, Protection, Required};
 use crate::sandbox::install as host_sandbox;
 
 /// The agent rows and the names of the agents not installed here.
@@ -60,6 +60,12 @@ pub fn agent_table(agents: &[Protection], attention: &Attention, verbose: bool) 
             Some(through) => format!("{text} · {through}"),
             None => text,
         };
+        // How much of the OS boundary is in force as it starts here (ADR-108):
+        // the gap stays in view.
+        let text = match agent.score {
+            Some(score) => format!("{text} · {}", score.words()),
+            None => text,
+        };
         table.rows.push(Row::new(mark, agent.name, text));
         if let Some(required) = &agent.required {
             table.rows.push(required_row(agent.name, required));
@@ -79,11 +85,95 @@ pub fn agent_table(agents: &[Protection], attention: &Attention, verbose: bool) 
 /// on how to reach an OS sandbox (ADR-076): `moat status` and `moat doctor`
 /// only, `moat init` having said enough.
 pub fn os_sandbox_rows(agents: &[Protection]) -> Vec<Row> {
+    os_sandbox_rows_but(agents, &[])
+}
+
+/// [`os_sandbox_rows`] less the agents `shown` names, whose command is in
+/// `Needs your attention` already ([`hook_only_rows`]). A reason `openmoat
+/// run` has no sandbox that two or more agents share (this system's, such as
+/// a macOS release too old) is one short row, not one long row per agent.
+pub fn os_sandbox_rows_but(agents: &[Protection], shown: &[&str]) -> Vec<Row> {
+    let listed: Vec<&Protection> = agents
+        .iter()
+        .filter(|agent| !shown.contains(&agent.host) && agent.os_sandbox.is_some())
+        .collect();
+    let shared = |why: &str| {
+        listed
+            .iter()
+            .filter(
+                |a| matches!(&a.os_sandbox, Some(OsSandbox::Unavailable { why: w }) if w == why),
+            )
+            .count()
+            > 1
+    };
+    let mut rows = Vec::new();
+    let mut grouped: Vec<&str> = Vec::new();
+    for agent in &listed {
+        let Some(sandbox) = agent.os_sandbox.as_ref() else {
+            continue;
+        };
+        match sandbox {
+            OsSandbox::Unavailable { why } if shared(why) => {
+                if grouped.contains(&why.as_str()) {
+                    continue;
+                }
+                grouped.push(why);
+                rows.push(shared_row(&listed, why));
+            }
+            _ => rows.push(Row::new(Mark::Info, agent.name, sandbox.line())),
+        }
+    }
+    rows
+}
+
+/// The one row for the agents in `listed` that share `why`: their names and
+/// the reason's first clause (`needs macOS 13 or later`); `openmoat doctor`
+/// gives the rest.
+fn shared_row(listed: &[&Protection], why: &str) -> Row {
+    let names: Vec<&str> = listed
+        .iter()
+        .filter(|a| matches!(&a.os_sandbox, Some(OsSandbox::Unavailable { why: w }) if w == why))
+        .map(|a| a.name)
+        .collect();
+    let short = why.split_once("; ").map_or(why, |(first, _)| first);
+    Row::new(
+        Mark::Info,
+        "openmoat run",
+        format!("no OS sandbox for {}: {short}", names.join(", ")),
+    )
+}
+
+/// `openmoat status`'s `Needs your attention` rows for agents only the hook
+/// checks (ADR-108): each agent at `hook only` that `openmoat run` can confine
+/// here and that does not start in it already (no sandboxed-start shim,
+/// `shimmed` says by host id), with the one command that confines it. A
+/// warning: the hook is what the agent offers, so the status stays healthy.
+pub fn hook_only_rows(agents: &[Protection], shimmed: &dyn Fn(&str) -> bool) -> Vec<Row> {
     agents
         .iter()
-        .filter_map(|agent| {
-            let sandbox = agent.os_sandbox.as_ref()?;
-            Some(Row::new(Mark::Info, agent.name, sandbox.line()))
+        .filter(|agent| agent.level == Level::HookOnly && !shimmed(agent.host))
+        .filter_map(|agent| match agent.os_sandbox.as_ref()? {
+            OsSandbox::Command { command, .. } => Some(
+                Row::new(
+                    Mark::Attention,
+                    agent.name,
+                    format!(
+                        "hook only: no OS boundary, so an allowed call runs with your \
+                         permissions and a classifier mistake is a bypass; start it confined \
+                         ({})",
+                        if agent.score.is_some_and(|s| s.confined_run_checked) {
+                            "the real agent passed OpenMoat's weekly run under `openmoat run` \
+                             on this system"
+                        } else {
+                            "not yet checked with the real agent under `openmoat run` on this \
+                             system: a directory it writes that is not named shows up as a \
+                             refused write"
+                        }
+                    ),
+                )
+                .fix(command.clone()),
+            ),
+            OsSandbox::Unavailable { .. } | OsSandbox::Unknown { .. } => None,
         })
         .collect()
 }

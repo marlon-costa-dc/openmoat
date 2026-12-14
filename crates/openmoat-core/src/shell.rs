@@ -63,16 +63,20 @@ mod embedded;
 mod error;
 pub(crate) mod executes;
 mod extract;
+mod fold;
 pub(crate) mod git;
 mod in_place;
 pub(crate) mod installs;
 mod invocation;
 mod kills;
+mod lookups;
 pub(crate) mod mailbox;
 mod make;
 mod operands;
 mod options;
 mod path_options;
+pub(crate) mod powershell;
+mod process_env;
 pub(crate) mod programs;
 pub(crate) mod push;
 pub(crate) mod replaced;
@@ -161,14 +165,16 @@ pub struct ShellContext<'a> {
     pub home: &'a str,
     /// Every directory the command may be running in: the session's working
     /// directory, plus wherever an earlier `cd` may have moved (`cwd.rs`).
-    /// `None` is a directory that cannot be known (`cd "$X"`, `cd -`).
+    /// `None` is a directory that cannot be known (`cd "$X"`, `cd -`); one
+    /// holding `*`, `?` or `[` is a glob the shell expanded (`cd ~/.ss?`).
     pub cwd: &'a [Option<String>],
 }
 
 impl ShellContext<'_> {
     /// Every canonical path a shell word may name: one per possible working
     /// directory for a relative word. An error when one of them is not known
-    /// (`~-`, or a relative word after `cd "$X"`), which makes the command `review`.
+    /// (`~-`, or a relative word after `cd "$X"`): the word is then an
+    /// `@unknown-path` atom ([`Sink::paths`]), and the line one not read in full.
     pub(crate) fn paths(&self, word: &str) -> Result<Vec<String>, ClassifyError> {
         if let Some(path) = paths::resolve(word, self.home, WORD_PROJECT, None) {
             return Ok(vec![path]);
@@ -180,6 +186,13 @@ impl ShellContext<'_> {
                     .ok_or_else(|| ClassifyError::UnknownDirectory(word.to_owned()))
             })
             .collect()
+    }
+
+    /// Whether `word` is relative and a directory the command may be running
+    /// in is a glob (`cd ~/.ss?; cat id_rsa`): the paths it names are globs.
+    pub(crate) fn under_glob(&self, word: &str) -> bool {
+        paths::resolve(word, self.home, WORD_PROJECT, None).is_none()
+            && self.cwd.iter().flatten().any(|dir| cwd::is_glob(dir))
     }
 
     /// The absolute forms of `word` that kept a `..` (`c/../x`), one per
@@ -214,14 +227,22 @@ pub fn classify(command: &str, ctx: &ShellContext<'_>) -> ParseOutcome {
 /// Classify a shell command string into atomic actions, and list the reads
 /// and writes among them whose path is a glob the shell expands
 /// (`crate::expand`), each with whether a last component starting with `.`
-/// may name `.` and `..` ([`Sink::refuse_dot_dirs`]).
+/// may name `.` and `..` ([`Sink::refuse_dot_dirs`]), and the commands with
+/// a word it expands as a glob ([`glob_commands`]).
 #[must_use]
 pub fn classify_globs(
     command: &str,
     ctx: &ShellContext<'_>,
 ) -> (ParseOutcome, Vec<(AtomicAction, bool)>) {
     let mut sink = Sink::default();
-    let mut stopped = commands::classify_into(command, ctx, &mut sink, 0).err();
+    // a line written to hide what it runs is held whatever it runs (ADR-116)
+    let assessed = crate::obfuscation::assess(command, crate::obfuscation::Dialect::Posix);
+    let mut stopped = if assessed.obfuscated() {
+        sink.push(obfuscated_atom(&assessed)).err()
+    } else {
+        None
+    };
+    stopped = stopped.or(commands::classify_into(command, ctx, &mut sink, 0).err());
     // `cat${IFS}~/.ssh/id_rsa`: the shell splits words where `$IFS` expands. The
     // line is classified a second time with it read as a space, and both sets of
     // actions count, so the split never loosens the verdict.
@@ -230,8 +251,18 @@ pub fn classify_globs(
         let again = commands::classify_into(&split, ctx, &mut sink, 0).err();
         stopped = stopped.or(again);
     }
+    // `"$(printf %s rm)" -rf ~`: a substitution whose output is known text
+    // (`fold.rs`) is classified as that text too; again both sets count
+    if let Some(folded) = fold::substitutions(command)
+        && folded != command
+    {
+        let again = commands::classify_into(&folded, ctx, &mut sink, 0).err();
+        stopped = stopped.or(again);
+    }
     let needs_review =
         sink.needs_review || stopped.as_ref().is_some_and(ClassifyError::needs_review);
+    let commands = glob_commands(&sink.atoms, &sink.glob_words);
+    sink.globs.extend(commands);
     let outcome = match sink.skipped.or(stopped) {
         Some(e) => ParseOutcome::Unparseable {
             reason: e.to_string(),
@@ -248,6 +279,42 @@ pub fn classify_globs(
     (outcome, sink.globs)
 }
 
+/// The commands among `atoms` with a word the shell expands as a glob
+/// (`gh auth tok*`), whose words it may replace with any file names the glob
+/// matches: the engine matches them against what those words may become
+/// ([`crate::pattern::ShellPattern::expansion_match`]). A tag the classifier
+/// made (`@unknown-path x*`) is no command the shell runs.
+fn glob_commands(atoms: &[AtomicAction], glob_words: &[String]) -> Vec<(AtomicAction, bool)> {
+    atoms
+        .iter()
+        .filter(|atom| match atom {
+            AtomicAction::Shell { argv } => {
+                argv.first().is_some_and(|p| !p.starts_with('@'))
+                    && argv.iter().any(|w| expands_as_glob(w, glob_words))
+            }
+            _ => false,
+        })
+        .map(|atom| (atom.clone(), false))
+        .collect()
+}
+
+/// Whether the command word `word` holds a glob character and is, or ends, a
+/// word of the line the shell expands as a glob ([`Sink::glob_words`]).
+fn expands_as_glob(word: &str, glob_words: &[String]) -> bool {
+    word.contains(['*', '?', '[']) && glob_words.iter().any(|w| w.ends_with(word))
+}
+
+/// The `@obfuscated <signals>` atom of a line the obfuscation score holds
+/// (`crate::obfuscation`), which the default rule `obfuscated` names.
+pub(crate) fn obfuscated_atom(assessed: &crate::obfuscation::Assessment) -> AtomicAction {
+    AtomicAction::Shell {
+        argv: vec![OBFUSCATED.to_owned(), assessed.signals.join(" ")],
+    }
+}
+
+/// The tag of [`obfuscated_atom`].
+pub(crate) const OBFUSCATED: &str = "@obfuscated";
+
 /// All lowercase letters, digits and `_`, with one letter at least: a shell
 /// variable by convention, not an environment variable.
 pub(crate) fn is_lowercase(name: &str) -> bool {
@@ -255,6 +322,20 @@ pub(crate) fn is_lowercase(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Where the command being classified runs its program from.
+#[derive(Debug, Default)]
+struct Site {
+    /// The directory a wrapper runs it in (`env -C DIR`), which only its
+    /// child sees.
+    child_dir: Option<String>,
+    /// It runs in a directory each run chooses (`find -execdir`), so a
+    /// relative program is found where the line does not say.
+    unknown_dir: bool,
+    /// Whether it is a `find -exec` child, where find puts each matched path in
+    /// place of `{}`, or a shell that child runs.
+    find_scope: options::FindScope,
 }
 
 /// Accumulates atomic actions with de-duplication and a hard size bound.
@@ -289,15 +370,19 @@ pub(crate) struct Sink {
     locals: Vec<(String, u8, Option<Vec<String>>)>,
     /// The nesting depth of the simple command being classified.
     depth: u8,
+    /// Where the command being classified runs its program from.
+    site: Site,
     /// Program words with every directory the classifier may run them in.
     programs: Vec<programs::Invocation>,
-    /// The current child command receives `find`'s matched paths in place of `{}`.
-    find_scope: options::FindScope,
     /// Commands that publish commits (`push.rs`).
     pushes: Vec<push::Push>,
+    /// Installs that read a lockfile or requirements file (`installs/locked.rs`).
+    lock_installs: Vec<installs::locked::LockInstall>,
     /// Files the command runs as code (`executes.rs`), each with whether its
     /// word is a glob the shell expands.
     executed: Vec<(String, bool)>,
+    /// Program words the shell decides at run time (`programs.rs`).
+    unresolved_programs: Vec<String>,
     /// The write being classified puts no chosen content in the file
     /// ([`tables::NO_CONTENT_WRITES`]).
     no_content: bool,
@@ -364,6 +449,17 @@ impl Sink {
         Ok(())
     }
 
+    /// Classify what follows in `dir` (`env -C DIR`); the directory it
+    /// replaces is returned so the wrapper can restore it.
+    pub(crate) fn in_dir(&mut self, dir: Option<String>) -> Option<String> {
+        std::mem::replace(&mut self.site.child_dir, dir)
+    }
+
+    /// The directory a wrapper runs the command being classified in.
+    pub(crate) fn child_dir(&self) -> Option<&str> {
+        self.site.child_dir.as_deref()
+    }
+
     /// Note a part that could not be classified and carry on with the rest:
     /// the command still needs review, and what else it does is still decided.
     pub(crate) fn skip(&mut self, error: ClassifyError) {
@@ -392,7 +488,7 @@ impl Sink {
 
     /// Every path `word` may name, or none when one of them is not known (skipped).
     fn paths(&mut self, ctx: &ShellContext<'_>, word: &str) -> Vec<String> {
-        if self.find_scope.expands(word) {
+        if self.site.find_scope.expands(word) {
             // A whole match is supplied by find, not a file literally named `{}`.
             // A composed path still has an unknown value, even when absolute.
             if word == "{}" {
@@ -418,9 +514,19 @@ impl Sink {
         ctx.paths(word).unwrap_or_else(|e| {
             // Another user's home cannot be placed, and it may hold that user's
             // secrets: `@other-home <word>`, which the `other-home` rule holds for review.
-            if paths::other_user_home(word, ctx.home) {
+            // A word relative to a directory that is not known (`cd "$X"; cat
+            // id_rsa`) is `@unknown-path <word>`, as a path through an unknown
+            // variable is: `secret-names` holds a secret's file name for review.
+            let tag = if paths::other_user_home(word, ctx.home) {
+                Some("@other-home")
+            } else if matches!(e, ClassifyError::UnknownDirectory(_)) {
+                Some("@unknown-path")
+            } else {
+                None
+            };
+            if let Some(tag) = tag {
                 let atom = AtomicAction::Shell {
-                    argv: vec!["@other-home".to_owned(), word.to_owned()],
+                    argv: vec![tag.to_owned(), word.to_owned()],
                 };
                 if let Err(full) = self.push(atom) {
                     self.skip(full);
@@ -460,8 +566,8 @@ impl Sink {
     /// ([`executes`]), in every directory it may run in. A word whose value is
     /// not known names no file; the classifier holds it for review or defers it already.
     pub(crate) fn execute(&mut self, ctx: &ShellContext<'_>, word: &str) {
-        if self.find_scope.expands(word)
-            || (self.find_scope != options::FindScope::Outside
+        if self.site.find_scope.expands(word)
+            || (self.site.find_scope != options::FindScope::Outside
                 && word.contains(['$', '`'])
                 && self.dollar_words.iter().any(|value| value.contains(word)))
         {
@@ -471,12 +577,11 @@ impl Sink {
         if word.is_empty() || word.contains(['$', '`']) || self.executed.len() >= MAX_ATOMS {
             return;
         }
-        let glob =
-            word.contains(['*', '?', '[']) && self.glob_words.iter().any(|w| w.ends_with(word));
+        let glob = self.is_glob(ctx, word);
         let paths = match ctx.paths(word) {
             Ok(paths) => paths,
             Err(error) => {
-                if self.find_scope != options::FindScope::Outside {
+                if self.site.find_scope != options::FindScope::Outside {
                     self.opaque_find_code(error);
                 }
                 return;
@@ -490,14 +595,12 @@ impl Sink {
         }
     }
 
-    /// A script whose identity find chooses cannot be compared with session writes.
-    fn opaque_find_code(&mut self, error: ClassifyError) {
-        self.skip(error);
-        if let Err(full) = self.push(AtomicAction::Shell {
-            argv: vec!["@opaque-code".to_owned(), "find".to_owned()],
-        }) {
-            self.skip(full);
-        }
+    /// Whether the paths `word` names are globs the shell expands: `word` is,
+    /// or ends, a word the shell expands as one, or it is relative to a
+    /// directory `cd` moved to through a glob ([`ShellContext::under_glob`]).
+    fn is_glob(&self, ctx: &ShellContext<'_>, word: &str) -> bool {
+        (word.contains(['*', '?', '[']) && self.glob_words.iter().any(|w| w.ends_with(word)))
+            || ctx.under_glob(word)
     }
 
     /// An `FsRead` for every path `word` may name.
@@ -584,8 +687,7 @@ impl Sink {
         word: &str,
         atom: fn(String) -> AtomicAction,
     ) -> Result<(), ClassifyError> {
-        let glob =
-            word.contains(['*', '?', '[']) && self.glob_words.iter().any(|w| w.ends_with(word));
+        let glob = self.is_glob(ctx, word);
         // a `..` is also kept, to be followed where the OS goes (through a symlink)
         let traversals = ctx.traversals(word);
         for path in self.paths(ctx, word).into_iter().chain(traversals) {
@@ -594,8 +696,33 @@ impl Sink {
             if glob && !self.globs.contains(&entry) {
                 self.globs.push(entry);
             }
+            if glob && let Some(dir) = every_entry_of_home_or_root(&atom, ctx.home) {
+                self.push(AtomicAction::Shell {
+                    argv: vec![EVERY_ENTRY.to_owned(), dir.to_owned()],
+                })?;
+            }
             self.push(atom)?;
         }
         Ok(())
+    }
+}
+
+/// The tag of a write of every entry of the home or the root
+/// ([`every_entry_of_home_or_root`]), which the default rule `destructive` denies.
+const EVERY_ENTRY: &str = "@every-entry";
+
+/// `~` or `/` when `atom` writes the glob `*` directly below it, which the
+/// shell expands to every entry there (`rm -rf ../*` run from `~/proj`, `cd ..;
+/// rm -rf *`): the `@every-entry <dir>` atom, a shell atom so that no OS
+/// sandbox is handed a pattern for a file named `*`.
+fn every_entry_of_home_or_root<'a>(atom: &AtomicAction, home: &'a str) -> Option<&'a str> {
+    let AtomicAction::FsWrite { path } = atom else {
+        return None;
+    };
+    let dir = path.strip_suffix("/*")?;
+    if dir.is_empty() {
+        Some("/")
+    } else {
+        (dir == home.trim_end_matches('/')).then_some("~")
     }
 }

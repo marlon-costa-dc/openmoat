@@ -184,6 +184,7 @@ pub(super) fn launch_tls(
         recorder: rows,
         limits: Box::leak(Box::new(Limits::default())),
         loopback_ok: Box::leak(Box::new([upstream])),
+        plain_tunnel_ok: &[],
         broker: Box::leak(Box::new(broker)),
         allow_ech: false,
         sessions: Some(sessions),

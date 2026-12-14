@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::integrity::HookPins;
+use crate::mcp::remote::Record;
 
 /// A state directory and a config directory recorded for `host`, with `file`
 /// holding `text`.
@@ -219,12 +220,15 @@ fn every_line_naming_a_server_is_printed_without_its_escape_sequences() {
     }
 }
 
-/// A name asked for that is no server (a typo), or a remote server, is named
-/// and is not a success; a named server already wrapped is.
+/// A name asked for that is no server (a typo), or a remote server the
+/// gateway cannot reach (ADR-137: plain `http` to a name), is named and is
+/// not a success; a named server already wrapped is, and so is a remote one
+/// behind the gateway.
 #[test]
 fn a_named_server_not_done_is_not_a_success_and_one_already_wrapped_is() {
     let text = r#"{"mcpServers": {"gh": {"command": "npx"},
-        "web": {"type": "http", "url": "https://example.invalid"}}}"#;
+        "web": {"type": "http", "url": "http://example.invalid/mcp"},
+        "api": {"type": "http", "url": "https://example.invalid/mcp"}}}"#;
     let (_dir, home, _file) = host_with_file(Host::ClaudeCode, ".claude.json", text);
     let binary = Path::new("/x/openmoat");
     let hosts = [Host::ClaudeCode];
@@ -243,9 +247,14 @@ fn a_named_server_not_done_is_not_a_success_and_one_already_wrapped_is() {
     let (code, said) = wrap(&names(&["web"]));
     assert_eq!(code, Code::Usage, "{said}");
     assert!(
-        said.contains("`web`") && said.contains("nothing to wrap"),
+        said.contains("`web`") && said.contains("does not reach its URL"),
         "{said}"
     );
+    let api = names(&["api"]);
+    assert_eq!(wrap(&api).0, Code::Ok, "behind the gateway now");
+    let (code, said) = wrap(&api);
+    assert_eq!(code, Code::Ok, "already behind it: {said}");
+    assert!(!said.contains("left as it is"), "{said}");
 
     let gh = names(&["gh"]);
     assert_eq!(wrap(&gh).0, Code::Ok, "wrapped now");
@@ -281,6 +290,90 @@ fn a_server_asked_for_by_name_that_cannot_be_wrapped_is_not_a_success() {
     let swept = wrap_servers(&home, binary, &hosts, &[], Some(false), false, &mut out).unwrap();
     assert_eq!(swept.code(&[]), Code::Ok);
     assert_eq!(fs::read_to_string(&file).unwrap(), text);
+}
+
+/// ADR-137: a remote entry in Codex's TOML starts the gateway, its URL and
+/// token settings out of the file and in the record, the URL pinned; unwrap
+/// puts them back and keeps the rest of the file as it was.
+#[test]
+fn a_remote_toml_entry_starts_the_gateway_and_comes_back() {
+    let text = "# mine\nmodel = \"x\"\n\n[mcp_servers.docs]\nurl = \"https://mcp.example.com/mcp\"\nbearer_token_env_var = \"DOCS_TOKEN\"\nstartup_timeout_sec = 20\n";
+    let (_dir, home, file) = host_with_file(Host::Codex, "config.toml", text);
+    let binary = Path::new("/x/openmoat");
+    let hosts = [Host::Codex];
+    let mut out = Deferred::quiet();
+    let names = ["docs".to_owned()];
+    let done = wrap_servers(&home, binary, &hosts, &names, None, false, &mut out).unwrap();
+    assert_eq!(done.total(), 1);
+    let now = fs::read_to_string(&file).unwrap();
+    assert!(now.starts_with("# mine\nmodel = \"x\""), "{now}");
+    assert!(
+        !now.contains("url = ") && !now.contains("bearer_token_env_var"),
+        "{now}"
+    );
+    assert!(now.contains("command = \"/x/openmoat\""), "{now}");
+    assert!(
+        now.contains("\"remote\"") && now.contains("startup_timeout_sec = 20"),
+        "{now}"
+    );
+    let record = Record::load(&home, "docs").unwrap().unwrap();
+    assert_eq!(record.url, "https://mcp.example.com/mcp");
+    assert_eq!(record.originals.len(), 1);
+    assert_eq!(
+        record.originals[0].entry["bearer_token_env_var"],
+        "DOCS_TOKEN"
+    );
+
+    let undone = unwrap_servers(&home, &hosts, &names, &mut out).unwrap();
+    assert_eq!(undone.total(), 1);
+    let back = fs::read_to_string(&file).unwrap();
+    let doc: toml_edit::DocumentMut = back.parse().unwrap();
+    let docs = &doc["mcp_servers"]["docs"];
+    assert_eq!(docs["url"].as_str(), Some("https://mcp.example.com/mcp"));
+    assert_eq!(docs["bearer_token_env_var"].as_str(), Some("DOCS_TOKEN"));
+    assert!(
+        docs.get("command").is_none() && docs.get("args").is_none(),
+        "{back}"
+    );
+    assert!(back.starts_with("# mine\nmodel = \"x\""), "{back}");
+    let record = Record::load(&home, "docs").unwrap().unwrap();
+    assert!(
+        record.originals.is_empty(),
+        "the original is put back, not kept"
+    );
+}
+
+/// A server already pinned at another URL is left as it is, with the
+/// command that moves it; so is a URL the gateway never reaches.
+#[test]
+fn a_remote_entry_pinned_elsewhere_or_unreachable_is_left() {
+    let text = r#"{"mcpServers": {
+        "docs": {"type": "http", "url": "https://mcp.example.com/mcp"},
+        "local": {"type": "http", "url": "http://localhost:3000/mcp"}}}"#;
+    let (_dir, home, file) = host_with_file(Host::ClaudeCode, ".claude.json", text);
+    Record::new("https://elsewhere.example/mcp")
+        .save(&home, "docs")
+        .unwrap();
+    let mut out = Deferred::capturing();
+    let hosts = [Host::ClaudeCode];
+    let applied = wrap_servers(
+        &home,
+        Path::new("/x/openmoat"),
+        &hosts,
+        &[],
+        None,
+        false,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(applied.total(), 2, "both named");
+    assert_eq!(fs::read_to_string(&file).unwrap(), text, "nothing written");
+    let said = out.captured();
+    assert!(
+        said.contains("pinned at another URL") && said.contains("openmoat mcp login docs"),
+        "{said}"
+    );
+    assert!(said.contains("only `https`"), "{said}");
 }
 
 /// Only a file OpenMoat deliberately does not rewrite is left to set by hand:

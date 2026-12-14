@@ -5,7 +5,10 @@
 //! Which tunnels are terminated, and what a session's taint does to them:
 //!
 //! - A host one of whose secrets says `tls: terminate`, for a session whose
-//!   commands trust the CA in full (`openmoat run`, [`Trust::All`]).
+//!   commands trust the CA in full ([`Trust::All`]): `openmoat run`'s, and,
+//!   with `sandbox.proxy_tls_sessions`, a standalone proxy's session that
+//!   received the trust files (ADR-141 §4). Any other session's tunnel there
+//!   is relayed as it is, placeholder and all.
 //! - A host with request rules (`requests:`), for a session that trusts the CA
 //!   for them ([`Trust::Requests`] too: the standalone proxy's sessions that
 //!   received the trust files). A connection to such a host that cannot be

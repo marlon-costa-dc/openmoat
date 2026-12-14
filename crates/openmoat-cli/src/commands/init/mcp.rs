@@ -9,7 +9,7 @@ use anyhow::Result;
 use openmoat_hosts::Host;
 
 use super::preview::{self, Change};
-use crate::cli::InitArgs;
+use crate::cli::{Format, InitArgs};
 use crate::home::Home;
 use crate::install::Recorded;
 use crate::integrity;
@@ -36,8 +36,10 @@ impl Wrap {
                 sandbox: args.mcp.sandbox(),
             };
         }
+        // A JSON run prints no question, so it asks none.
         let person = !args.yes
             && !args.mcp.no_mcp_proxy
+            && args.format != Format::Json
             && !unattended
             && crate::terminal::person_for("openmoat init");
         if person { Self::Ask } else { Self::Leave }
@@ -113,19 +115,23 @@ pub(in crate::commands) fn ask_and_wrap(
     if edits.is_empty() {
         return Ok(());
     }
-    writeln!(
-        out,
-        "\nThese MCP servers start with your permissions, unchecked, each time the agent starts \
-         them:"
-    )?;
-    for (source, done) in &edits {
+    let remote = |done: &Done| wrap::remote::gateway_url(&done.entry, done.server.form).is_some();
+    if edits.iter().any(|(_, d)| !remote(d)) {
         writeln!(
             out,
-            "  {} ({}, {})",
-            Named(&done.server.name),
-            source.host.display_name(),
-            done.server.file.display()
+            "\nThese MCP servers start with your permissions, unchecked, each time the agent \
+             starts them:"
         )?;
+        list(&edits, |d| !remote(d), out)?;
+    }
+    if edits.iter().any(|(_, d)| remote(d)) {
+        writeln!(
+            out,
+            "\nThe agent reaches these remote MCP servers itself, holding their tokens, and \
+             nothing pins their tools; through OpenMoat's gateway it reaches each only at the \
+             URL you accept, without the token:"
+        )?;
+        list(&edits, remote, out)?;
     }
     writeln!(
         out,
@@ -153,6 +159,20 @@ pub(in crate::commands) fn ask_and_wrap(
             _ => return decline(home, &edits, out),
         }
     }
+}
+
+/// One line for each of `edits` that `which` picks.
+fn list(edits: &[(Source, Done)], which: impl Fn(&Done) -> bool, out: &mut Deferred) -> Result<()> {
+    for (source, done) in edits.iter().filter(|(_, d)| which(d)) {
+        writeln!(
+            out,
+            "  {} ({}, {})",
+            Named(&done.server.name),
+            source.host.display_name(),
+            done.server.file.display()
+        )?;
+    }
+    Ok(())
 }
 
 /// The file changes `edits` would make, for the diff.

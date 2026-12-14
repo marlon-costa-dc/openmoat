@@ -74,25 +74,41 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         defer_is_review_on_no_prompt: false,
         unseen: Some(Unseen {
             env: &[],
+            env_values: &[],
             file: Some("settings.json"),
-            config: settings::approves_unseen,
+            config: Some(settings::approves_unseen),
         }),
+        modes: crate::Modes {
+            payload: None,
+            not_shown: "`--dangerously-skip-permissions`, a flag of one run, which approves \
+                        its requests unseen (a review included)",
+            sources: &[
+                "https://antigravity.google/docs/permissions/",
+                "https://antigravity.google/docs/cli/reference",
+            ],
+            refusal: None,
+        },
         ..Reviews::BASE
     },
     on_hook_failure: "blocks the call when the hook cannot start or exits non-zero without \
          output, as \
          the weekly real-agent run of 2026-11-12 observed on Linux and macOS (the \
-         documentation does not say); what a timed-out hook or output that is not its JSON \
-         does is not documented, so OpenMoat assumes the call runs then (the guard itself \
-         answers a deny on stdout, with exit 0, on every error it can catch)",
-    // The hooks page states a 30 s default timeout and `enabled: false`, and
-    // says nothing of what a failed or timed-out hook does to the call. The
-    // weekly `latest agents` run 43254846914 (2026-11-12) made the hook binary
-    // missing and made it exit 1 with no output under a real `agy` on Linux
-    // and macOS: both times the call was blocked. A timeout is not tried there.
+         documentation does not say); a slow hook is denied by the guard itself after 30 s, \
+         before the 600 s `timeout` `openmoat init` writes (ADR-120); what a hook that cannot \
+         answer at all before that limit (stopped, or killed with the hook command) or \
+         output that is not its JSON does is not documented, so OpenMoat assumes the call \
+         runs then (the guard itself answers a deny on stdout, with exit 0, on every error \
+         it can catch)",
+    // The hooks page states a 30 s default timeout, the entry's `timeout` in
+    // seconds and `enabled: false`, and says nothing of what a failed or
+    // timed-out hook does to the call. The weekly `latest agents` run
+    // 43254846914 (2026-11-12) made the hook binary missing and made it exit
+    // 1 with no output under a real `agy` on Linux and macOS: both times the
+    // call was blocked. A timeout is not tried there; the guard's own deny at
+    // its deadline comes before the 600 s the entry sets (ADR-120).
     hook_failure: crate::HookFailure {
         fails: crate::FailureOutcome::Blocks,
-        times_out: crate::FailureOutcome::NotDocumented,
+        times_out: crate::FailureOutcome::GuardDenies(crate::Unanswered::NotDocumented),
         timeout_s: Some(600),
         turned_off_by: "`enabled: false` on the entry (a project's `.agents/hooks.json` \
                         included), or deleting it",
@@ -121,7 +137,8 @@ pub(crate) static SPEC: HostSpec = HostSpec {
     // The weekly check has shown the hook deciding a real agy's call
     // (`HOST.md`, "Real runs"); what is left is what the documentation leaves.
     limit: Some(
-        "Antigravity CLI does not document what happens when the hook times out, and \
+        "Antigravity CLI does not document what happens when the hook cannot answer before \
+         its time limit (a slow guard denies after 30 s), and \
          `--dangerously-skip-permissions` approves requests unseen",
     ),
     install: Some(InstallSpec {
@@ -133,6 +150,17 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         dir_variable_is_home: true,
         hook_file: HookLayout::Entries(&hook_file::Named),
         location: Location::Custom(&location::LOCATE),
+        // https://antigravity.google/docs/cli/conversations and
+        // https://antigravity.google/docs/cli/commands/resume name only the
+        // resume cache, `cache/last_conversations.json`, one file for every
+        // conversation.
+        liveness: Some(crate::Liveness {
+            settings: &[],
+            sessions: crate::Sessions::Unknown(
+                "its documentation does not say where `agy` writes a conversation",
+            ),
+            started: None,
+        }),
         ..InstallSpec::BASE
     }),
     // `~/.gemini/config/mcp_config.json` and `<workspace>/.agents/mcp_config.json`
@@ -142,7 +170,22 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         user_reader: &McpServersJson,
         project_files: &[(".agents/mcp_config.json", &McpServersJson)],
         tool_names: &crate::contract::SinglePrefixed,
+        call_ids: None,
         auto_start: None,
+        // `serverUrl` (or `url`) is Streamable HTTP; the older SSE transport
+        // and Gemini CLI's `httpUrl` are not read.
+        remote: Some(crate::contract::McpRemoteForm {
+            url_keys: &[
+                ("serverUrl", crate::contract::McpTransport::StreamableHttp),
+                ("url", crate::contract::McpTransport::StreamableHttp),
+            ],
+            kind_key: "type",
+            kinds: &[],
+            kind_required: false,
+            remote_keys: &["headers"],
+            stdio_kind: None,
+            source: "https://antigravity.google/docs/mcp",
+        }),
     }),
     // `<workspace>/.agents/` holds a project's hooks, MCP servers and plugins.
     project_settings: Some(ProjectSettingsSpec {
@@ -165,11 +208,14 @@ pub(crate) static SPEC: HostSpec = HostSpec {
     tool_token: crate::ToolToken::NotWithheld {
         why: "its documentation does not say how tool commands and hooks start",
     },
-    // What its MCP page says the CLI writes; `agy` itself was not run (ADR-076).
-    run: crate::RunFacts::Known {
-        program: "agy",
-        args: &[],
-        writes: &[crate::RunWrite::Home(".gemini/antigravity-cli")],
+    // The real `agy` listens on a loopback port the kernel picks
+    // (`listen tcp 127.0.0.1:0`) for itself before it starts, and stops when
+    // that is refused. `openmoat run` lets no bind through but `--listen`'s one
+    // fixed port, and neither sandbox can hold a bind to port 0 to loopback
+    // alone, so no command is offered (ADR-147).
+    run: crate::RunFacts::Unknown {
+        why: "it listens on a loopback port of its own choosing, which `openmoat run` refuses \
+              (ADR-147)",
     },
     weekly: weekly::WEEKLY,
     hook_off: hook_off::HOOK_OFF,
@@ -184,6 +230,12 @@ pub(crate) static SPEC: HostSpec = HostSpec {
     // readings; exit 2 blocks only under the observed one. A deny the guard
     // could not write still exits 2, the one signal left (`HOST.md`).
     deny_exit: 0,
+    // The project's own files that hold hooks laid out as the hook file
+    // (ADR-109).
+    ledger: crate::Ledger {
+        project_hook_files: &["hooks.json"],
+        ..crate::Ledger::BASE
+    },
     ..HostSpec::BASE
 };
 

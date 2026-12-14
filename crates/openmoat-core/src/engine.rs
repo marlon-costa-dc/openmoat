@@ -6,28 +6,41 @@
 //! is expressed through per-kind `defaults`, never through a deny rule.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use crate::action::{Action, AtomicAction};
 use crate::kind::Kind;
-use crate::pattern::{GlobPattern, ShellPattern};
+use crate::pattern::{Built, GlobPattern, ShellPattern, Unbuilt};
 use crate::policy::{Policy, PolicyError, RuleGroup};
 use crate::programs::{self, NoResolver, ProgramResolver};
 use crate::realpath::PathResolver;
 use crate::verdict::{Decision, Verdict};
 
 mod aliases;
+mod arguments;
 mod atoms;
 mod contents;
 mod context;
 mod egress;
+mod expanded;
+mod explain;
 mod injection;
+mod labels;
 mod packages;
+mod sections;
 mod staging;
 mod taint;
+mod trifecta;
+mod unbuilt;
 
-use atoms::{checked_atoms, value_read_atoms};
+use atoms::{checked_atoms, checked_atoms_and_globs, value_read_atoms};
+#[cfg(test)]
+pub(crate) use context::tests::sample_contexts;
+pub use labels::{DATA_FLOW_ATOM, Label};
+pub(crate) use sections::Section;
 pub use staging::{STAGING_ATOM, Staging};
 pub use taint::{Secret, Taint, UntrustedKind};
+pub use unbuilt::GlobBuilds;
 
 /// Everything the engine needs from the environment. Supplied by the caller.
 #[derive(Debug, Clone)]
@@ -86,10 +99,14 @@ pub struct CompiledPolicy<'p> {
     inside: Vec<GlobPattern>,
     /// Every `requests:` entry, for the requests commands send (ADR-062).
     requests: crate::requests::RequestRules,
+    /// Paths `taint.private_paths` names, whose reads are private data (ADR-113).
+    private: Vec<GlobPattern>,
+    /// Set when a glob built on first use did not build (`engine/unbuilt.rs`).
+    unbuilt: Arc<Unbuilt>,
 }
 
 #[derive(Debug)]
-struct CompiledGroup {
+pub(crate) struct CompiledGroup {
     /// The group's id, as decisions name it.
     id: String,
     /// The group's `reason`, which prefixes each of its reasons.
@@ -103,6 +120,9 @@ struct CompiledGroup {
     /// proxy, and must not also match an IPv6 address whose text ends in
     /// `:8443`. Deny and review rules keep them: there they only refuse more.
     bare_hosts: Option<[Vec<GlobPattern>; Kind::ALL.len()]>,
+    /// The group's `when` conditions (ADR-113): such a group matches no atom
+    /// on its own, only a call in [`CompiledPolicy::with_arguments`].
+    when: Option<arguments::CompiledWhen>,
 }
 
 /// Whether `pattern` is a `net` or `fetch` pattern written `host:port`, not an
@@ -115,8 +135,12 @@ impl<'p> CompiledPolicy<'p> {
     /// Compile every pattern of `policy` for `ctx`. Fails on a pattern that does
     /// not compile, and on a `moved_dirs` entry whose `default` could alias every
     /// pattern (empty, bare `/`, or not an absolute or `~/`-rooted directory).
+    ///
+    /// A glob whose text cannot fail to parse is built when a call first needs
+    /// it (ADR-132); every other is built here, so every compile error comes
+    /// from here as before.
     pub fn compile(policy: &'p Policy, ctx: &EvalContext) -> Result<Self, PolicyError> {
-        Self::build(Cow::Borrowed(policy), ctx)
+        Self::build(Cow::Borrowed(policy), ctx, GlobBuilds::OnFirstUse)
     }
 
     /// [`Self::compile`] for a policy the result keeps, so it borrows nothing.
@@ -124,29 +148,45 @@ impl<'p> CompiledPolicy<'p> {
         policy: Policy,
         ctx: &EvalContext,
     ) -> Result<CompiledPolicy<'static>, PolicyError> {
-        CompiledPolicy::build(Cow::Owned(policy), ctx)
+        CompiledPolicy::build(Cow::Owned(policy), ctx, GlobBuilds::OnFirstUse)
     }
 
-    fn build(policy: Cow<'p, Policy>, ctx: &EvalContext) -> Result<Self, PolicyError> {
+    fn build(
+        policy: Cow<'p, Policy>,
+        ctx: &EvalContext,
+        builds: GlobBuilds,
+    ) -> Result<Self, PolicyError> {
         ctx.validate_moved_dirs()?;
-        let compile_list = |groups: &[RuleGroup], allow: bool| {
+        // Each text the policy names is built once (`pattern/built.rs`).
+        let unbuilt = Arc::<Unbuilt>::default();
+        let mut built = builds.store(&unbuilt);
+        let mut compile_list = |groups: &[RuleGroup], allow: bool| {
             groups
                 .iter()
-                .map(|g| CompiledGroup::compile(g, ctx, allow))
+                .map(|g| CompiledGroup::compile(g, ctx, allow, &mut built))
                 .collect::<Result<Vec<_>, _>>()
         };
+        let deny = compile_list(&policy.deny, false)?;
+        let repo_review = compile_list(&policy.repo_review, false)?;
+        let allow = compile_list(&policy.allow, true)?;
+        let review = compile_list(&policy.review, false)?;
+        let defer = compile_list(&policy.defer, false)?;
+        // From the spellings the deny groups were compiled with.
+        let folders = contents::ProtectedFolders::compile(&deny, ctx);
         Ok(Self {
             ctx: ctx.clone(),
-            deny: compile_list(&policy.deny, false)?,
-            repo_review: compile_list(&policy.repo_review, false)?,
-            allow: compile_list(&policy.allow, true)?,
-            review: compile_list(&policy.review, false)?,
-            defer: compile_list(&policy.defer, false)?,
-            protected: taint::compile_protected(&policy, ctx)?,
-            folders: contents::ProtectedFolders::compile(&policy.deny, ctx),
-            inside: staging::compile_inside(&policy, ctx)?,
+            deny,
+            repo_review,
+            allow,
+            review,
+            defer,
+            protected: taint::compile_protected(&policy, ctx, &mut built)?,
+            folders,
+            inside: staging::compile_inside(&policy, ctx, &mut built)?,
             requests: crate::requests::RequestRules::for_hook(&policy.requests)?,
+            private: taint::compile_private(&policy, ctx, &mut built)?,
             policy,
+            unbuilt,
         })
     }
 
@@ -173,8 +213,17 @@ impl<'p> CompiledPolicy<'p> {
     /// Returns `None` for a whole-pipeline atom that no rule mentions: pipelines
     /// are only there so rules like `curl * | sh` can see across `|`; the
     /// per-sub-command atoms carry the default verdict.
+    ///
+    /// Once a glob of this compile did not build, the `kernel-error` deny
+    /// (`engine/unbuilt.rs`).
     #[must_use]
     pub fn evaluate_atomic(&self, action: &AtomicAction) -> Option<Decision> {
+        let decided = self.atomic(action);
+        self.failed().or(decided)
+    }
+
+    /// [`Self::evaluate_atomic`] before the failure mark is read.
+    fn atomic(&self, action: &AtomicAction) -> Option<Decision> {
         if let Some(deny) = Self::hit(&self.deny, Verdict::Deny, action) {
             return Some(self.with_allow_hint(deny, action));
         }
@@ -195,60 +244,7 @@ impl<'p> CompiledPolicy<'p> {
             }),
             None => own,
         };
-        decision.map(|d| self.with_allow_hint(d, action))
-    }
-
-    /// Attach a near-miss hint from `allow` rules when a `Shell` atom is
-    /// decided as `Review` or `Deny`.
-    fn with_allow_hint(&self, mut decision: Decision, action: &AtomicAction) -> Decision {
-        if matches!(decision.verdict, Verdict::Review | Verdict::Deny)
-            && let AtomicAction::Shell { argv } = action
-            && let Some(hint) = self.allow_near_miss_hint(argv)
-            && let Some(first) = decision.reasons.first_mut()
-            && !first.contains("[allow hint:")
-        {
-            first.push_str(" [allow hint: ");
-            first.push_str(&hint);
-            first.push(']');
-        }
-        decision
-    }
-
-    /// Explain why `allow` rules that share the command head with `argv` did
-    /// not allow it (either excluded by a `!pattern` negation or requiring
-    /// specific arguments / end-of-command `$`).
-    fn allow_near_miss_hint(&self, argv: &[String]) -> Option<String> {
-        for g in &self.allow {
-            let mut matched_positive = None;
-            let mut matched_negation = None;
-            let mut head_candidates = Vec::new();
-            for p in g.shell.iter().filter(|p| !p.is_pipeline_pattern()) {
-                if p.is_match(argv) {
-                    if p.negated {
-                        matched_negation = Some(p.source());
-                        break;
-                    } else if matched_positive.is_none() {
-                        matched_positive = Some(p.source());
-                    }
-                } else if !p.negated && p.matches_command_head(argv) && head_candidates.len() < 3 {
-                    head_candidates.push(format!("`{}`", p.source()));
-                }
-            }
-            if let (Some(pos), Some(neg)) = (matched_positive, matched_negation) {
-                return Some(format!(
-                    "allow [{}] matched `{pos}` but excluded by `{neg}`",
-                    g.id
-                ));
-            }
-            if matched_positive.is_none() && !head_candidates.is_empty() {
-                return Some(format!(
-                    "allow [{}] only allows {}",
-                    g.id,
-                    head_candidates.join(", ")
-                ));
-            }
-        }
-        None
+        decision.map(|decision| self.with_allow_hint(decision, action))
     }
 
     /// The first of deny, repository review, allow, review and defer whose rules
@@ -270,14 +266,13 @@ impl<'p> CompiledPolicy<'p> {
     /// when none does.
     fn hit(groups: &[CompiledGroup], verdict: Verdict, action: &AtomicAction) -> Option<Decision> {
         let mut hit = Decision::new(verdict);
-        for g in groups {
-            if let Some(pat) = g.matched_pattern(action) {
-                let base = g.reason.as_ref().map_or_else(
+        for g in groups.iter().filter(|g| g.when.is_none()) {
+            if let Some(pattern) = g.matched_pattern(action) {
+                let why = g.reason.as_ref().map_or_else(
                     || action.describe(),
                     |r| format!("{r}: {}", action.describe()),
                 );
-                let why = format!("{base} [pattern `{pat}`]");
-                hit.push(&g.id, why);
+                hit.push(&g.id, format!("{why} [pattern `{pattern}`]"));
             }
         }
         (!hit.rules.is_empty()).then_some(hit)
@@ -285,12 +280,18 @@ impl<'p> CompiledPolicy<'p> {
 }
 
 impl CompiledGroup {
-    /// `allow` says whether the group is an allow rule ([`Self::bare_hosts`]).
-    fn compile(group: &RuleGroup, ctx: &EvalContext, allow: bool) -> Result<Self, PolicyError> {
+    /// `allow` says whether the group is an allow rule ([`Self::bare_hosts`]);
+    /// `built`, the globs this compile built so far.
+    fn compile(
+        group: &RuleGroup,
+        ctx: &EvalContext,
+        allow: bool,
+        built: &mut Built,
+    ) -> Result<Self, PolicyError> {
         let shell = group
             .shell
             .iter()
-            .map(|p| ShellPattern::compile(p))
+            .map(|p| ShellPattern::compile_in(p, built))
             .collect::<Result<_, _>>()?;
         let mut globs: [Vec<GlobPattern>; Kind::ALL.len()] = Default::default();
         let mut bare: [Vec<GlobPattern>; Kind::ALL.len()] = Default::default();
@@ -300,10 +301,10 @@ impl CompiledGroup {
                 Kind::Net | Kind::Fetch => true,
                 _ => false,
             };
-            let compile = |patterns: &mut dyn Iterator<Item = &String>| {
+            let mut compile = |patterns: &mut dyn Iterator<Item = &String>| {
                 patterns
                     .flat_map(|p| ctx.spellings(p))
-                    .map(|p| GlobPattern::compile(&p, case_insensitive))
+                    .map(|p| GlobPattern::compile_in(&p, case_insensitive, built))
                     .collect::<Result<Vec<_>, _>>()
             };
             let patterns = group.patterns(kind);
@@ -318,77 +319,19 @@ impl CompiledGroup {
             shell,
             globs,
             bare_hosts: allow.then_some(bare),
+            when: arguments::CompiledWhen::compile(&group.when, ctx, built)?,
         })
     }
 
+    /// Whether the group matches `action` on its own: never for a group with
+    /// `when` conditions, which only a whole call can satisfy.
     fn matches(&self, action: &AtomicAction) -> bool {
-        self.matched_pattern(action).is_some()
+        self.when.is_none() && self.matches_patterns(action)
     }
 
-    fn matched_pattern(&self, action: &AtomicAction) -> Option<&str> {
-        match (action, action.subject()) {
-            (AtomicAction::Shell { argv }, _) => {
-                let mut pos = None;
-                for p in self.shell.iter().filter(|p| !p.is_pipeline_pattern()) {
-                    if p.is_match(argv.as_slice()) {
-                        if p.negated {
-                            return None;
-                        }
-                        if pos.is_none() {
-                            pos = Some(p.source());
-                        }
-                    }
-                }
-                pos
-            }
-            (AtomicAction::Pipeline { argv }, _) => {
-                let mut pos = None;
-                for p in self.shell.iter().filter(|p| p.is_pipeline_pattern()) {
-                    if p.is_match(argv.as_slice()) {
-                        if p.negated {
-                            return None;
-                        }
-                        if pos.is_none() {
-                            pos = Some(p.source());
-                        }
-                    }
-                }
-                pos
-            }
-            (_, Some(subject)) => {
-                let globs = match &self.bare_hosts {
-                    Some(bare)
-                        if matches!(
-                            action,
-                            AtomicAction::Net { .. } | AtomicAction::Fetch { .. }
-                        ) && crate::host::port_pattern(subject).is_none() =>
-                    {
-                        bare
-                    }
-                    _ => &self.globs,
-                };
-                for k in action.kind().rule_kinds() {
-                    let mut pos = None;
-                    let mut excluded = false;
-                    for p in &globs[*k as usize] {
-                        if p.is_match(subject) {
-                            if p.negated {
-                                excluded = true;
-                                break;
-                            }
-                            if pos.is_none() {
-                                pos = Some(p.source());
-                            }
-                        }
-                    }
-                    if !excluded && pos.is_some() {
-                        return pos;
-                    }
-                }
-                None
-            }
-            (_, None) => None,
-        }
+    /// Whether one of the group's patterns matches `action`.
+    fn matches_patterns(&self, action: &AtomicAction) -> bool {
+        self.matched_pattern(action).is_some()
     }
 }
 
@@ -413,24 +356,41 @@ impl CompiledPolicy<'_> {
         action: &Action,
         paths: &dyn PathResolver,
     ) -> (Vec<AtomicAction>, Option<String>) {
-        let (atoms, unparsed) = self.all_atoms(action, paths);
+        let (atoms, unparsed, _) = self.all_atoms(action, paths);
         (atoms, unparsed.map(|u| u.reason))
     }
 
     /// [`checked_atoms`] and the atoms of any token or placeholder they send
-    /// where it does not belong ([`egress`]), and of personal data they send
-    /// that a rule of this policy names (ADR-052).
+    /// where it does not belong ([`egress`]), and of personal data and
+    /// unprefixed credentials they send that a rule of this policy names (ADR-052);
+    /// and the commands with a word the shell expands as a glob (`expanded.rs`).
     fn all_atoms(
         &self,
         action: &Action,
         paths: &dyn PathResolver,
-    ) -> (Vec<AtomicAction>, Option<crate::shell::Unparsed>) {
-        let (mut atoms, unparsed) = checked_atoms(action, &self.ctx, self.opens_as(), paths);
+    ) -> (
+        Vec<AtomicAction>,
+        Option<crate::shell::Unparsed>,
+        Vec<Vec<String>>,
+    ) {
+        let (mut atoms, unparsed, globbed) =
+            checked_atoms_and_globs(action, &self.ctx, self.opens_as(), paths);
         let egress = egress::atoms(action, &atoms, &self.policy.secrets)
             .into_iter()
-            .filter(|atom| !egress::is_personal(atom) || self.matched_rules(atom).is_some());
+            .filter(|atom| !egress::counts_where_named(atom) || self.matched_rules(atom).is_some())
+            // data in a host name counts only on its way to a host no rule allows (ADR-123)
+            .filter(|atom| egress::host_data(atom).is_none_or(|host| !self.allows_host(host)));
         atoms.extend(egress);
-        (atoms, unparsed)
+        (atoms, unparsed, globbed)
+    }
+
+    /// Whether an allow rule of the policy lists `host` for a connection.
+    fn allows_host(&self, host: &str) -> bool {
+        let net = AtomicAction::Net {
+            host: host.to_owned(),
+        };
+        self.matched_rules(&net)
+            .is_some_and(|d| d.verdict == Verdict::Allow)
     }
 
     /// How a read-only page open is decided under this policy (ADR-047).
@@ -449,6 +409,23 @@ impl CompiledPolicy<'_> {
             return Vec::new();
         };
         crate::shell::push::pushes(
+            command,
+            &crate::shell::ShellContext {
+                home: &self.ctx.home,
+                cwd: &[Some(self.ctx.cwd.clone())],
+            },
+        )
+    }
+
+    /// The installs of `action` that read a lockfile or a requirements file
+    /// from the project (`npm ci`, `uv sync`, `pip install -r r.txt`), each
+    /// with the directory it starts from (ADR-139). Only a shell command has any.
+    #[must_use]
+    pub fn lock_installs(&self, action: &Action) -> Vec<crate::LockInstall> {
+        let Action::Shell { command } = action.shown() else {
+            return Vec::new();
+        };
+        crate::shell::installs::locked::lock_installs(
             command,
             &crate::shell::ShellContext {
                 home: &self.ctx.home,
@@ -499,7 +476,9 @@ impl CompiledPolicy<'_> {
         paths: &dyn PathResolver,
         projects: &dyn crate::programs::ProjectResolver,
     ) -> Decision {
-        let (atoms, unparsed) = self.all_atoms(action, paths);
+        let (atoms, unparsed, globbed) = self.all_atoms(action, paths);
+        // `gh auth tok*`: what a glob word may become adds its deny or review
+        let expanded = self.expanded_commands(&globbed);
         // a runner's package the project installed or declared (ADR-102)
         let atoms = packages::on_hand(atoms, &self.ctx, resolver);
         let pins = programs::decisions(
@@ -561,14 +540,21 @@ impl CompiledPolicy<'_> {
         // The requests a command or fetch tool sends to a `requests:` host
         // (ADR-062): a deny or a review, never an allow.
         let requests = crate::requests::hook::decisions(&self.requests, action, &atoms);
-        atoms
+        let decided = atoms
             .iter()
-            .filter_map(|atom| self.evaluate_atomic(atom))
+            .filter_map(|atom| self.atomic(atom))
             .chain(folders)
             .chain(requests)
             .chain(aliased)
+            .chain(expanded)
             .chain(value_reads)
             .chain(pins)
+            .chain(programs::unresolved(
+                action,
+                &self.ctx,
+                &self.policy.executables,
+                resolver,
+            ))
             .chain(unparsed)
             .chain(unchecked)
             .chain(partial)
@@ -576,7 +562,9 @@ impl CompiledPolicy<'_> {
                 acc.merge(next);
                 acc
             })
-            .unwrap_or_else(|| unparseable(verdict, "action has no evaluable parts".to_owned()))
+            .unwrap_or_else(|| unparseable(verdict, "action has no evaluable parts".to_owned()));
+        // Last, once every glob the decision needed was asked (ADR-132).
+        self.checked(decided)
     }
 }
 

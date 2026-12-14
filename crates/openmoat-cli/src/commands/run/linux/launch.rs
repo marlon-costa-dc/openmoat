@@ -31,7 +31,12 @@ pub const NETWORK: NetworkMode = NetworkMode::Namespace;
 
 /// The restrictions a Linux run plans: Landlock's steps, the seccomp filters,
 /// `no_new_privs`, and bubblewrap's network namespace and view.
-pub fn restrictions(isolated: bool, port_only: bool, kernel: Option<&Kernel>) -> Vec<Restriction> {
+pub fn restrictions(
+    isolated: bool,
+    port_only: bool,
+    kernel: Option<&Kernel>,
+    _agent_account: crate::agent_account::RunAs,
+) -> Vec<Restriction> {
     use Mechanism as M;
     let abi = match kernel {
         Some(Kernel::Abi(abi)) => *abi,
@@ -43,6 +48,7 @@ pub fn restrictions(isolated: bool, port_only: bool, kernel: Option<&Kernel>) ->
         Restriction::planned(M::LandlockTcpPort, abi >= 4, true),
         Restriction::planned(M::LandlockScopes, abi >= 6, true),
         Restriction::planned(M::LandlockResolveUnix, abi >= 9, true),
+        Restriction::planned(M::LandlockUdp, abi >= 10, true),
         Restriction::planned(M::Seccomp, true, true),
         Restriction::planned(M::NoNewPrivs, true, true),
         Restriction::planned(M::NetworkNamespace, namespace, namespace),

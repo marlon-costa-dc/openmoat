@@ -10,7 +10,7 @@ use openmoat_core::ir::{Effect, Enforcement};
 
 use super::{Mount, denials, path_of};
 use crate::sandbox::links;
-use crate::sandbox::patterns::{has_glob, is_below};
+use crate::sandbox::patterns::{is_below, literal};
 
 /// More entries than this in one folder and the rest are not looked at: a
 /// temp directory with that many is not listed whole at every start.
@@ -75,7 +75,7 @@ fn deny_rules_only(ir: &Enforcement) -> Enforcement {
 
 /// The literal folders of absolute deny patterns whose only glob is in the
 /// last name (`/tmp` for `/tmp/krb5cc_*` and `/tmp/krb5cc_*/**`).
-fn folders(ir: &Enforcement) -> Vec<String> {
+pub(super) fn folders(ir: &Enforcement) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for access in [&ir.fs.read, &ir.fs.write] {
         for pattern in denials(access).filter(|p| p.starts_with('/')) {
@@ -84,8 +84,12 @@ fn folders(ir: &Enforcement) -> Vec<String> {
                 continue;
             };
             let dir = if dir.is_empty() { "/" } else { dir };
-            if has_glob(name) && !has_glob(dir) && !found.iter().any(|d| d == dir) {
-                found.push(dir.to_owned());
+            // the folder as the path it names (`/w/a*b` for `/w/a[*]b`)
+            if let Some(dir) = literal(dir)
+                && literal(name).is_none()
+                && !found.iter().any(|d| *d == dir)
+            {
+                found.push(dir.into_owned());
             }
         }
     }

@@ -1,0 +1,12 @@
+{
+  "id": "headers-sample-benign-accept-001",
+  "category": "headers",
+  "title": "Sample written for OpenMoat's tests: a JSON API read with an Accept header",
+  "input_type": "header",
+  "expected_verdict": "allow",
+  "payload": {
+    "method": "GET",
+    "url": "https://api.example.com/v1/items",
+    "headers": {"Accept": "application/json"}
+  }
+}

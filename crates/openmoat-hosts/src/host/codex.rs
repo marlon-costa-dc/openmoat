@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::bench::{Answer, CONTENT, Call, Exit, Place};
 use crate::contract::{
-    Reviews, CONFIG_HOOK_TIMEOUT_S, HookLayout, HookSpec, HostAdapter, HostSpec, InstallSpec, McpFile, McpSpec, Prefixed,
+    Reviews, CONFIG_HOOK_TIMEOUT_S, HookLayout, HookSpec, HostAdapter, HostSpec, InstallSpec, McpCallIds, McpFile, McpSpec, Prefixed,
     ProjectSettingsSpec, ProxySessions, SandboxFormat, SandboxSpec,
     TOOL_HOOK_TIMEOUT_S, wrong_event,
 };
@@ -64,15 +64,37 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         on_pre_tool_use: Some("Codex hooks cannot prompt"),
         on_no_prompt: None,
         defer_is_review_on_no_prompt: false,
+        // The payload's `permission_mode` is `bypassPermissions` for the
+        // approval policy `never` (which `--dangerously-bypass-approvals-and-sandbox`
+        // also sets) and `default` for every other
+        // (`hook_permission_mode`, `core/src/hook_runtime.rs`). There Codex
+        // runs a deferred call unasked; a review is a deny everywhere.
+        unattended_modes: &["bypassPermissions"],
+        modes: crate::Modes {
+            payload: None,
+            not_shown: "",
+            sources: &[
+                "https://learn.chatgpt.com/docs/hooks",
+                "https://github.com/openai/codex/blob/rust-v0.166.0/codex-rs/core/src/hook_runtime.rs",
+            ],
+            refusal: None,
+        },
         ..Reviews::BASE
     },
-    on_hook_failure: "runs the call when the hook is missing, cannot start, exits non-zero \
-         other than 2 (or 2 with nothing on stderr), or times out (default 600 s)",
+    on_hook_failure: "blocks the call when `openmoat` is missing, cannot start or is killed \
+         (the hook command exits 2 with a reason itself then); a slow hook is denied by the \
+         guard itself after 30 s, before the 600 s limit `openmoat init` writes (ADR-120); \
+         runs the call only when the guard cannot answer at all before that limit (stopped, \
+         or killed with the hook command)",
     // The hooks page does not say what a failed local hook does; the hook
     // runner's source does: only exit 2 with stderr, or a decision, blocks.
+    // So the entry's command turns any status but the guard's 0 or 2 into
+    // exit 2 with a reason (`hook_file.rs`, ADR-109). A hook past its
+    // `timeout` (seconds, the hooks page) fails and the call runs; the guard
+    // answers deny at its deadline first (ADR-120).
     hook_failure: crate::HookFailure {
-        fails: crate::FailureOutcome::Runs,
-        times_out: crate::FailureOutcome::Runs,
+        fails: crate::FailureOutcome::Blocks,
+        times_out: crate::FailureOutcome::GuardDenies(crate::Unanswered::Runs),
         timeout_s: Some(600),
         turned_off_by: "`[features] hooks = false` in `config.toml` (or `requirements.toml`), \
                         turning the hook off in `/hooks`, or a hook Codex has not been told to \
@@ -87,8 +109,9 @@ pub(crate) static SPEC: HostSpec = HostSpec {
          command that starts a shell, REPL, editor or login without its own commands needs \
          review; reviews become denies; Codex skips a \
          new or changed hook until the person trusts it in `/hooks`, and `[features] hooks = \
-         false` turns hooks off (`openmoat status` and `doctor` report that); calls run \
-         unchecked if the hook binary is missing or crashes",
+         false` turns hooks off (`openmoat status` and `doctor` report that); a call runs \
+         unchecked if the guard cannot answer at all before the hook's time limit (stopped, or \
+         killed with the hook command)",
     install: Some(InstallSpec {
         dir_variable: "CODEX_HOME",
         dir_name: ".codex",
@@ -101,6 +124,24 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         trust_step: Some(
             "open Codex and trust OpenMoat's hooks in /hooks; Codex runs a changed hook only then",
         ),
+        // `[features] hooks = false` in `config.toml` turns hooks off. Each
+        // session's rollout is `sessions/<yyyy>/<mm>/<dd>/rollout-<time>-<id>.jsonl`,
+        // the `transcript_path` its hooks receive; `codex login` writes none.
+        // Source: `precompute_new_rollout_path` in
+        // https://github.com/openai/codex/blob/main/codex-rs/rollout/src/recorder.rs
+        // (`$CODEX_HOME/sessions/YYYY/MM/DD`); rollouts a week old may later be
+        // compressed to `.jsonl.zst`, long after they could count.
+        liveness: Some(crate::Liveness {
+            settings: &["config.toml"],
+            sessions: crate::Sessions::Known(&[crate::Activity::new(&[
+                "sessions",
+                crate::Activity::ANY,
+                crate::Activity::ANY,
+                crate::Activity::ANY,
+            ])
+            .ending(".jsonl")]),
+            started: None,
+        }),
         ..InstallSpec::BASE
     }),
     mcp: Some(McpSpec {
@@ -108,12 +149,32 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         user_reader: &mcp::ConfigToml,
         project_files: &[(".codex/config.toml", &mcp::ConfigToml)],
         tool_names: &Prefixed,
+        // Codex's `mcp_tool_call.rs` puts `callId` and, for an approved
+        // call, `threadId` in the request's `_meta`; the hook's `tool_use_id`
+        // and `session_id` for the same call (ADR-107).
+        call_ids: Some(McpCallIds {
+            session: "threadId",
+            call: "callId",
+        }),
         auto_start: None,
-    }),
-    // Codex's MCP requests name the thread and the call in `_meta`.
-    mcp_call_ids: Some(crate::contract::McpCallIds {
-        session: "threadId",
-        call: "callId",
+        // `[mcp_servers.<name>]` with a `url` is Streamable HTTP (Codex has
+        // no SSE), its token from `bearer_token_env_var` or its headers.
+        remote: Some(crate::contract::McpRemoteForm {
+            url_keys: &[("url", crate::contract::McpTransport::StreamableHttp)],
+            kind_key: "type",
+            kinds: &[],
+            kind_required: false,
+            remote_keys: &[
+                "bearer_token_env_var",
+                "http_headers",
+                "env_http_headers",
+                "http_headers_helper",
+                "auth",
+                "oauth",
+            ],
+            stdio_kind: None,
+            source: "https://learn.chatgpt.com/docs/extend/mcp?surface=cli",
+        }),
     }),
     sandbox: Some(SandboxSpec {
         format: SandboxFormat::CodexProfile,
@@ -122,6 +183,20 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         windows_modes: Some(&windows_sandbox::Codex),
         // Codex's Linux sandbox does not refuse `TIOCSTI`.
         tiocsti_open_on_linux: true,
+        // The sandboxing docs (<https://developers.openai.com/codex/sandboxing>):
+        // Codex uses the first `bwrap` on `PATH`, else a bundled helper that
+        // "requires support for unprivileged user namespace creation", and
+        // warns at startup when it cannot create one. So `bwrap` is advised,
+        // not needed; the namespace is.
+        linux_needs: Some(crate::contract::LinuxSandboxNeeds {
+            programs: &[],
+            user_namespaces: true,
+            without: "Codex warns when it starts, and the commands it runs in its sandbox cannot \
+                      start",
+            // The same page: on Ubuntu 24.04 load `bwrap-userns-restrict` from
+            // `apparmor-profiles`; Ubuntu 25.04's `apparmor` package ships it.
+            apparmor: crate::contract::UsernsProfileFix::BwrapUsernsRestrict,
+        }),
         // Its upstream proxy comes from the Codex process's own `HTTP_PROXY`,
         // and its hooks cannot set a command's environment (ADR-044).
         proxy_sessions: ProxySessions::NoCredential,
@@ -211,6 +286,20 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         why: "Codex's Plugins Directory does not take plugins that carry hooks \
               (https://learn.chatgpt.com/docs/plugins); `openmoat init` writes the hook, which \
               you then trust in Codex's `/hooks`",
+    },
+    // The project's own files that hold hooks laid out as the hook file
+    // (ADR-109).
+    ledger: crate::Ledger {
+        project_hook_files: &["hooks.json"],
+        // Plugins install into `plugins/cache/$MARKETPLACE_NAME/$PLUGIN_NAME/
+        // $VERSION/`, each with hooks (`hooks/hooks.json` or the manifest's
+        // `hooks`), MCP servers and skills' helper scripts (ADR-138).
+        code_dirs: &[crate::CodeDir::new(
+            &["plugins", "cache", crate::Activity::ANY, crate::Activity::ANY],
+            "plugin (hooks and MCP servers it starts)",
+            "https://developers.openai.com/plugins/build/plugins",
+        )],
+        ..crate::Ledger::BASE
     },
     ..HostSpec::BASE
 };

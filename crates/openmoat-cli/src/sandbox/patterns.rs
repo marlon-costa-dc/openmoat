@@ -1,5 +1,6 @@
 //! Classifying IR patterns for hosts that have no project of their own.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use openmoat_hosts::{RunsLater, every_runs_later};
@@ -207,10 +208,77 @@ pub fn has_glob(pattern: &str) -> bool {
     pattern.contains(['*', '?', '[', ']', '{', '}'])
 }
 
-/// `dir` for `dir/**` or `dir` when it names one literal location.
-pub fn literal_tree(pattern: &str) -> Option<&str> {
+/// The characters the core writes as a one-character class when it splices a
+/// home, project or moved directory into a pattern (`paths::glob_literal`):
+/// `/w/a*b` is the IR text `/w/a[*]b`.
+const SPLICED: [char; 7] = ['*', '?', '[', ']', '{', '}', ','];
+
+/// The character of a one-character class of a [`SPLICED`] character at the
+/// start of `text` (`[*]`, `[[]`, `[]]`), which matches only that character.
+pub fn spliced_class(text: &str) -> Option<char> {
+    let bytes = text.as_bytes();
+    let c = char::from(*bytes.get(1)?);
+    (bytes[0] == b'[' && bytes.get(2) == Some(&b']') && SPLICED.contains(&c)).then_some(c)
+}
+
+/// `text` with each one-character class of a [`SPLICED`] character written as
+/// the character itself, when no other glob syntax is left: the one path it
+/// names (`/w/a[*]b` is `/w/a*b`). `None` when it has glob syntax.
+pub fn literal(text: &str) -> Option<Cow<'_, str>> {
+    if !text.contains('[') {
+        return (!has_glob(text)).then_some(Cow::Borrowed(text));
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if let Some(spliced) = spliced_class(rest) {
+            out.push(spliced);
+            rest = &rest[3..];
+        } else if has_glob(&rest[..c.len_utf8()]) {
+            return None;
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    Some(Cow::Owned(out))
+}
+
+/// The leading part of `pattern` before its first glob syntax, one-character
+/// classes of [`SPLICED`] characters counted as text and kept as written:
+/// `/w/a[*]b/` for `/w/a[*]b/**/.env`. Compare it with [`escaped`] paths.
+pub fn literal_start(pattern: &str) -> &str {
+    let mut at = 0;
+    while let Some(c) = pattern[at..].chars().next() {
+        if spliced_class(&pattern[at..]).is_some() {
+            at += 3;
+        } else if has_glob(&pattern[at..at + c.len_utf8()]) {
+            break;
+        } else {
+            at += c.len_utf8();
+        }
+    }
+    &pattern[..at]
+}
+
+/// A path as IR text, as the core splices a directory: the spelling to
+/// compare a resolved grant with an IR pattern in.
+pub fn escaped(path: &str) -> Cow<'_, str> {
+    if path.contains(SPLICED) || path.contains('\\') {
+        Cow::Owned(openmoat_core::glob_literal(path))
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
+/// `dir` for `dir/**` or `dir` when it names one literal location, as the
+/// path itself ([`literal`]: `/w/a*b` for `/w/a[*]b/**`).
+pub fn literal_tree(pattern: &str) -> Option<Cow<'_, str>> {
     let base = pattern.strip_suffix("/**").unwrap_or(pattern);
-    (!base.is_empty() && !has_glob(base)).then_some(base)
+    if base.is_empty() {
+        return None;
+    }
+    literal(base)
 }
 
 /// Whether `entry` lies below the directory `node`. A root (`/`, `C:/`) already
@@ -267,7 +335,7 @@ mod tests {
         );
         assert_eq!(spot("C:/x"), Spot::Absolute("C:/x"));
         assert_eq!(spot("**/.env"), Spot::Anywhere(".env"));
-        assert_eq!(literal_tree("/h/.ssh/**"), Some("/h/.ssh"));
+        assert_eq!(literal_tree("/h/.ssh/**").as_deref(), Some("/h/.ssh"));
         assert_eq!(literal_tree("/h/**/.env"), None);
         assert_eq!(split(&["a".into(), "!b".into()]), (vec!["a"], vec!["b"]));
         assert!(is_below("/h/.ssh", "/h") && is_below("/h", "/") && is_below("C:/x", "C:/"));

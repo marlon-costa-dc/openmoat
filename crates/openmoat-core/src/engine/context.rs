@@ -39,13 +39,21 @@ impl EvalContext {
     /// [`Self::moved_dirs`] it falls under; empty when it names no location.
     /// The policy compiler (`ir`) lowers patterns through the same expansion,
     /// and `openmoat run` finds where a policy pattern points with it.
+    ///
+    /// A pattern is expanded once per home spelling only when it starts with
+    /// `~`, and once per project spelling only when it names `${project}`
+    /// (or its home does): the expansion of any other gives the same text for
+    /// each, so the set is the one every combination gives.
     #[must_use]
     pub fn spellings(&self, raw: &str) -> Vec<String> {
         let (negated, body) = crate::pattern::split_negation(raw);
         let bang = if negated { "!" } else { "" };
+        // The moved directory is spliced in as literal text, as the home and
+        // project are (`paths::glob_literal`).
         let moved = self.moved_dirs.iter().filter_map(|(default, dir)| {
             let rest = body.strip_prefix(default.as_str())?;
-            (rest.is_empty() || rest.starts_with('/')).then(|| format!("{bang}{dir}{rest}"))
+            (rest.is_empty() || rest.starts_with('/'))
+                .then(|| format!("{bang}{}{rest}", paths::glob_literal(dir)))
         });
         let raws: Vec<String> = std::iter::once(raw.to_owned()).chain(moved).collect();
         let projects: Vec<Option<&str>> = match &self.project {
@@ -56,15 +64,28 @@ impl EvalContext {
                 .collect(),
             None => vec![None],
         };
-        let mut out = Vec::new();
-        for home in [Some(&self.home), self.real_home.as_ref()]
+        let homes: Vec<&str> = [Some(&self.home), self.real_home.as_ref()]
             .into_iter()
             .flatten()
-        {
-            for project in &projects {
+            .map(String::as_str)
+            .collect();
+        let mut out = Vec::new();
+        for raw in &raws {
+            let body = crate::pattern::split_negation(raw).1;
+            let names_home = body.starts_with('~');
+            let names_project = body.contains("${project}")
+                || (names_home && homes.iter().any(|h| h.contains("${project}")));
+            let homes = if names_home { &homes[..] } else { &homes[..1] };
+            let projects = if names_project {
+                &projects[..]
+            } else {
+                &projects[..1]
+            };
+            for home in homes {
                 out.extend(
-                    raws.iter()
-                        .filter_map(|raw| paths::expand_pattern(raw, home, *project)),
+                    projects
+                        .iter()
+                        .filter_map(|project| paths::expand_pattern(raw, home, *project)),
                 );
             }
         }
@@ -73,3 +94,6 @@ impl EvalContext {
         out
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

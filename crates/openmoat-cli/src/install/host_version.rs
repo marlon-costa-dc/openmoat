@@ -144,14 +144,21 @@ pub fn bundled_lines(host: Host) -> Vec<(bool, String)> {
 /// [`prefetch`] for every host whose directory is on this machine (in
 /// `home`'s record or where its variable or default puts it).
 pub fn prefetch_present(home: &crate::home::Home) {
-    if home.exists() {
-        let _ = CACHE_DIR.set(home.root().to_path_buf());
-    }
+    keep_in(home);
     prefetch(
         Host::ALL.into_iter().filter(|host| {
             super::HostConfig::for_host(home, *host).is_ok_and(|c| c.host_present())
         }),
     );
+}
+
+/// Keep what each program reported in `home`'s `host-versions.json` from now
+/// on in this process, so a program is asked again only once its file
+/// changed ([`version_at`]); nothing when `home` does not exist yet.
+pub fn keep_in(home: &crate::home::Home) {
+    if home.exists() {
+        let _ = CACHE_DIR.set(home.root().to_path_buf());
+    }
 }
 
 /// Ask every host in `hosts` for its version at once, so the [`advisories`]
@@ -198,6 +205,21 @@ fn advisory_line(name: &str, version: Version, affecting: &[&Advisory]) -> Optio
     ))
 }
 
+/// The version `host`'s program on the search path reports, as
+/// `major.minor.patch`, for `openmoat inventory`: the program its spec names
+/// for its version gate or its advisories; `None` when it names none, none
+/// is found, or its version cannot be read.
+pub fn reported(host: Host) -> Option<String> {
+    let spec = host.spec();
+    let gate = spec.install.as_ref().and_then(|i| i.versions.as_ref());
+    let program = gate
+        .map(|g| g.program)
+        .into_iter()
+        .chain([spec.advisories.program])
+        .find(|p| !p.is_empty())?;
+    version(program).map(dotted)
+}
+
 fn dotted((major, minor, patch): Version) -> String {
     format!("{major}.{minor}.{patch}")
 }
@@ -225,15 +247,22 @@ fn ask(program: &str) -> Option<Version> {
     if let Some(value) = std::env::var_os(format!("MOAT_{}_VERSION", program.to_uppercase())) {
         return parse_any(&value.to_string_lossy());
     }
-    let found = crate::environment::find_on_path(program)?;
+    version_at(&crate::environment::find_on_path(program)?)
+}
+
+/// The version the program at `found` reports: kept in `host-versions.json`
+/// for the same file at the same size and time once [`keep_in`] named the
+/// state directory, else asked with `--version`; `None` when it cannot be
+/// read.
+pub(super) fn version_at(found: &Path) -> Option<Version> {
     let dir = CACHE_DIR.get();
-    let file = dir.and_then(|_| identify(&found));
+    let file = dir.and_then(|_| identify(found));
     if let (Some(dir), Some(seen)) = (dir, &file)
         && let Some(known) = cached(dir, seen)
     {
         return Some(known);
     }
-    let version = parse_any(&run_version(Command::new(&found))?)?;
+    let version = parse_any(&run_version(Command::new(found))?)?;
     if let (Some(dir), Some(mut seen)) = (dir, file) {
         seen.version = version;
         remember(dir, seen);

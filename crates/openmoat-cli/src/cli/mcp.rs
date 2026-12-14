@@ -19,11 +19,33 @@ pub enum McpCommand {
     /// tool whose definition changed until `openmoat mcp accept`, and record every tool
     /// call in the audit log.
     Proxy(McpProxyArgs),
+    /// Run one remote MCP server (Streamable HTTP, or the older HTTP+SSE) through OpenMoat
+    /// (preview; started by the agent from its configuration, which `openmoat mcp wrap`
+    /// writes, not by people): refuse a URL other than the pinned one, add the pinned
+    /// token to each request so the agent never holds it (renewing a signed-in one),
+    /// reach only addresses that are not local, private or link-local unless an allow
+    /// rule names them, and check every message as `openmoat mcp proxy` does.
+    #[command(after_help = "Example (in the agent's MCP configuration):\n  \
+        openmoat mcp remote --server linear --url https://mcp.linear.app/mcp\n\
+        Docs: docs/USAGE.md \"Remote MCP servers\"")]
+    Remote(McpRemoteArgs),
+    /// Name a remote MCP server for `openmoat mcp remote` (preview): pin its URL, sign in
+    /// through its authorization server (OAuth with PKCE: you open the address OpenMoat
+    /// prints) or type a token, and keep the token in OpenMoat's state directory, which
+    /// agents cannot read. Asks first. Refused unless run from an interactive terminal,
+    /// and over a drifted lock.
+    #[command(after_help = "Example:\n  \
+        openmoat mcp login linear --url https://mcp.linear.app/mcp\n  \
+        openmoat mcp login ci --url https://mcp.example.com/mcp --token   # type an API key\n  \
+        openmoat mcp login linear --url https://mcp.linear.app/mcp --forget   # undo\n\
+        Docs: docs/USAGE.md \"Remote MCP servers\"")]
+    Login(McpLoginArgs),
     /// Point stdio MCP servers in the agents' user configuration at `openmoat mcp proxy`,
-    /// backing the files up first. Refused unless run from an interactive terminal.
+    /// and remote ones at `openmoat mcp remote` (pinning their URLs), backing the files up
+    /// first. Refused unless run from an interactive terminal.
     Wrap(McpWrapArgs),
-    /// Point wrapped MCP servers back at their own command. Refused unless run from an
-    /// interactive terminal.
+    /// Point wrapped MCP servers back at their own command, or remote ones back at their
+    /// URL as their entry was. Refused unless run from an interactive terminal.
     Unwrap(McpUnwrapArgs),
 }
 
@@ -57,6 +79,58 @@ pub struct McpProxyArgs {
     /// The server's command and arguments, after `--`.
     #[arg(required = true, last = true, value_name = "COMMAND")]
     pub command: Vec<std::ffi::OsString>,
+}
+
+#[derive(Debug, Args)]
+pub struct McpRemoteArgs {
+    /// The server's name in the agent's configuration, as `openmoat mcp login` named it.
+    #[arg(long)]
+    pub server: String,
+
+    /// The agent whose configuration starts the server: only that agent's hook
+    /// decisions let its calls through.
+    #[arg(long, value_parser = super::parse_host())]
+    pub host: Option<openmoat_hosts::Host>,
+
+    /// The server's endpoint: `https://…`, or `http://127.0.0.1:<port>/…` for a server
+    /// on this machine that an allow rule names. Must be the URL `openmoat mcp login` or
+    /// `openmoat mcp wrap` pinned.
+    #[arg(long)]
+    pub url: String,
+}
+
+#[derive(Debug, Args)]
+pub struct McpLoginArgs {
+    /// The server's name, as the agent's configuration will give it to `openmoat mcp remote`.
+    pub server: String,
+
+    /// The server's Streamable HTTP endpoint (`https://mcp.example.com/mcp`).
+    #[arg(long)]
+    pub url: String,
+
+    /// The server needs no token: pin the URL alone.
+    #[arg(long, conflicts_with = "token")]
+    pub no_token: bool,
+
+    /// Type a token (an API key, or an access token you got yourself) instead of
+    /// signing in through the server's authorization server.
+    #[arg(long)]
+    pub token: bool,
+
+    /// The OAuth client id the authorization server issued you, for one that does
+    /// not register clients itself.
+    #[arg(long, value_name = "ID", conflicts_with_all = ["token", "no_token"])]
+    pub client_id: Option<String>,
+
+    /// The OAuth scope to ask for (space-separated), over the scopes the server's
+    /// metadata names.
+    #[arg(long, value_name = "SCOPES", conflicts_with_all = ["token", "no_token"])]
+    pub scope: Option<String>,
+
+    /// Remove the server's token and sign-in, and its pinned URL unless an agent's
+    /// entry still starts the gateway for it.
+    #[arg(long, conflicts_with_all = ["no_token", "token", "client_id", "scope"])]
+    pub forget: bool,
 }
 
 #[derive(Debug, Args)]

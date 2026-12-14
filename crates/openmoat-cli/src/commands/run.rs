@@ -15,47 +15,60 @@
 // a grant would show the state directory `state`, whose `command()` takes
 // the agent's arguments and environment, `report()` lists the losses and
 // allowances, `warning()` says where the network is restricted by port only,
-// and `status()` runs the agent in its sandbox; `isolation()` is whether the
+// `agent_account()` whether it starts as the Windows agent account (ADR-129),
+// and `status()` runs it, first marking the descriptors this process inherited
+// close-on-exec (`inherited.rs`, ADR-088); `isolation()` is whether the
 // Isolated tier can start here (`isolation::Offered`); `inside(args)` is what
 // bubblewrap starts in its sandbox; `port_only_network()` is `moat doctor`'s
 // warning for the same; `terminals()` lists the terminal devices this
 // process's standard streams are on, the only ones the sandbox opens.
-// Each `status()` first marks the descriptors this process inherited
-// close-on-exec (`inherited.rs`, ADR-088).
 mod boundary;
+/// The command line and environment block the Windows tier starts the agent with.
+#[cfg(any(windows, test))]
+mod command_line;
 mod env;
+pub(crate) mod helpers;
 mod hook_off;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod inherited;
 mod isolation;
 #[cfg(target_os = "linux")]
 mod linux;
+/// `--listen` before anything starts (ADR-108 §7).
+mod listen;
 #[cfg(target_os = "macos")]
 mod macos;
+mod notice;
+mod proxy_port;
 mod release_age;
 mod required;
+pub mod score;
 mod temp;
 pub mod tier;
 mod tool_shell;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod unsupported;
+pub mod vm;
+/// The Windows tier (ADR-115); `pub(crate)` for the hook relay's probe.
+#[cfg(windows)]
+pub(crate) mod windows;
 
 #[cfg(target_os = "linux")]
 use linux as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 use unsupported as platform;
+#[cfg(windows)]
+use windows as platform;
 
 use std::ffi::{OsStr, OsString};
-use std::io::Write as _;
-use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context as _, Result, bail};
-use openmoat_core::{Policy, SecretSource};
+use openmoat_core::Policy;
 use openmoat_proxy::Credential;
 use zeroize::Zeroizing;
 
@@ -69,15 +82,15 @@ use crate::guard_relay::{self, Service, random_hex};
 use crate::home::Home;
 use crate::proxy_ca::Trust;
 use crate::sandbox::Grants;
-use crate::sandbox::Report;
 use crate::sandbox::git_env;
 use crate::sandbox::kerberos;
-use crate::sandbox::landlock::abi::{self, Kernel};
+use crate::sandbox::landlock::abi::Kernel;
 use crate::sandbox::own_login::{self, Owner};
+use crate::sandbox::run_reads;
 use crate::sandbox::shared_temp;
 use crate::snapshot::RunSnapshots;
 use crate::taint::run::RUN_SESSION_ENV;
-use isolation::{Asked, Offered, Tier};
+use isolation::{Asked, Offered};
 use temp::RunTemp;
 
 /// What a proxy-aware program reads to find its proxy.
@@ -100,11 +113,21 @@ pub fn run(args: &RunArgs) -> Result<Code> {
         );
     }
     let (name, rest) = args.command.split_first().context("no agent to run")?;
+    // In a guest (macOS's Isolated tier, ADR-146) the agent is the guest's
+    // own Linux program, found by name there.
+    let in_guest = platform::ISOLATED_IS_VM && Asked::of(args) == Asked::Isolate;
     // The sandbox checks the file it starts, not a link to it.
-    let program = resolve(name)?;
+    let program = if in_guest {
+        PathBuf::from(name)
+    } else {
+        resolve(name)?
+    };
     let owner = Owner::of(&name.to_string_lossy(), &path_string(&program));
     // Before anything starts: the level the policy requires of this program.
     let strict = required::check(&home, &ctx, owner, &name.to_string_lossy())?;
+    // `--listen` (ADR-108 §7): where nothing in the system holds the network,
+    // nothing can keep a listening socket to loopback either.
+    listen::check(args.listen, owner)?;
     // The tier (ADR-080): on Linux the Isolated one where bubblewrap works.
     let tier = isolation::choose(Asked::of(args), &platform::isolation(), strict.as_deref())?;
     if args.print_boundary {
@@ -112,9 +135,8 @@ pub fn run(args: &RunArgs) -> Result<Code> {
     }
     // A bare repository a command plants (no `.git` name) is used only when named.
     let git = git_env::add(&|var| std::env::var(var).ok())?;
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .context("listening on a loopback port for the proxy")?;
-    let port = listener.local_addr()?.port();
+    // As the Windows agent account, a port of its filters' range (ADR-129).
+    let (listener, port) = proxy_port::listen(platform::proxy_ports(home.root()))?;
     let mut policy = home.load_policy()?;
     let agent_host = match owner {
         Owner::Agent(host) => Some(host),
@@ -143,6 +165,9 @@ pub fn run(args: &RunArgs) -> Result<Code> {
         })
         .transpose()?;
     let ca_notice = terminating.as_ref().and_then(|t| t.notice.clone());
+    // The local helpers of `helper:` secrets (ADR-118): in the run's temp
+    // directory, or bound in where that starts empty (`--isolate`).
+    let helpers = helpers::Helpers::for_run(&policy, run_temp.as_ref().map(RunTemp::path), &git)?;
     // Tool commands do not receive the relay token (ADR-075): what commands
     // may write must not hold the wrapper that keeps it from them.
     let write_roots: Vec<String> = ctx
@@ -152,7 +177,12 @@ pub fn run(args: &RunArgs) -> Result<Code> {
         .chain(run_temp.as_ref().map(RunTemp::path))
         .chain(args.writes.iter().map(|w| resolved(w)))
         .collect();
-    let tool_shell = tool_shell::prepare(agent_host, &write_roots)?;
+    // The wrapper is a link to this macOS binary, which a guest cannot run.
+    let tool_shell = if in_guest {
+        None
+    } else {
+        tool_shell::prepare(agent_host, &write_roots)?
+    };
     if let Some(notice) = tool_shell::off_notice(agent_host, tool_shell.as_ref()) {
         eprintln!("{notice}");
     }
@@ -165,6 +195,8 @@ pub fn run(args: &RunArgs) -> Result<Code> {
         terminals: platform::terminals(),
         trust: trust.as_ref().map(|t| path_string(t.dir())),
         tool_shell: tool_shell.as_ref().map(tool_shell::ToolShell::grant),
+        helpers: helpers.dir(),
+        listen: args.listen,
     };
     let state = home.root();
     // The agent runs inside the sandbox and must read its own login there; every
@@ -174,6 +206,11 @@ pub fn run(args: &RunArgs) -> Result<Code> {
     if run_temp.is_some() {
         shared_temp::for_run(&mut sandboxed, cfg!(target_os = "macos"));
     }
+    // What the agent reads to start, and the developer tools' own directory
+    // (ADR-147); a guest has its own tools.
+    let tools = platform::developer_dir().filter(|_| !in_guest);
+    let user = crate::home::user_home()?;
+    run_reads::for_run(&mut sandboxed, &home, (agent_host, tools), &user)?;
     let mut agent = if tier.isolated() {
         platform::isolate(&sandboxed, &ctx, grants, &program, state).map_err(|error| {
             match isolation::failed_default(&tier, strict.is_some()) {
@@ -190,13 +227,16 @@ pub fn run(args: &RunArgs) -> Result<Code> {
         agent.command().args(*args);
     }
     agent.command().args(rest);
-    let allowed = env::Allowed::new(platform::BASE_ENV, agent_host, &policy, &args.envs);
+    let asked_env = &args.environment;
+    let allowed = env::Allowed::new(platform::BASE_ENV, agent_host, &policy, &asked_env.envs);
+    let env_mode = env::Mode::choose(policy.run_env(), strict.as_deref(), asked_env.scrub_env);
     let release_age = package_release_age(&policy, ctx.project.as_deref());
     agent.command().envs(release_age.vars);
     // The proxy reads a brokered secret from this process's environment; the
-    // agent gets only the placeholder, never the variable that holds the value.
-    for name in env_secrets(&policy) {
-        agent.command().env_remove(name);
+    // agent gets only the placeholder in that variable, never the value.
+    let brokered = env::brokered(&policy);
+    for (name, placeholder) in &brokered {
+        agent.command().env(name, placeholder);
     }
     // The proxy serves this session alone (ADR-027): each request must carry
     // the credential in the proxy URL, and the run's id ties the agent's
@@ -214,17 +254,20 @@ pub fn run(args: &RunArgs) -> Result<Code> {
     if agent.project_top_open() {
         isolation::record_project_top(&home, &run_session, &ctx.cwd)?;
     }
+    let strict_score = policy.sandbox_strict();
     let mut record = boundary::plan(boundary::Plan {
         asked: Asked::of(args),
         tier: &tier,
-        port_only: agent
-            .warning()
-            .map(|warning| platform::no_network_namespace().unwrap_or_else(|| warning.to_owned())),
+        port_only: boundary::port_only(agent.warning()),
         kernel: landlock.as_ref(),
         token: tool_shell::token(agent_host, tool_shell.is_some()),
         port: Some(port),
         project_top_open: agent.project_top_open(),
+        agent_account: agent.agent_account(),
+        vm: agent.vm_boundary(),
     });
+    boundary::refuse_lookups(strict.as_deref(), &record)?;
+    boundary::refuse_incomplete(strict_score, &record)?;
     let cwd = ctx.cwd.clone();
     // Outside the sandbox, before the agent starts (ADR-085).
     let snapshots = RunSnapshots::start(&home, &ctx, args.no_snapshot, &run_session);
@@ -235,7 +278,7 @@ pub fn run(args: &RunArgs) -> Result<Code> {
     let exit = Exit::open(&home, policy, ctx, Some(credential), &write_roots)?
         .with_guard(guard)
         .with_tls(terminating.map(|t| t.tls));
-    notice(
+    notice::notice(
         &program,
         port,
         exit.session(),
@@ -262,10 +305,8 @@ pub fn run(args: &RunArgs) -> Result<Code> {
         agent.command().env(var, url.as_str());
     }
     agent.command().env(RUN_SESSION_ENV, &run_session);
-    agent
-        .command()
-        .env(guard_relay::SOCKET_ENV, listener_addr.to_string())
-        .env(guard_relay::TOKEN_ENV, guard_token.as_str());
+    let socket = listener_addr.to_string();
+    guard_relay::give(agent.command(), agent_host, (&socket, &guard_token));
     if let Some(wrapper) = &tool_shell {
         wrapper.apply(agent.command());
     }
@@ -274,6 +315,7 @@ pub fn run(args: &RunArgs) -> Result<Code> {
         .env_remove("NO_PROXY")
         .env_remove("no_proxy");
     agent.command().envs(git);
+    helpers.apply(agent.command());
     if let Some(temp) = &run_temp {
         agent.command().env(temp::TMPDIR, temp.path());
     }
@@ -282,29 +324,11 @@ pub fn run(args: &RunArgs) -> Result<Code> {
         agent.command().env(var, path);
     }
     // After every setting above: what the run set or removed is its own.
-    let set_by_run: Vec<OsString> = agent
-        .command()
-        .get_envs()
-        .map(|(name, _)| name.to_owned())
-        .collect();
-    let withheld = env::withheld(
-        std::env::vars_os().map(|(name, _)| name),
-        &allowed,
-        &|name| set_by_run.iter().any(|set| set == name),
-    );
-    if strict.is_some() {
-        for name in &withheld {
-            agent.command().env_remove(name);
-        }
-    }
-    if let Some(line) = env::notice(&withheld, strict.is_some()) {
-        eprintln!("{line}");
-    }
-    if args.verbose
-        && let Some(line) = env::list(&withheld, strict.is_some())
-    {
-        eprintln!("{line}");
-    }
+    record.environment = Some(env::apply(
+        agent.command(),
+        (&allowed, &env_mode, &brokered),
+        args.verbose,
+    ));
     // Ctrl-C at the terminal reaches the agent and OpenMoat alike. The agent decides
     // what it means; OpenMoat keeps running, or the proxy would die under the agent.
     signal_hook::flag::register(
@@ -313,7 +337,10 @@ pub fn run(args: &RunArgs) -> Result<Code> {
     )
     .context("keeping OpenMoat running on Ctrl-C")?;
     let status = agent
-        .status(|check| boundary::launched(&home, (&run_session, &cwd), &mut record, check))
+        .status(|check| {
+            let record = (&mut record, strict_score);
+            boundary::launched(&home, (&run_session, &cwd), record, check)
+        })
         .with_context(|| format!("starting {}", program.display()))?;
     snapshots.finish();
     Ok(if status.success() {
@@ -328,6 +355,12 @@ pub fn run(args: &RunArgs) -> Result<Code> {
 /// the Landlock rules and seccomp filter, and start the agent.
 pub fn inside(args: &IsolatedArgs) -> Result<Code> {
     platform::inside(args)
+}
+
+/// `openmoat vm-init` in a Linux guest of macOS's Isolated tier (ADR-146).
+#[cfg(target_os = "linux")]
+pub fn guest_init() -> Result<Code> {
+    linux::guest::init()
 }
 
 /// When this process was started as a run's tool-shell wrapper (ADR-075), the
@@ -388,16 +421,42 @@ fn package_release_age(policy: &Policy, project: Option<&str>) -> release_age::R
     )
 }
 
-/// The environment variables the policy's brokered secrets are read from.
-fn env_secrets(policy: &Policy) -> Vec<String> {
-    policy
-        .secrets
+/// What `--print-boundary` says of the environment (ADR-105): what a run
+/// started now in the project `project` would pass on. The names a run sets
+/// itself are never withheld; those are counted here as a run sets them (the
+/// proxy, the hook relay, the temp directory, git's and the package
+/// managers'), except the CA files' variables, set only with a terminating
+/// proxy, and the tool-shell wrapper's, which no shell has already.
+fn planned_environment(
+    policy: &Policy,
+    host: Option<openmoat_hosts::Host>,
+    args: &RunArgs,
+    (strict, project): (Option<&str>, Option<&str>),
+) -> Result<openmoat_core::boundary::RunEnvironment> {
+    let mode = env::Mode::choose(policy.run_env(), strict, args.environment.scrub_env);
+    let allowed = env::Allowed::new(platform::BASE_ENV, host, policy, &args.environment.envs);
+    let brokered = env::brokered(policy);
+    let git = git_env::add(&|var| std::env::var(var).ok())?;
+    let own: Vec<String> = PROXY_VARS
         .iter()
-        .filter_map(|s| match &s.source {
-            SecretSource::Env(name) => Some(name.clone()),
-            _ => None,
-        })
-        .collect()
+        .chain(&["NO_PROXY", "no_proxy", temp::TMPDIR, RUN_SESSION_ENV])
+        .map(|name| (*name).to_owned())
+        .chain(guard_relay::names_for(host, guard_relay::SOCKET_ENV))
+        .chain(guard_relay::names_for(host, guard_relay::TOKEN_ENV))
+        .chain(git.into_iter().map(|(name, _)| name))
+        .chain(
+            package_release_age(policy, project)
+                .vars
+                .into_iter()
+                .map(|(name, _)| name.to_owned()),
+        )
+        .chain(brokered.iter().map(|(name, _)| name.clone()))
+        .collect();
+    let inherited = || std::env::vars_os().map(|(name, _)| name);
+    let withheld = env::withheld(inherited(), &allowed, &|name| {
+        own.iter().any(|set| env::same_name(name, OsStr::new(set)))
+    });
+    Ok(env::record(&mode, inherited(), &withheld, &brokered))
 }
 
 /// The executable `name` starts, symlinks resolved. A bare name is looked up
@@ -427,10 +486,33 @@ pub fn unavailable() -> Option<String> {
     platform::unavailable()
 }
 
+/// Whether `openmoat mcp wrap` starts servers under `openmoat run` when
+/// neither `--sandbox` nor `--no-sandbox` is given: where it can sandbox and
+/// its tier suits servers (not Windows' preview tier, ADR-115).
+pub fn mcp_sandbox_default() -> bool {
+    platform::unavailable().is_none() && platform::MCP_SANDBOX_BY_DEFAULT
+}
+
+/// Why `openmoat mcp wrap` leaves servers out of `openmoat run` by default
+/// where a sandbox exists, if it does.
+pub fn mcp_sandbox_off() -> Option<String> {
+    (!platform::MCP_SANDBOX_BY_DEFAULT && platform::unavailable().is_none()).then(|| {
+        "the Windows tier of `openmoat run` is a preview that holds writes only and starts no \
+         batch file such as `npx`; `openmoat mcp wrap --sandbox` asks for it"
+            .to_owned()
+    })
+}
+
 /// Why `moat run` here would restrict the agent's network by port only, if it
 /// would (Linux without a usable bubblewrap), for `moat doctor`.
 pub fn port_only_network() -> Option<String> {
     platform::port_only_network()
+}
+
+/// Why `moat run --listen PORT` is refused on this system whatever the tier,
+/// if it is (macOS, Windows; ADR-108 §7), for `status`'s run command.
+pub fn listen_refused_here(port: u16) -> Option<String> {
+    platform::listen_refused_here(port)
 }
 
 /// The kernel's Landlock ABI on Linux, for `doctor` and `sandbox show`
@@ -445,6 +527,14 @@ pub fn bubblewrap() -> Option<bool> {
     platform::bubblewrap()
 }
 
+/// On Linux with the system's bubblewrap installed, whether it creates a user
+/// namespace here (`Err` holds why not), for the agents' own sandboxes in
+/// `moat doctor` and `moat status`; `None` without bubblewrap or off Linux.
+/// The probe `moat run` makes to choose its tier, run once per process.
+pub fn bubblewrap_userns() -> Option<std::result::Result<(), String>> {
+    platform::bubblewrap_userns()
+}
+
 /// On Linux without a network namespace, which paths the policy denies in the
 /// project of `ctx` `moat run` would leave open to commands, for `moat doctor`
 /// (ADR-090); `None` elsewhere.
@@ -454,32 +544,45 @@ pub fn project_open(policy: &Policy, ctx: &openmoat_core::EvalContext) -> Option
 
 /// What `openmoat run` would withhold here under the allowlist (ADR-077), for
 /// `openmoat doctor`: names only, given what `policy` adds and with `hosts`'
-/// own names kept.
+/// own names kept. A brokered secret's variable is not counted: the run puts
+/// its placeholder there.
 pub fn withheld_names(policy: &Policy, hosts: &[openmoat_hosts::Host]) -> Vec<OsString> {
     let mut allowed = env::Allowed::new(platform::BASE_ENV, None, policy, &[]);
     for host in hosts {
         allowed.add_host(*host);
     }
-    env::withheld(std::env::vars_os().map(|(name, _)| name), &allowed, &|_| {
-        false
-    })
+    let brokered = env::brokered(policy);
+    env::withheld(
+        std::env::vars_os().map(|(name, _)| name),
+        &allowed,
+        &|name| brokered.iter().any(|(set, _)| name == set.as_str()),
+    )
 }
 
-/// `openmoat doctor`'s row for [`withheld_names`].
-pub fn withheld_line(names: &[OsString], strict: bool) -> String {
-    env::doctor_line(names, strict)
+/// `openmoat doctor`'s row for [`withheld_names`]: whether a run here scrubs
+/// the environment comes from `policy` and from the policy that requires the
+/// full boundary (`strict`), if one does (ADR-105).
+pub fn withheld_line(names: &[OsString], policy: &Policy, strict: Option<&str>) -> String {
+    env::doctor_line(
+        names,
+        env::Mode::choose(policy.run_env(), strict, false).scrubbed,
+    )
 }
 
 /// What this system lacks for the run's full boundary (ADR-077): no sandbox at
 /// all, or on Linux the Isolated tier (ADR-080) or a network of the agent's
-/// own; `None` when it has all of it.
-pub fn full_boundary_gap() -> Option<String> {
+/// own, which on Windows the agent account's network filters of the state
+/// directory `state` hold (ADR-129) but for the name lookups nothing holds
+/// there yet (ADR-135); `None` when it has all of it.
+pub fn full_boundary_gap(state: &Path) -> Option<String> {
+    let filtered = platform::agent_account(state) == crate::agent_account::RunAs::Filtered;
     platform::unavailable()
         .or_else(|| match platform::isolation() {
             Offered::Unavailable(why) => Some(format!("the Isolated tier cannot start: {why}")),
             Offered::Not | Offered::Available => None,
         })
-        .or_else(platform::no_network_namespace)
+        .or_else(|| (!filtered).then(platform::no_network_namespace).flatten())
+        .or_else(|| platform::LOOKUPS_GAP.map(str::to_owned))
 }
 
 /// `openmoat doctor`'s row for the tier a plain `openmoat run` starts here,
@@ -508,99 +611,5 @@ fn refuse_port_only(netns: Netns, strict: Option<&str>, port_only: Option<&str>)
     }
 }
 
-/// What the user must know before the agent starts, on standard error.
-fn notice(
-    program: &Path,
-    port: u16,
-    session: &str,
-    agent: &platform::Confined,
-    (tier, landlock, verbose): (&Tier, Option<&Kernel>, bool),
-) -> Result<()> {
-    let report: &Report = agent.report();
-    let mut err = std::io::stderr().lock();
-    let sees = if tier.isolated() {
-        "; it sees only the project, the read roots and --write paths"
-    } else {
-        ""
-    };
-    // The tests find the port after "proxy on 127.0.0.1:" in either line.
-    let network = if agent.warning().is_some() {
-        format!("network only to port {port} on any host, OpenMoat's proxy")
-    } else {
-        "network only through OpenMoat's proxy".to_owned()
-    };
-    writeln!(
-        err,
-        "moat run: {} in a sandbox made from the policy{sees}, {network} on 127.0.0.1:{port} \
-         (audit session {session})",
-        program.display()
-    )?;
-    if let Some(warning) = agent.warning() {
-        writeln!(err, "{warning}")?;
-    }
-    if let Some(fallback) = isolation::notice(tier) {
-        writeln!(err, "{fallback}")?;
-    }
-    if let Some(open) = agent.project_notice() {
-        writeln!(err, "{open}")?;
-    }
-    let off = crate::sandbox::install::own_sandbox_off();
-    if verbose {
-        writeln!(
-            err,
-            "  proxy: 127.0.0.1:{port}\n  \
-             turn the agent's own sandbox off{off}: sandboxes \
-             do not nest, so the agent's cannot start in here. This one holds the agent and \
-             every command it starts together, so it is less precise per command than the \
-             agent's own sandbox."
-        )?;
-        write_report(&mut err, report)?;
-        if let Some(kernel) = landlock {
-            writeln!(err, "  {}", abi::summary(kernel))?;
-            for line in abi::lines(kernel) {
-                writeln!(err, "    {line}")?;
-            }
-        }
-    } else {
-        writeln!(
-            err,
-            "moat run: turn the agent's own sandbox off{off}; \
-             sandbox ready ({} stricter, {} wider; --verbose for details)",
-            report.losses.len(),
-            report.allowances.len()
-        )?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
-mod tests {
-    use super::{Netns, refuse_port_only};
-
-    #[test]
-    fn require_refuses_a_port_only_network() {
-        let why = "moat run: the network is restricted by port only";
-        let refused = refuse_port_only(Netns::Require, None, Some(why)).unwrap_err();
-        assert!(format!("{refused:#}").contains("--netns=require"));
-        assert!(format!("{refused:#}").contains(why));
-        assert!(refuse_port_only(Netns::Require, None, None).is_ok());
-        assert!(
-            refuse_port_only(Netns::Auto, None, Some(why)).is_ok(),
-            "the default"
-        );
-        assert!(refuse_port_only(Netns::Auto, None, None).is_ok());
-    }
-
-    #[test]
-    fn a_policy_that_requires_the_boundary_refuses_whatever_the_flag_says() {
-        let why = "moat run: the network is restricted by port only";
-        for netns in [Netns::Auto, Netns::Require] {
-            let refused = refuse_port_only(netns, Some("your policy"), Some(why)).unwrap_err();
-            let shown = format!("{refused:#}");
-            assert!(shown.contains("your policy"), "{shown}");
-            assert!(shown.contains("require.run: full-boundary"), "{shown}");
-            assert!(shown.contains(why), "{shown}");
-            assert!(refuse_port_only(netns, Some("your policy"), None).is_ok());
-        }
-    }
-}
+mod tests;

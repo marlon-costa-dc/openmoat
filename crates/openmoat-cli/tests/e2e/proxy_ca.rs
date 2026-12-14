@@ -236,7 +236,7 @@ fn a_request_rule_the_proxy_holds_needs_a_ca_for_its_host() {
         "the default policy's gist rules are hook-only"
     );
     fs::write(&path, held).unwrap();
-    let out = sb.moat_as_person(&["doctor", "--accept"]);
+    let out = sb.accept_policy();
     assert_eq!(out.status.code(), Some(OK), "{}", text(&out));
 
     let out = run_echo(&sb);

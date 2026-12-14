@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use anyhow::{Context as _, Result, bail};
 use openmoat_audit::{Event, EventId, Store};
-use openmoat_core::rule_id::PROXY_CREDENTIAL;
+use openmoat_core::rule_id::{PROXY_CREDENTIAL, SESSION_END};
 use openmoat_core::{CompiledPolicy, EvalContext, Policy, Taint, Verdict};
 use openmoat_hosts::Host;
 use openmoat_proxy::TaintLookup;
@@ -50,6 +50,21 @@ struct Followed {
     upto: EventId,
     taint: SessionTaint,
     used: Instant,
+    /// Whether the session's newest row of the two is a session end
+    /// ([`SESSION_END`]) rather than a credential issue
+    /// ([`PROXY_CREDENTIAL`]): every credential it holds was issued before
+    /// it ended (ADR-150).
+    ended: bool,
+}
+
+/// Whether `event` is the row the session-start hook recorded an issue with.
+fn is_issue(event: &Event) -> bool {
+    event.verdict == Verdict::Allow && event.rules.iter().any(|r| r == PROXY_CREDENTIAL)
+}
+
+/// Whether `event` is the row the session-end hook recorded.
+fn is_end(event: &Event) -> bool {
+    event.rules.iter().any(|r| r == SESSION_END)
 }
 
 impl IssuedTaint {
@@ -62,6 +77,11 @@ impl IssuedTaint {
     }
 
     fn fold(&self, session: &str) -> Result<Taint> {
+        self.fold_with_end(session).map(|(taint, _)| taint)
+    }
+
+    /// The session's taint, and whether it ended after its newest issue.
+    fn fold_with_end(&self, session: &str) -> Result<(Taint, bool)> {
         // A fold interrupted by a panic is only behind; the next lookup folds on.
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *state;
@@ -90,6 +110,13 @@ impl IssuedTaint {
         };
         followed.used = Instant::now();
         let events = store.session_after(session, followed.upto)?;
+        for event in &events {
+            if is_issue(event) {
+                followed.ended = false;
+            } else if is_end(event) {
+                followed.ended = true;
+            }
+        }
         if let Some(last) = events.last() {
             let compiled = CompiledPolicy::compile(&followed.policy, &followed.ctx)?;
             let cwd = followed.ctx.cwd.clone();
@@ -103,16 +130,13 @@ impl IssuedTaint {
             )?;
             followed.upto = last.id;
         }
-        Ok(followed.taint.taint.clone())
+        Ok((followed.taint.taint.clone(), followed.ended))
     }
 
     /// A new session to follow, from its first events: the row its credential
     /// was issued with names its host and directory.
     fn follow(&self, session: &str, events: &[Event]) -> Result<Followed> {
-        let Some(issued) = events
-            .iter()
-            .find(|e| e.verdict == Verdict::Allow && e.rules.iter().any(|r| r == PROXY_CREDENTIAL))
-        else {
+        let Some(issued) = events.iter().find(|e| is_issue(e)) else {
             bail!("no proxy credential was issued to session {session}");
         };
         let host: Host = issued
@@ -132,6 +156,7 @@ impl IssuedTaint {
             upto: EventId(0),
             taint: SessionTaint::default(),
             used: Instant::now(),
+            ended: false,
         })
     }
 }
@@ -149,6 +174,13 @@ impl TaintLookup for IssuedTaint {
         }
         let id = state.store.as_ref()?.latest_id().ok()?;
         Some(id.map_or(0, |id| id.0))
+    }
+
+    /// Read from the same fold: a session-end row after the newest issue row.
+    /// A history that cannot be read says `false` here; the taint lookup that
+    /// follows refuses the request for it.
+    fn ended(&self, session: &str) -> bool {
+        self.fold_with_end(session).is_ok_and(|(_, ended)| ended)
     }
 }
 

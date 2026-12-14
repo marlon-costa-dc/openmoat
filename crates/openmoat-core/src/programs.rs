@@ -12,7 +12,6 @@ use std::collections::BTreeMap;
 use crate::action::Action;
 use crate::engine::EvalContext;
 use crate::packages::Ecosystem;
-use crate::paths;
 use crate::rule_id::EXECUTABLES as RULE;
 use crate::shell::{self, ShellContext};
 use crate::verdict::{Decision, Verdict};
@@ -184,9 +183,14 @@ pub(crate) fn decisions(
     if policy_pins.values().all(Vec::is_empty) && !resolver.has_pins() {
         return Vec::new();
     }
-    let commands = match action.shown() {
-        Action::Shell { command } => std::slice::from_ref(command),
-        Action::McpTool { commands, .. } | Action::UnknownTool { commands, .. } => commands,
+    let (commands, powershell): (&[String], bool) = match action.shown() {
+        Action::Shell { command } => (std::slice::from_ref(command), false),
+        Action::ForeignShell { shell, command } if shell::powershell::is_powershell(shell) => {
+            (std::slice::from_ref(command), true)
+        }
+        Action::McpTool { commands, .. } | Action::UnknownTool { commands, .. } => {
+            (commands, false)
+        }
         _ => return Vec::new(),
     };
     let cwd = [Some(ctx.cwd.clone())];
@@ -196,18 +200,12 @@ pub(crate) fn decisions(
     };
     let mut decisions = Vec::new();
     for command in commands {
-        for invocation in shell::programs::in_command(command, &shell) {
-            if invocation.unresolved {
-                decisions.push(Decision::single(
-                    Verdict::Review,
-                    crate::rule_id::UNPARSEABLE,
-                    format!(
-                        "cannot resolve dynamically expanded program `{}`",
-                        invocation.word
-                    ),
-                ));
-                continue;
-            }
+        let invocations = if powershell {
+            shell::programs::in_powershell(command, &shell)
+        } else {
+            shell::programs::in_command(command, &shell)
+        };
+        for invocation in invocations {
             for cwd in &invocation.dirs {
                 if let Some(decision) = in_directory(
                     &invocation.word,
@@ -225,8 +223,12 @@ pub(crate) fn decisions(
     decisions
 }
 
-/// Only an explicit path inside this possible cwd's project may skip a pin.
-/// An unknown cwd must never turn a relative program into a project exemption.
+/// The directories a project vendors its own programs into, relative to any
+/// directory below its root.
+const VENDORED_BIN_DIRS: [&str; 2] = [".venv/bin", "node_modules/.bin"];
+
+/// Only an explicit vendored path inside this possible cwd's project may skip
+/// a pin. An unknown cwd cannot turn a relative program into an exemption.
 fn in_directory(
     written: &str,
     cwd: Option<&str>,
@@ -242,26 +244,74 @@ fn in_directory(
     if !written.contains(['/', '\\']) {
         return check(written, policy_pins, resolver);
     }
-    let Some(program) = paths::resolve(written, &ctx.home, None, cwd) else {
+    let Some(program) = crate::paths::resolve(written, &ctx.home, ctx.project.as_deref(), cwd)
+    else {
         return Some(Decision::single(
             Verdict::Review,
             crate::rule_id::UNPARSEABLE,
             format!("cannot resolve program `{written}` in an unknown working directory"),
         ));
     };
-    let under = |root: &str| {
-        let pattern = format!("{}/**", globset::escape(root.trim_end_matches('/')));
-        crate::pattern::GlobPattern::compile(&pattern, ctx.case_insensitive_paths)
+    // A copy of a pinned program planted elsewhere in the project (`./git`)
+    // still meets the pin, as do a bare name and a path outside the root.
+    let vendored = |root: &str| {
+        let root = globset::escape(root.trim_end_matches('/'));
+        VENDORED_BIN_DIRS.iter().any(|bin| {
+            crate::pattern::GlobPattern::compile(
+                &format!("{root}/**/{bin}/*"),
+                ctx.case_insensitive_paths,
+            )
             .is_ok_and(|pattern| pattern.is_match(&program))
+        })
     };
     if cwd
         .and_then(|dir| projects.root_of(dir))
         .as_deref()
-        .is_some_and(under)
+        .is_some_and(vendored)
     {
         return None;
     }
     check(&program, policy_pins, resolver)
+}
+
+/// Review every program word the shell decides at run time.
+///
+/// Why: `$CMD status` or `$(printf git) status` runs a program the line does
+/// not name, so no pin can be checked against it; passing it as an unpinned
+/// literal would let any pinned program hide behind an expansion. With no
+/// executable pin to protect there is nothing to hide, so no decision.
+pub(crate) fn unresolved(
+    action: &Action,
+    ctx: &EvalContext,
+    policy_pins: &BTreeMap<String, Vec<String>>,
+    resolver: &dyn ProgramResolver,
+) -> Vec<Decision> {
+    if policy_pins.values().all(Vec::is_empty) && !resolver.has_pins() {
+        return Vec::new();
+    }
+    let commands: &[String] = match action.shown() {
+        Action::Shell { command } => std::slice::from_ref(command),
+        Action::McpTool { commands, .. } | Action::UnknownTool { commands, .. } => commands,
+        _ => &[],
+    };
+    let cwd = [Some(ctx.cwd.clone())];
+    let shell = ShellContext {
+        home: &ctx.home,
+        cwd: &cwd,
+    };
+    commands
+        .iter()
+        .flat_map(|command| crate::shell::programs::unresolved_in(command, &shell))
+        .map(|word| {
+            Decision::single(
+                Verdict::Review,
+                crate::rule_id::UNPARSEABLE,
+                format!(
+                    "the shell decides the program `{word}` at run time: no pin can be checked"
+                ),
+            )
+        })
+        .collect()
 }
 
 fn basename(program: &str) -> &str {

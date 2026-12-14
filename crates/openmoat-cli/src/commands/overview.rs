@@ -34,7 +34,8 @@ pub fn run() -> Result<Code> {
     let store = home.open_audit()?;
     println!("{}", health(&home, &store.since(today, None)?)?);
 
-    let drift = Lock::load(&lock_path)?.verify();
+    let lock = Lock::load(&lock_path)?;
+    let drift = lock.verify();
     if !drift.is_empty() {
         for d in &drift {
             println!("✗ lock  {d}");
@@ -43,22 +44,32 @@ pub fn run() -> Result<Code> {
             println!("A person must accept these at a terminal: `openmoat doctor --accept`.");
             return Ok(Code::Usage);
         }
-        if !matches!(
-            answer("Accept these changes? [y/N] ")?.as_str(),
-            "y" | "yes"
-        ) {
-            println!("Nothing changed; every call is denied until a person accepts.");
-            println!("Run `openmoat doctor` to look at the changes.");
+        // A changed policy is shown as a diff and asked about once, by the
+        // re-pin review `doctor --accept` runs (`repin_review.rs`); a question
+        // here first would ask twice and show nothing. Other files are named
+        // above and asked about here.
+        let policy_changed = lock.verify_one(&home.policy_path()).is_some();
+        if !policy_changed
+            && !matches!(
+                answer("Accept these changes? [y/N] ")?.as_str(),
+                "y" | "yes"
+            )
+        {
+            not_accepted();
             return Ok(Code::Usage);
         }
         let code = super::doctor::run(&DoctorArgs {
             accept: true,
+            // A loosening is listed and refused; the person runs
+            // `openmoat doctor --accept --accept-widening` for it.
+            accept_widening: false,
             verbose: false,
             format: crate::cli::Format::Text,
             bundle: None,
             bundle_events: 20,
         })?;
         if !Lock::load(&lock_path)?.verify().is_empty() {
+            not_accepted();
             return Ok(code);
         }
     }
@@ -119,6 +130,8 @@ fn offer_upgrade(update: &str, person: bool) -> Result<Option<Code>> {
         diff: false,
         yes: false,
         undo: false,
+        // A widening is shown and refused; the person reruns with the flag.
+        accept_widening: false,
     })
     .map(Some)
 }
@@ -185,6 +198,13 @@ fn pending_review(
         .in_force(now)
         .covers(&action);
     Ok((!granted && !permanent).then_some((event, host, action)))
+}
+
+/// What the person reads when drift stays: nothing is let through until
+/// someone accepts it.
+fn not_accepted() {
+    println!("Nothing changed; every call is denied until a person accepts.");
+    println!("Run `openmoat doctor` to look at the changes.");
 }
 
 /// Ask a question and read one line; end of input reads as an empty answer.

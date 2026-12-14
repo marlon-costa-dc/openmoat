@@ -172,3 +172,243 @@ process grown by more than 32 MiB after its first window. It runs weekly on
 `ubuntu-latest` and `macos-15` (not a required check). Only that job can show the numbers;
 nothing of it ran on the development machine, whose `openmoat init` refuses to run under an
 agent.
+
+## Amendment 2026-11-26: fewer globs built per guard process
+
+`openmoat bench` on 0.28's `main` (f2c45a0c) put the guard's own time in loading the policy
+(`context`, p50 13.7 ms), compiling and deciding (`compile`, 49.3 ms) and the session checks
+(`taint`, 23.2 ms). A sampling profile of one process's work on the default policy (105 KB)
+showed most of it in globset, building globs nobody needed:
+
+- **Loading.** Three quarters of `Policy::parse` was the lint building every pattern's glob
+  (globset's parse and its regex text) to learn that it parses; the engine then builds them
+  again for its context. Deserializing was the other quarter.
+- **The first decision.** Nine tenths of a first `decide` was building regexes. A glob's
+  literal start already refused most paths, but over 150 default patterns begin with `**/` and
+  most shell programs are written `{gh,*/gh}`, whose start is empty: a write in the project
+  built a regex for every one of them, a `git status` one for every program glob.
+
+Two changes, neither changing a decision, an error, or what the guard trusts:
+
+1. The lint builds a glob only when it may fail to parse. globset's parser fails only on a
+   class, an alternation or an escape (`[`, `{`, `}`, `\`); a test parses every string up to
+   five characters long over the other glob characters, and a text the policy repeats is
+   built once per lint. The error for the first pattern that does not compile is the one
+   compiling gives.
+2. Before building a glob's regex, a candidate is checked against the glob's literal end
+   (`**/.env` needs `.env` at the end, `{gh,*/gh}` needs `gh`, `dir/**` needs `dir`'s end
+   inside), as the literal start already was. A candidate with a non-ASCII character or a
+   backslash goes to the regex; a test checks every default-policy glob, spelled for a
+   context in both case modes, and every shell word, against its regex on its own matches,
+   near misses and their case-flipped forms.
+
+In-process, per fresh round on the default policy (40 rounds of 7 actions, this development
+Mac, under load; p50 / p95 in ms):
+
+| Step | Before | Lint (1) | Lint and tail (1, 2) |
+|---|---|---|---|
+| `Policy::parse` | 13.2 / 23.3 | 6.2 / 10.9 | 6.5 / 10.4 |
+| `CompiledPolicy::compile` | 13.2 / 24.5 | 12.6 / 20.9 | 12.9 / 20.0 |
+| first `decide`, write in the project | 19.6 / 39.8 | 17.7 / 30.9 | 0.27 / 0.43 |
+| first `decide`, `git status` | 6.0 / 9.9 | 5.4 / 8.1 | 0.58 / 0.96 |
+| first `decide`, read in the project | 2.2 / 5.8 | 1.6 / 3.3 | 0.42 / 0.71 |
+| fold of one earlier call and the session checks | 0.85 / 1.78 | 0.84 / 1.54 | 0.25 / 0.43 |
+| parse, compile and first decide | 36.6 / 66.3 | 26.8 / 47.1 | 20.2 / 29.3 |
+
+What was measured and left alone:
+
+- **Compiling** is now the larger part (globset building each spelled glob's regex text,
+  most of it). Deferring that build to first use would need an infallible constructor,
+  which globset does not have, so a deferred build would add an error branch inside the
+  matcher with no safe answer for an allow list. Sharing each repeated shell word's glob
+  across a compile (559 globbed words, 309 texts) measured within the run-to-run spread
+  and was not kept.
+- **Deserializing** the YAML is about a quarter of loading. The parser stays (ADR-024).
+- **The audit log** (measured on a fresh log in a temporary directory): `open_read_only`
+  1.3 ms p50 (one `user_version` read), the first session lookup 0.47 ms (SQLite reading the
+  schema), the next 0.04 ms; the session fold's digest of the effective policy (JSON and
+  SHA-256) 0.35 ms. Each is done once per process and none repeats work.
+- **Classifying a call again** in each session check (`with_injected`, `with_taint`,
+  `with_staging`, `with_trifecta`, the provenance step) costs tens of microseconds each once
+  the globs are built.
+
+## Amendment 2026-11-26 (second): the session checks' redaction and globs built once
+
+`openmoat bench` on `main` (650860fa) put the guard's own time, by the phases of ADR-130,
+in `compile` (p50 42.8 ms), `taint` (22.7 ms) and `lock` (13.5 ms) of a 94 ms call. These
+two changes are to the first two; neither changes a decision, an error or what is recorded.
+
+### `taint`: the first lookup built every redaction pattern
+
+The suspicion was the audit log: lookups that scan or decode more rows as the log grows.
+A scratch harness filled a real audit store (through `openmoat guard` in a throwaway home,
+then copies of its rows) to 1,000, 10,000 and 50,000 rows in other sessions, and 5,000 in
+the call's own, and timed each step of the phase. `EXPLAIN QUERY PLAN` of every query on
+the guard's path is an index search: the session page (`events_session`), the fold cache
+and its other digests (the `session_folds` key, ≤ 16 rows sorted), the fingerprints,
+provenance, the files a session wrote and the MCP pieces (each table's own index), the
+newest id (the row id). The log's size was not the cause:
+
+| Rows in the log (in the call's session) | `taint` before | `taint` after |
+|---|---|---|
+| 88 (8) | 21.6 / 28.9 | 7.9 / 14.7 |
+| 1,088 (8) | 22.7 / 34.7 | 8.0 / 13.9 |
+| 10,088 (8) | 25.8 / 32.2 | 7.6 / 13.1 |
+| 50,088 (8) | 22.0 / 28.7 | 8.8 / 18.9 |
+| 55,088 (5,008) | 26.0 / 36.6 | 7.9 / 14.8 |
+
+(p50 / p95 in ms of the guard's own `taint` phase over 40 calls, builds of both commits
+with the same optimisation and no link-time optimisation, this development Mac under
+load. The session's fold reads on from its cached row, so its own size does not show.)
+
+Timing inside the phase put 14.9 ms of its 23.6 ms p50 in the first step,
+`taint::injected::checked`, whose only work for a session without fingerprints is one
+index probe. Its cost was the probe's arguments: every lookup by session passes the id
+through `KnownSecrets::redact`, as `Store::record` stored it, and the first redaction of a
+process compiled all 38 of the redaction's regexes (12.4 ms in a fresh process; the
+`(?i)`, Unicode `\b` and `\s` patterns 0.3 to 1.5 ms each). Every later step and the
+`record` phase then found them built.
+
+**Change.** Each pattern names texts one of which every match holds (`Rule::needs`: the
+credential words, the program names, `bearer`, `://`, the token prefixes), and is built the
+first time a text holds one of them in some letter case (`redact/gate.rs`). A text that
+holds none could not match and keeps what it is. A text with a non-ASCII character goes to
+every pattern, since case folding equates `ſ` with `s` and the Kelvin sign with `k`. A
+session id, a path or `git status` now builds none; a text that names a credential word
+builds the patterns that need it, once per process. The needles are proved, not trusted:
+a test reads each pattern as `regex` parses it (`regex-syntax`, a test-only dependency
+already in the build) and derives texts every match must hold (a literal or a one-letter
+class, runs of them in a concatenation, every branch of an alternation, a repetition of at
+least one); each must hold one of the rule's needles. A second test runs every pattern
+ungated over a corpus of the texts each pattern masks, near misses and ordinary calls, each
+also upper-cased, lower-cased and with `s` and `k` replaced by their non-ASCII foldings,
+and gets what the gated redaction gives. One difference remains where the patterns do not
+compile, which a test rules out: before, every text was then replaced whole; now a text
+that needs a broken pattern is.
+
+### `compile`: the same globs built again
+
+A single parse, compile and decide of the default policy in a fresh process, spawned 40
+times, costs what the same round costs warm (p50 compile 15 and 14 ms), and a second
+compile inside one `openmoat guard` process costs what its first does (31 and 32 ms). So
+the first compile pays no one-time cost of a cold process: no table built once, no first
+use. What it pays is length: with a 9-character home the compile took 14 to 18 ms, with
+the 120-character home of a throwaway directory (as `openmoat bench`'s) 27 to 47 ms. A
+sampling profile put 69 % of `CompiledPolicy::compile` in globset's `GlobBuilder::build`,
+45 % in its regex text (an allocation per character of the glob, most of the profile's top
+frames being the allocator), and showed the same texts built again: the default policy's
+1,211 glob patterns spell 1,000 distinct texts, 415 of them `dir/**` with their `dir` built
+beside them, and the shell patterns build 559 word globs from 309 texts.
+
+**Change.** One compile keeps each glob it built by its text and options
+(`pattern/built.rs`): path globs per case mode, shell words apart. A pattern that names a
+text already built shares it, and its regex once a candidate needs it; a text that does not
+build is not kept, so each pattern that names it reports its own error where it always did.
+Each pattern's globs and errors are those of compiling it alone (`pattern/built.rs`'s test);
+the conformance, never-widen and obfuscation tests decide with the shared ones.
+
+Fresh process, 40 runs each in turn, default policy (p50 / p95 in ms):
+
+| Home directory | `compile` before | `compile` after | `openmoat guard`'s `compile` phase before | after |
+|---|---|---|---|---|
+| `/Users/me` | 22.7 / 28.6 | 17.2 / 21.3 | | |
+| 120 characters, a throwaway home | 38.4 / 48.2 | 30.8 / 39.1 | 31.5 / 36.0, 36.7 / 47.8 | 25.9 / 32.5, 27.8 / 35.6 |
+
+(The guard's columns are two rounds of 40 calls each, its own phase times.) Over the same
+rounds the guard's phases together went from 79 to 59 ms at the median.
+
+### Measured and left alone
+
+- **The rest of `compile`** is globset's work per character of each distinct glob. Matching
+  the literal home prefix outside globset would change the regex text the never-widen proof
+  reads (`widen/nfa.rs`); deferring the build stays out for the reason the first amendment
+  gives.
+- **The rest of `taint`**, about 8 ms: the fold of the calls since the cached row and its
+  digest of the effective policy (about 2 ms), the provenance lookup (0.2 ms) and, after the
+  session checks, the push check, the hook ledger's review and the decoy checks (about 5 ms
+  together, not split further).
+- **Dropping the compiled policy** took about a tenth of a warm round in the profile; it
+  happens after the decision.
+
+## Amendment 2026-11-28: the lock check without repeated work
+
+`openmoat bench` on release 0.30.0, on the user's Mac, put the lock check (`lock`, the
+`integrity::check` of AGENTS.md invariant 9) first among the guard's phases: p50 / p95
+9,681 / 13,553 µs of a 39 ms decision. The change below makes the check do each piece of
+its work once. It changes no decision, no drift and nothing the check trusts: every
+pinned file is still read and hashed on every call.
+
+### What the check does per call
+
+Measured in-process by a scratch test (not committed) in a home `openmoat init --yes`
+set up, with the state directory and the agents' directories moved to names this
+development sandbox lets a process create (`MOAT_HOME`, `CLAUDE_CONFIG_DIR`,
+`CODEX_HOME`, …). The sandbox refused Gemini CLI's `settings.json`, Antigravity CLI's
+directory under `.gemini` and goose's `.agents` plugin directory, so the home has 11 of
+the 14 agents: a lock of 24 files (20 present, 4 pinned as absent) and Codex's
+`config.toml` pinned by the part OpenMoat owns. Built with the test profile at
+`opt-level = 3`; 60 runs per step after one warm-up; this Mac had a load average near
+200 from other builds, so the times are several times the user's and only their
+proportions carry over. p50 in µs, from the quietest round of the code before the change:
+
+| Step | p50 | Notes |
+|---|---|---|
+| read `policy.lock` (13.6 KB) | 179 | |
+| parse it (JSON) | 82 | once per call; no MAC or signature (THREAT_MODEL §5) |
+| the keys of the 11 state files and 3 directories whose bytes are kept | 436 | one `canonicalize` each |
+| each entry's key checked against itself | 742 | one `canonicalize` per entry |
+| each entry read and compared (`check_one`), all 24 | 13,454 | below |
+| Claude Code's `settings.json`, 173 KB: parsed, `theme` removed, written back sorted, hashed, then hashed whole as well | 3,223 | the canonical form 3,062 |
+| `policy.yaml`, 105 KB, read and hashed | 1,685 | its bytes are the ones the guard decides by |
+| `hosts.json`, 86 KB | 934 | the same |
+| each of the 17 other files | 350 to 600 | the read about 190, two more `canonicalize` about 60 |
+| each of the 4 absent probes | 2 to 3 | one `lstat` |
+| Codex's `config.toml` (72 KB), parsed with `toml_edit` for its part | 2,255 | |
+| the binary's check (ADR-071), cache hit: two `canonicalize`, one `stat`, the cache read and parsed | about 340 | |
+| `split` with no drift | 0.1 | |
+| the whole `integrity::check` | 20,805 | |
+
+What repeated work:
+
+1. **Three keys per file.** The loop checked each entry's key against itself, then
+   `check_one` worked the key out twice more to look up the file's owner and pinned
+   form: two `canonicalize` calls per file that could only give the key already checked.
+2. **Two `lstat` per file.** `check_one` asked for the file's metadata to tell a missing
+   file, then `ReadOnce` asked again.
+3. **Every digest, then a comparison.** A file pinned in a canonical or pinned form was
+   hashed in that form and whole as well, though the pin is one of them: Claude Code's
+   173 KB file was hashed twice.
+4. **One `canonicalize` per kept path.** The 11 state files share one directory.
+
+### Change
+
+- `check_one` takes the entry's key, which the loop has just checked still names the
+  file, and looks the owner and form up under it.
+- The metadata read to tell a missing file is the one `ReadOnce` uses.
+- `ReadOnce::matches` computes the digests in the order the lock pins them (canonical or
+  pinned form first, whole file last) and stops at the first that matches. The set of
+  digests a file verifies against is unchanged (`a_file_matches_exactly_the_digests_it_has`).
+- The paths whose bytes are kept are keyed with each directory canonicalised once
+  (`keys_of`). This only names the kept bytes; each pinned file's own key is still
+  checked against the file system one by one (`keys_of_paths_are_their_own_keys`).
+- Hashing feeds the symlink prefix and the bytes to SHA-256 in turn instead of joining
+  them first.
+
+Six rounds of the scratch test, before and after in turn (p50 in ms of the per-file part,
+`Lock::verify_keeping`): 94.4 / 70.6, 114.1 / 70.4, 88.4 / 62.7, 43.0 / 30.4, 27.5 / 20.4,
+34.6 / 20.2; median 65.7 before, 46.6 after. In the same rounds Claude Code's file went
+from 5.5–11.3 ms to 2.8–4.3 ms. The user's figure is for `openmoat bench` on their
+Mac to give.
+
+### Measured and left alone
+
+- **Checking only the calling host's files.** Drift in any pinned file denies every call
+  (invariant 9); skipping another agent's files would change decisions.
+- **Parsing the two large files differently.** Their digests are defined by
+  `serde_json`'s and `toml_edit`'s readings; another parser can read a file differently.
+- **A digest cache for files outside the state directory**, keyed by length, times and
+  inode as ADR-071's is for the binary: it would save most of what is left, and it would
+  trust something the check does not trust today. ADR-133 proposes it with what it
+  trusts; it is not built. The state files the guard decides by are read whatever is
+  cached, since their bytes are what it decides by (`kept.rs`).
+- **The lock's own read and parse** (about 0.26 ms here) happen once per call.

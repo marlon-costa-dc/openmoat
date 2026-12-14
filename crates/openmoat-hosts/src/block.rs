@@ -100,7 +100,7 @@ fn next(decision: &Decision, notice: &Notice) -> String {
     let is_taint = decision
         .rules
         .iter()
-        .any(|r| r == openmoat_core::rule_id::SESSION_TAINT);
+        .any(|rule| rule == openmoat_core::rule_id::SESSION_TAINT);
     match (&notice.unasked, &notice.next, verdict) {
         (Some(why), _, _) if is_taint => format!(
             "{why}, so approve it in your terminal: run `openmoat`, or `openmoat allow --last` \

@@ -1,12 +1,21 @@
 //! Pattern matching helpers shared by all rule kinds (docs/POLICY.md §3).
 
-use globset::GlobBuilder;
+use std::sync::Arc;
 
+mod built;
+mod check;
+mod expands_to;
+mod inspect;
 mod lazy;
 mod literal;
 mod sequence;
+mod tail;
 mod word;
+pub(crate) use built::Built;
+pub(crate) use check::Checked;
+pub(crate) use lazy::Unbuilt;
 pub use literal::literal_shell_pattern;
+pub(crate) use word::BACKSLASH_BYTE;
 
 use crate::lexer;
 use crate::policy::PolicyError;
@@ -32,6 +41,12 @@ pub(crate) fn literal_folder(glob: &str) -> Option<&str> {
     let folder = &start[..=start.rfind('/')?];
     (crate::paths::is_absolute(folder) && folder.trim_end_matches('/').contains('/'))
         .then_some(folder)
+}
+
+/// The text every match of `glob` begins with: up to its first `*`, `?`, `[`,
+/// `{` or `\`, or its first non-ASCII character.
+pub(crate) fn literal_start_of(glob: &str) -> &str {
+    lazy::literal_start(glob)
 }
 
 /// A compiled pattern that may be an exclusion.
@@ -64,9 +79,11 @@ pub(crate) fn any_match<C: ?Sized, M: Matcher<C>>(patterns: &[M], candidate: &C)
 #[derive(Debug, Clone)]
 pub struct GlobPattern {
     source: String,
-    matcher: LazyGlob,
+    /// Shared with every other pattern of the same compile built from the
+    /// same text ([`Built`]).
+    matcher: Arc<LazyGlob>,
     /// Matcher for `dir` when the pattern is `dir/**`.
-    dir: Option<LazyGlob>,
+    dir: Option<Arc<LazyGlob>>,
     /// `!pattern` inside an allow list excludes matches (docs/POLICY.md §3).
     pub negated: bool,
 }
@@ -93,41 +110,61 @@ impl Matcher<[String]> for ShellPattern {
 
 impl GlobPattern {
     pub fn compile(raw: &str, case_insensitive: bool) -> Result<Self, PolicyError> {
+        Self::compile_in(raw, case_insensitive, &mut Built::default())
+    }
+
+    /// [`Self::compile`], taking a glob `built` already holds for the same
+    /// text and case mode instead of building it again.
+    pub(crate) fn compile_in(
+        raw: &str,
+        case_insensitive: bool,
+        built: &mut Built,
+    ) -> Result<Self, PolicyError> {
         let (negated, body) = split_negation(raw);
         if body.is_empty() {
             return Err(PolicyError::EmptyPattern);
         }
-        let build = |glob: &str| -> Result<LazyGlob, PolicyError> {
-            GlobBuilder::new(glob)
-                .literal_separator(true)
-                .case_insensitive(case_insensitive)
-                .build()
-                .map(|g| LazyGlob::new(g, case_insensitive))
-                .map_err(|e| PolicyError::BadGlob {
+        let options = lazy::Options {
+            literal_separator: true,
+            case_insensitive,
+            backslash_escape: None,
+        };
+        let mut glob_of = |glob: &str| -> Result<Arc<LazyGlob>, PolicyError> {
+            built.path(glob, case_insensitive, |defer| {
+                LazyGlob::build(glob, options, defer).map_err(|e| PolicyError::BadGlob {
                     pattern: raw.to_owned(),
                     error: e,
                 })
+            })
         };
         let dir = match body.strip_suffix("/**") {
-            Some(dir) if !dir.is_empty() => Some(build(dir)?),
+            Some(dir) if !dir.is_empty() => Some(glob_of(dir)?),
             _ => None,
         };
         Ok(Self {
             source: raw.to_owned(),
-            matcher: build(body)?,
+            matcher: glob_of(body)?,
             dir,
             negated,
         })
     }
 
     #[must_use]
-    pub fn source(&self) -> &str {
-        &self.source
-    }
-
-    #[must_use]
     pub fn is_match(&self, candidate: &str) -> bool {
         self.matcher.is_match(candidate) || self.dir.as_ref().is_some_and(|d| d.is_match(candidate))
+    }
+
+    /// The regular expressions a candidate is matched against, any of which
+    /// matching is a match: the glob's, and for `dir/**` also `dir`'s.
+    pub(crate) fn regexes(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.matcher.regex()).chain(self.dir.as_deref().map(LazyGlob::regex))
+    }
+
+    /// The pattern as it was compiled, `!` included: for a policy's pattern,
+    /// one of its spellings ([`crate::EvalContext::spellings`]).
+    #[must_use]
+    pub fn source(&self) -> &str {
+        &self.source
     }
 
     /// True when every candidate `other` matches is also matched by `self`.
@@ -165,6 +202,19 @@ enum Token {
     End,
 }
 
+/// One token of a shell pattern as the never-widen proof reads it
+/// ([`ShellPattern::proof_tokens`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProofToken<'a> {
+    /// A bare `*`: any number of words, none a list separator.
+    Any,
+    /// A word compared as a string.
+    Literal(&'a str),
+    /// A word matched by globset's regex, read with each `\` of the
+    /// candidate replaced by `\x01` (`word.rs`).
+    Regex(&'a str),
+}
+
 /// Shell rule: an ordered token sequence matched as a **prefix** of argv.
 ///
 /// Semantics (docs/POLICY.md §3.1):
@@ -188,6 +238,40 @@ pub struct ShellPattern {
 
 impl ShellPattern {
     pub fn compile(raw: &str) -> Result<Self, PolicyError> {
+        Self::compile_in(raw, &mut Built::default())
+    }
+
+    /// [`Self::compile`], taking each word's glob from `built` when the same
+    /// compile already built it.
+    pub(crate) fn compile_in(raw: &str, built: &mut Built) -> Result<Self, PolicyError> {
+        let (negated, words, anchored) = Self::words(raw)?;
+        let mut tokens = words
+            .iter()
+            .map(|w| {
+                if w == "*" {
+                    return Ok(Token::Any);
+                }
+                WordGlob::new_in(w, built)
+                    .map(|g| Token::One(g, w.clone()))
+                    .map_err(|e| PolicyError::BadGlob {
+                        pattern: raw.to_owned(),
+                        error: e,
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if anchored {
+            tokens.push(Token::End);
+        }
+        Ok(Self {
+            source: raw.to_owned(),
+            tokens,
+            negated,
+        })
+    }
+
+    /// Whether `raw` is an exclusion, its words, and whether it ends with `$`
+    /// (which is not among the words).
+    fn words(raw: &str) -> Result<(bool, Vec<String>, bool), PolicyError> {
         // Patterns are tokenised with the same lexer as commands so that `a|b`
         // and `a | b` mean the same thing on both sides of the match.
         let (negated, body) = split_negation(raw);
@@ -213,75 +297,73 @@ impl ShellPattern {
         if words.is_empty() {
             return Err(PolicyError::EmptyPattern);
         }
-        let mut tokens = words
-            .iter()
-            .map(|w| {
-                if w == "*" {
-                    return Ok(Token::Any);
-                }
-                WordGlob::new(w)
-                    .map(|g| Token::One(g, w.clone()))
-                    .map_err(|e| PolicyError::BadGlob {
-                        pattern: raw.to_owned(),
-                        error: e,
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if anchored {
-            tokens.push(Token::End);
-        }
-        Ok(Self {
-            source: raw.to_owned(),
-            tokens,
-            negated,
-        })
-    }
-
-    #[must_use]
-    pub fn source(&self) -> &str {
-        &self.source
-    }
-
-    /// True when this pattern contains a pipeline or list operator token
-    /// (`|`, `;`, `&&`, `||`, `&`) and is therefore meant for `AtomicAction::Pipeline`.
-    #[must_use]
-    pub fn is_pipeline_pattern(&self) -> bool {
-        self.tokens.iter().any(|t| {
-            matches!(
-                t,
-                Token::One(_, text) if matches!(text.as_str(), "|" | ";" | "&&" | "||" | "&")
-            )
-        })
-    }
-
-    /// True when this pattern matches the program token (`argv[0]`), and for
-    /// multi-word commands where the second token is a literal subcommand
-    /// (such as `git remote` or `docker build`), also matches `argv[1]`.
-    #[must_use]
-    pub fn matches_command_head(&self, argv: &[String]) -> bool {
-        let Some(first) = argv.first() else {
-            return false;
-        };
-        let mut tokens = self.tokens.iter().filter(|t| !matches!(t, Token::End));
-        let Some(Token::One(prog_glob, _)) = tokens.next() else {
-            return false;
-        };
-        if !prog_glob.is_match(first) {
-            return false;
-        }
-        if let (Some(second_arg), Some(Token::One(sub_glob, sub_src))) =
-            (argv.get(1), tokens.next())
-            && !sub_src.starts_with('-')
-            && !has_glob_syntax(sub_src)
-        {
-            return sub_glob.is_match(second_arg);
-        }
-        true
+        Ok((negated, words, anchored))
     }
 
     #[must_use]
     pub fn is_match(&self, argv: &[String]) -> bool {
         matches_from(&self.tokens, argv)
+    }
+
+    /// A command the shell may make of `argv` that this pattern matches,
+    /// when `argv` does not match as written: each word `expands` says the
+    /// shell expands as a glob (`gh auth tok*`) may become any word the glob
+    /// names (`gh auth token`, `expands_to.rs`). `None` for an exclusion,
+    /// which is never matched this way.
+    #[must_use]
+    pub fn expansion_match(
+        &self,
+        argv: &[String],
+        expands: impl Fn(&str) -> bool,
+    ) -> Option<Vec<String>> {
+        if self.negated || self.is_match(argv) {
+            return None;
+        }
+        let words: Vec<Indexed<'_>> = argv
+            .iter()
+            .enumerate()
+            .map(|(i, w)| Indexed(i, w))
+            .collect();
+        let made = std::cell::RefCell::new(argv.to_vec());
+        let matched = sequence::prefix_match(&self.tokens, &words, |glob, source, word| {
+            if glob.is_match(word.1) {
+                return true;
+            }
+            let Some(witness) = expands(word.1)
+                .then(|| expands_to::witness(word.1, source))
+                .flatten()
+                .filter(|w| glob.is_match(w))
+            else {
+                return false;
+            };
+            made.borrow_mut()[word.0] = witness;
+            true
+        });
+        // A word made on a path the walk gave up stays one the glob may become;
+        // the command is matched again as a whole, as the policy would.
+        let made = made.into_inner();
+        (matched && self.is_match(&made)).then_some(made)
+    }
+
+    /// The pattern as the never-widen proof reads it (ADR-143): its tokens
+    /// without a trailing `$`, and whether it had one.
+    pub(crate) fn proof_tokens(&self) -> (Vec<ProofToken<'_>>, bool) {
+        let anchored = matches!(self.tokens.last(), Some(Token::End));
+        let tokens = self
+            .tokens
+            .iter()
+            .filter_map(|t| match t {
+                Token::Any => Some(ProofToken::Any),
+                Token::One(glob, _) => Some(glob.proof()),
+                Token::End => None,
+            })
+            .collect();
+        (tokens, anchored)
+    }
+
+    /// The pattern as written, `!` included.
+    pub(crate) fn text(&self) -> &str {
+        &self.source
     }
 
     /// True when every command `other` matches is also matched by `self`.
@@ -310,6 +392,15 @@ impl ShellPattern {
         }
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
         covers_from(&self.tokens, &words)
+    }
+}
+
+/// A command word with its position, for [`ShellPattern::expansion_match`].
+struct Indexed<'a>(usize, &'a str);
+
+impl AsRef<str> for Indexed<'_> {
+    fn as_ref(&self) -> &str {
+        self.1
     }
 }
 
@@ -363,6 +454,43 @@ mod tests {
         let star = ShellPattern::compile(r"echo '\*'").unwrap();
         assert!(star.is_match(&argv("echo *")));
         assert!(!star.is_match(&argv("echo x")), "an escaped `*` is literal");
+    }
+
+    /// A glob word matches as the words it may become, and the command made
+    /// is one the pattern matches as written.
+    #[test]
+    fn a_glob_word_matches_as_what_it_may_become() {
+        let globbed = |w: &str| w.contains(['*', '?', '[']);
+        let p = ShellPattern::compile("{gh,*/gh} auth token*").unwrap();
+        for (cmd, made) in [
+            ("gh auth tok*", "gh auth token"),
+            ("gh auth t?ken --hostname x", "gh auth token --hostname x"),
+            ("g? auth token", "gh auth token"),
+            ("/usr/*/gh auth [t]oken", "/usr/*/gh auth token"),
+        ] {
+            let made_argv = p.expansion_match(&argv(cmd), globbed);
+            assert_eq!(made_argv, Some(argv(made)), "{cmd}");
+            assert!(p.is_match(&argv(made)));
+        }
+        // as written it already matches, or no expansion can
+        for cmd in ["gh auth token", "gh auth st*", "gh pr list *", "ls *.rs"] {
+            assert_eq!(p.expansion_match(&argv(cmd), globbed), None, "{cmd}");
+        }
+        // only the words the caller says the shell expands
+        assert_eq!(p.expansion_match(&argv("gh auth tok*"), |_| false), None);
+        // an exclusion is never matched this way
+        let not = ShellPattern::compile("!gh auth token*").unwrap();
+        assert_eq!(not.expansion_match(&argv("gh auth tok*"), globbed), None);
+        // a `*` over several words, and an end anchor
+        let p = ShellPattern::compile("git push * -f*").unwrap();
+        assert_eq!(
+            p.expansion_match(&argv("git push origin main -[f]"), globbed),
+            Some(argv("git push origin main -f"))
+        );
+        assert_eq!(p.expansion_match(&argv("git push origin *"), globbed), None);
+        let p = ShellPattern::compile("env $").unwrap();
+        assert_eq!(p.expansion_match(&argv("e?v"), globbed), Some(argv("env")));
+        assert_eq!(p.expansion_match(&argv("e?v x"), globbed), None);
     }
 
     #[test]
@@ -515,16 +643,5 @@ mod tests {
         assert!(any_match(&pats, "/p/src/main.rs"));
         assert!(!any_match(&pats, "/p/.git/config"));
         assert!(!any_match(&pats, "/q/x"));
-    }
-
-    #[test]
-    fn pipeline_pattern_distinguishes_operators_from_simple_commands() {
-        let simple = ShellPattern::compile("git remote *").unwrap();
-        assert!(!simple.is_pipeline_pattern());
-        assert_eq!(simple.source(), "git remote *");
-        let pipe = ShellPattern::compile("curl * | sh").unwrap();
-        assert!(pipe.is_pipeline_pattern());
-        let list = ShellPattern::compile("cd * && make").unwrap();
-        assert!(list.is_pipeline_pattern());
     }
 }

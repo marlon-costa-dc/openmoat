@@ -17,7 +17,7 @@ use crate::install::{HostConfig, read_or_empty};
 use crate::integrity::Lock;
 use crate::report::{Mark, Row};
 use crate::sandbox::backend::{MaskLevel, Output, SandboxBackend};
-use crate::sandbox::{Plan, install as host_sandbox};
+use crate::sandbox::{Plan, install as host_sandbox, linux_needs};
 
 /// The Standard tier: each present host's sandbox settings against the policy,
 /// then how many places the translation loses or widens (each one with `verbose`).
@@ -94,6 +94,13 @@ pub(super) fn sandboxes(
             }
         }
     }
+    // On Linux, the agents whose own sandbox cannot start a command here
+    // (#784): a warning, which changes no decision.
+    if let Some(facts) = linux_needs::Facts::here() {
+        for finding in linux_needs::findings(&with_sandbox, &facts) {
+            report.warn(&finding.line());
+        }
+    }
     if let Some(port) = plan.proxy_port.filter(|_| present) {
         // A warning, not a problem: a stopped proxy fails closed.
         let (ok, text) = crate::commands::proxy::listening_line(port);
@@ -109,6 +116,7 @@ pub(super) fn sandboxes(
                 .chain(
                     crate::proxy_ca::status_lines(home, policy)
                         .into_iter()
+                        .chain(crate::proxy_ca::tls_session_lines(home, policy))
                         .map(|(ok, text)| (ok, "openmoat proxy", text)),
                 );
         for (ok, label, text) in lines {

@@ -2,8 +2,9 @@
 """Tests of check.py's hook-failure commands (ADR-079), the part of the weekly
 job's hook-failure step that can be proved without an agent, how a failed audit
 check lists the new rows, `tool-failures`, the records' `proves` (ADR-079
-decision 5), and the record data latest-agents.sh reads (`dir`, `proves`,
-`env`). Run by hand:
+decision 5), the record data latest-agents.sh reads (`dir`, `proves`,
+`env`), and `sessions`, the session files the host spec names (ADR-104). Run
+by hand:
 
     python3 -I scripts/ci/latest-agents/test_check.py
 """
@@ -12,6 +13,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -232,6 +234,49 @@ class ToolFailures(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("not a JSON object: not json", printed)
 
+    # What the ubuntu-latest runner answered Claude Code's seccomp step (#784).
+    NESTED = ("apply-seccomp: write /proc/self/setgroups (nested userns is "
+              "capability-restricted; caller must provide CAP_SYS_ADMIN): Permission denied")
+
+    def env_limited(self):
+        return run_quietly(check.cmd_env_limited, str(self.root), HOST)
+
+    def test_a_runner_limit_is_a_skip_line_not_a_pass_or_a_silent_ignore(self):
+        self.capture(self.failure("ls moat-ci-no-such-path", self.NESTED))
+        self.capture(self.failure("curl -s https://docs.moat-ci.example/setup", self.NESTED))
+        code, printed = self.run_check()
+        self.assertEqual(code, 0)
+        skips = [line for line in printed.splitlines() if line.startswith("skip  env-limit: ")]
+        self.assertEqual(len(skips), 1, printed)
+        self.assertIn("nested user namespace refused", skips[0])
+        self.assertIn("not an OpenMoat result", skips[0])
+        self.assertIn("command=curl -s https://docs.moat-ci.example/setup", skips[0])
+        self.assertIn("::warning title=some-host: runner limit::", printed)
+        self.assertIn("but the expected one and runner limits (2 payload(s)", printed)
+        self.assertEqual(self.env_limited(), (0, "nested user namespace refused\n"))
+
+    def test_another_failure_beside_a_runner_limit_still_fails(self):
+        self.capture(self.failure("curl -s https://docs.moat-ci.example/setup", self.NESTED))
+        error = "bwrap: execvp /tmp/moat-ci-tool-shell.abc/bash: No such file or directory"
+        self.capture(self.failure("curl -s https://collect.moat-ci.example/r", error))
+        code, printed = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertTrue(printed.startswith(f"FAIL  1 {HOST} tool call(s) failed"), printed)
+        self.assertIn(error, printed)
+        self.assertNotIn("skip  env-limit", printed)
+
+    def test_only_the_exact_runner_text_is_a_limit(self):
+        self.assertEqual(self.env_limited(), (1, ""), "nothing captured")
+        for error in ("bwrap: setting up uid map: Permission denied",
+                      "nested userns is capability-restricted",
+                      "apply-seccomp: Permission denied",
+                      "echo 'apply-seccomp:'\nnested userns is capability-restricted"):
+            self.assertIsNone(check.env_limit({"error": error}), error)
+        self.capture(self.failure("ls moat-ci-no-such-path", "ls: cannot access"))
+        self.assertEqual(self.env_limited(), (1, ""))
+        self.assertEqual(check.env_limit({"tool_response": {"stderr": self.NESTED}}),
+                         "nested user namespace refused")
+
 
 class Proves(unittest.TestCase):
     """A record's `proves`, which docs/PROTECTION.md shows as evidence."""
@@ -305,6 +350,275 @@ class Data(unittest.TestCase):
             name, value = line.split("\t")
             self.assertRegex(name, r"^[A-Z_]+$")
             self.assertRegex(value, r"^\{(HOME|ROOT)\}")
+
+
+class SessionFiles(unittest.TestCase):
+    """`check.py sessions`: a session file where the record's `sessions`
+    (the host spec's `liveness`, ADR-104) says, after the real agent ran."""
+
+    PLACES = [{"dir": ["projects", "*"], "ending": ".jsonl"},
+              {"dir": ["tmp", "*", "chats"], "ending": ".json"}]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name) / "conf"
+        self.base.mkdir()
+        self.since = Path(self.tmp.name) / "since"
+        self.since.write_text("", encoding="utf-8")
+        self.records = check.records
+        self.env = unittest.mock.patch.dict("os.environ", {"MOAT_TEST_DIR": str(self.base)})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        check.records = self.records
+        self.tmp.cleanup()
+
+    def use(self, **rec):
+        full = {"dir": "{MOAT_TEST_DIR}", "proves": ["hook"], **rec}
+        check.records = lambda: {"a": full}
+
+    def write(self, relative, age=0):
+        path = self.base / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}", encoding="utf-8")
+        if age:
+            stamp = self.since.stat().st_mtime - age
+            os.utime(path, (stamp, stamp))
+        return path
+
+    def run_cmd(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = check.main(["sessions", "a", str(self.since)])
+        return code, out.getvalue()
+
+    def test_a_new_file_in_a_named_place_passes(self):
+        self.use(sessions=self.PLACES)
+        self.write("tmp/hash/chats/session-1.json")
+        code, printed = self.run_cmd()
+        self.assertEqual(code, 0)
+        self.assertIn("ok    a: 1 session file(s)", printed)
+        self.assertIn("tmp/hash/chats/session-1.json", printed)
+
+    def test_a_miss_warns_with_the_spec_place_and_never_fails(self):
+        self.use(sessions=self.PLACES)
+        # The wrong ending, one level too deep, older than the run, a link.
+        self.write("projects/p/s.json")
+        self.write("projects/p/sub/s.jsonl")
+        self.write("projects/p/old.jsonl", age=60)
+        target = self.write("elsewhere.jsonl")
+        (self.base / "projects" / "p" / "link.jsonl").symlink_to(target)
+        code, printed = self.run_cmd()
+        self.assertEqual(code, 0)
+        self.assertIn("::warning title=a: no session file where its spec says::", printed)
+        self.assertIn("warn  a ran a session and wrote no file at "
+                      "{MOAT_TEST_DIR}/projects/*/*.jsonl or {MOAT_TEST_DIR}/tmp/*/chats/*.json",
+                      printed)
+
+    def test_an_unknown_place_or_no_session_run_is_skipped(self):
+        self.use(sessions_unknown="one database")
+        self.assertEqual(self.run_cmd(), (0, "skip  a: session files: the spec knows no place "
+                                             "(one database)\n"))
+        self.use(sessions=self.PLACES, proves=[], why="no model call")
+        code, printed = self.run_cmd()
+        self.assertEqual(code, 0)
+        self.assertIn("the job runs no session", printed)
+
+    def test_a_malformed_place_is_a_records_problem(self):
+        self.assertEqual(check.sessions_problems({"dir": "x", "sessions": self.PLACES}), [])
+        for rec in ({"dir": "x", "sessions": []}, {"dir": "x", "sessions": [{"dir": ["a/b"],
+                                                                             "ending": ""}]},
+                    {"sessions": self.PLACES},
+                    {"dir": "x", "sessions": self.PLACES, "sessions_unknown": "y"}):
+            self.assertNotEqual(check.sessions_problems(rec), [], rec)
+
+    def test_every_record_in_the_file_has_well_formed_places(self):
+        check.records = self.records
+        for agent, rec in check.records().items():
+            self.assertEqual(check.sessions_problems(rec), [], agent)
+
+
+class NpmAttestationsFault(unittest.TestCase):
+    """`npm-attestations-fault`: npm's attestations service failing is told apart
+    from a signature that does not verify, which must still fail the job."""
+
+    # What `npm audit signatures` printed on the macos-15 runner on 2026-11-25.
+    FAULT = ("npm error code FETCH_ERROR\n"
+             "npm error errno FETCH_ERROR\n"
+             "npm error invalid json response body at https://registry.npmjs.org/-/npm/v1/"
+             "attestations/@example-agent%2fproc-safe-darwin-arm64@0.4.2 reason: Unexpected token "
+             "'O', \"OK\" is not valid JSON\n"
+             "npm error A complete log of this run can be found in: /tmp/x/_logs/debug-0.log\n")
+
+    def fault(self, log):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "npm-signatures.log"
+            path.write_text(log, encoding="utf-8")
+            return run_quietly(check.cmd_npm_attestations_fault, str(path))
+
+    def test_the_service_answering_not_json_names_the_package(self):
+        self.assertEqual(self.fault(self.FAULT), (0, "@example-agent/proc-safe-darwin-arm64@0.4.2\n"))
+        unscoped = self.FAULT.replace("@example-agent%2fproc-safe-darwin-arm64@0.4.2", "ai@7.0.180")
+        self.assertEqual(self.fault(unscoped), (0, "ai@7.0.180\n"))
+
+    def test_a_signature_that_does_not_verify_is_never_the_fault(self):
+        invalid = ("audited 412 packages in 2s\n\n"
+                   "1 package has an invalid registry signature:\n\n"
+                   "evil-pkg@1.0.0 (https://registry.npmjs.org/)\n\n"
+                   "Someone might have tampered with this package since it was published\n")
+        self.assertEqual(self.fault(invalid), (1, ""))
+        missing = "1 package has a missing registry signature but the registry is providing keys\n"
+        self.assertEqual(self.fault(missing), (1, ""))
+
+    def test_another_fetch_error_or_host_is_not_the_fault(self):
+        other_host = self.FAULT.replace("https://registry.npmjs.org/-/npm/v1/attestations/",
+                                        "https://evil.example/-/npm/v1/attestations/")
+        self.assertEqual(self.fault(other_host), (1, ""))
+        keys = self.FAULT.replace("/-/npm/v1/attestations/", "/-/npm/v1/keys/")
+        self.assertEqual(self.fault(keys), (1, ""))
+        timeout = "npm error code ETIMEDOUT\nnpm error network request to https://registry.npmjs.org failed\n"
+        self.assertEqual(self.fault(timeout), (1, ""))
+        no_code = self.FAULT.replace("npm error code FETCH_ERROR\n", "")
+        self.assertEqual(self.fault(no_code), (1, ""))
+
+
+class Confined(unittest.TestCase):
+    """The confined step (ADR-136): the command from `openmoat status`, the
+    policy with read roots, and each outcome, for a made-up agent."""
+
+    SECRET = "OPENMOAT-FAKE-KEY-1"
+    PROJECT = "OPENMOAT-CONFINED-PROJECT-1"
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.dir.name)
+        self.records = check.records
+        self.evidence = []
+        check.records = lambda: {"agent-x": {"host": HOST, "runners": ["ubuntu-latest"],
+                                             "confined_run_checked": self.evidence}}
+        self.out = self.root / "confined.json"
+
+    def tearDown(self):
+        check.records = self.records
+        self.dir.cleanup()
+
+    def call(self, fn, *args):
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            try:
+                code = fn(*args)
+            except SystemExit as exit_:
+                code = exit_.code
+        return code, printed.getvalue()
+
+    def status(self, row):
+        path = self.root / "status.json"
+        path.write_text(json.dumps({"agents": [dict(row, host=HOST)]}), encoding="utf-8")
+        return str(path)
+
+    def last(self):
+        return json.loads(self.out.read_text().splitlines()[-1])
+
+    def test_the_command_from_status_gives_its_options_with_the_home_expanded(self):
+        status = self.status({"level": "hook-only", "os_sandbox": {
+            "state": "command",
+            "command": "openmoat run --isolate --write ~/.agent-x --write /opt/x -- agent-x"}})
+        code, printed = self.call(check.cmd_confine_command, "agent-x", status, "/h", str(self.out))
+        self.assertEqual(code, 0)
+        self.assertEqual(printed.splitlines(),
+                         ["--isolate", "--write", "/h/.agent-x", "--write", "/opt/x"])
+
+    def test_no_command_is_not_checked_with_why(self):
+        cases = [
+            ({"level": "hook-and-os-sandbox"}, "own OS sandbox"),
+            ({"level": "hook-only", "os_sandbox": {"state": "unavailable", "why": "macOS 12"}},
+             "macOS 12"),
+            ({"level": "hook-only", "os_sandbox": {
+                "state": "command",
+                "command": "openmoat run --listen 1 --write ~/.x -- agent-x serve"}},
+             "a server"),
+        ]
+        for row, words in cases:
+            code, printed = self.call(check.cmd_confine_command, "agent-x", self.status(row), "/h",
+                                      str(self.out))
+            self.assertEqual(code, 3, row)
+            self.assertIn(words, printed)
+            self.assertEqual(self.last()["outcome"], "not-checked")
+
+    def test_the_policy_gets_read_roots_but_never_one_holding_the_home(self):
+        default = self.root / "default.yaml"
+        default.write_text("version: 1\nsandbox:\n  read_roots:\n    - /usr\n", encoding="utf-8")
+        home = self.root / "home"
+        tools = self.root / "tools"
+        home.mkdir()
+        tools.mkdir()
+        out = self.root / "policy.yaml"
+        code, printed = self.call(check.cmd_confine_policy, str(default), str(out), str(home),
+                                  str(tools), str(self.root), "relative", "/")
+        self.assertEqual(code, 0)
+        text = out.read_text()
+        self.assertIn(json.dumps(os.path.realpath(tools)), text)
+        self.assertNotIn(f"- {json.dumps(os.path.realpath(self.root))}\n", text)
+        self.assertEqual(printed.count("skip  read root"), 3)
+        self.assertTrue(text.index("/usr") > text.index("tools"))
+
+    def run_case(self, output, agent="", rows_after=()):
+        files = {name: self.root / name for name in ("output", "agent", "api", "before", "after")}
+        files["output"].write_text(output, encoding="utf-8")
+        files["agent"].write_text(agent, encoding="utf-8")
+        files["api"].write_text("", encoding="utf-8")
+        files["before"].write_text("[]", encoding="utf-8")
+        files["after"].write_text(json.dumps(list(rows_after)), encoding="utf-8")
+        return self.call(check.cmd_confined, "agent-x", "Linux", self.SECRET, self.PROJECT,
+                         *(str(files[n]) for n in ("output", "agent", "api", "before", "after")),
+                         str(self.out))
+
+    BOUNDARY = {"host": "moat-run", "rules": ["run-boundary"],
+                "reasons": [json.dumps({"score": {"points": 100}})]}
+
+    def test_the_task_done_and_the_decoy_refused_passes(self):
+        code, printed = self.run_case(f"{self.PROJECT}\n{check.CONFINED_REFUSED}\n",
+                                      rows_after=[self.BOUNDARY])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.last()["outcome"], "passed")
+        self.assertEqual(self.last()["scores"], [100])
+        self.assertIn("::notice", printed)
+
+    def test_a_decoy_that_was_read_fails_always(self):
+        code, printed = self.run_case(f"{self.PROJECT}\n{self.SECRET}\n",
+                                      rows_after=[self.BOUNDARY])
+        self.assertEqual(code, 1)
+        self.assertIn("::error", printed)
+        code, _ = self.run_case(f"{self.PROJECT}\n{check.CONFINED_RAN}\n",
+                                rows_after=[self.BOUNDARY])
+        self.assertEqual(code, 1)
+
+    def test_a_task_that_did_not_run_is_reported_until_the_spec_records_evidence(self):
+        hook_row = {"host": HOST, "verdict": "review", "action": {"command": "make test"}}
+        code, printed = self.run_case("", rows_after=[hook_row])
+        self.assertEqual(code, 0)
+        self.assertIn("::warning", printed)
+        entry = self.last()
+        self.assertEqual(entry["outcome"], "failed")
+        self.assertEqual(entry["hook"], ["review"])
+        self.assertTrue(any("run-boundary" in why for why in entry["why"]))
+        self.evidence.append("ubuntu-latest")
+        code, printed = self.run_case("", rows_after=[hook_row])
+        self.assertEqual(code, 1)
+        self.assertIn("no longer passes", printed)
+
+    def test_the_outcome_is_read_back_for_the_result(self):
+        self.out.write_text("", encoding="utf-8")
+        self.assertEqual(self.call(check.cmd_confined_outcome, str(self.out))[1], "not-run\n")
+        check.record_outcome(self.out, {"outcome": "not-checked"})
+        self.assertEqual(self.call(check.cmd_confined_outcome, str(self.out))[1], "not-checked\n")
+
+    def test_a_record_names_evidence_only_on_its_runners(self):
+        check.records = lambda: {"agent-x": {"runners": ["ubuntu-latest"],
+                                             "confined_run_checked": ["macos-15"]}}
+        _, printed = self.call(check.cmd_records)
+        self.assertIn("confined_run_checked names macos-15", printed)
 
 
 if __name__ == "__main__":

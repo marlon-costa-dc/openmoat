@@ -11,6 +11,7 @@ Anthropic's Claude Code. Its `PreToolUse` format is also what the Continue CLI s
 | `PreToolUse` | `Bash\|Monitor\|PowerShell\|Edit\|Write\|MultiEdit\|NotebookEdit\|Read\|Glob\|Grep\|LSP\|SendFile\|WebFetch\|WebSearch\|ReadMcpResourceTool\|EnterWorktree\|Skill\|Artifact\|ArtifactData\|mcp__.*` | 600 s | sets `onFailure: "block"` |
 | `ConfigChange` | `user_settings\|project_settings\|local_settings` | 60 s | the settings-change veto |
 | `SessionStart` | `startup\|resume\|clear\|compact` | 60 s | with `sandbox.proxy_port`, issues the session its `openmoat proxy` credential in `CLAUDE_ENV_FILE` (ADR-044); prints nothing, a failure exits 2 |
+| `SessionEnd` | (every reason) | 60 s | records the end, after which `openmoat proxy` refuses every credential issued to the session before it (ADR-150); Claude Code reads nothing back and cannot block the end |
 | `PostToolUse` | `Bash\|WebFetch\|WebSearch\|ReadMcpResourceTool\|mcp__.*` | 60 s | what the call returned (`tool_response`): when it is untrusted output, keeps keyed fingerprints of its hosts, paths and code-span commands for `injected-input` (ADR-057); prints nothing, writes no audit row, a failure exits 2, which Claude Code shows the model; new after 0.15.0, so an older install reports "run `openmoat init`" |
 
 ## Tools OpenMoat sees
@@ -41,14 +42,16 @@ The full table is in [ARCHITECTURE.md](../../../../../docs/ARCHITECTURE.md) §3.
 OpenMoat's `review` is sent as Claude Code's `"ask"`, which Claude Code puts to the person on
 `PreToolUse`, except in a permission mode that prompts no one (`bypassPermissions`, `dontAsk`). `claude --continue` resumes a session.
 
-A call OpenMoat defers runs unasked in `bypassPermissions`, in `auto` when Claude Code's
-classifier approves it (`Reviews::unattended_modes`), and in `acceptEdits` when it is a
-file edit or a `mkdir`, `touch`, `rm`, `rmdir`, `mv`, `cp` or `sed` command in the working
-directory (`Reviews::edit_modes`; OpenMoat counts such a command wherever its paths are).
-With `unattended: review` in the person's policy such a call is held for review (ADR-102).
-In `bypassPermissions` that review reaches Claude Code as a deny that says how to approve
-it; in `auto` and `acceptEdits` Claude Code puts a hook's `ask` to the person, so it is a
-prompt. In `dontAsk` a deferred call is refused by Claude Code itself.
+A call OpenMoat defers runs unasked in `bypassPermissions` (`Reviews::unattended_modes`),
+and in `acceptEdits` when it is a file edit or a `mkdir`, `touch`, `rm`, `rmdir`, `mv`,
+`cp` or `sed` command in the working directory (`Reviews::edit_modes`; OpenMoat counts
+such a command wherever its paths are). With `unattended: review` in the person's policy
+such a call is held for review (ADR-102). In `bypassPermissions` that review reaches
+Claude Code as a deny that says how to approve it; in `acceptEdits` Claude Code puts a
+hook's `ask` to the person, so it is a prompt. In `dontAsk` a deferred call is refused by
+Claude Code itself. `auto` is not counted as a mode that asks no one: Claude Code runs its
+own checker on every call there and still puts OpenMoat's reviews to the person, so a
+deferred call is left to Claude Code, as in `default`.
 
 ## Configuration and MCP files
 

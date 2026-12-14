@@ -19,6 +19,7 @@
 //! review: the package's code runs now, and nothing says what it is. A popular
 //! name gives no atom, as an install's does not.
 
+pub(crate) mod locked;
 mod runs;
 mod tools;
 

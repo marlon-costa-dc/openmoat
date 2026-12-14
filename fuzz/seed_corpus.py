@@ -4,7 +4,8 @@
 decide_shell and literal_pattern start from every shell command in the
 conformance fixtures; host_payload from the golden host payloads; policy_parse
 from the default policy; proxy_parse from a few request heads and a
-ClientHello; repo_policy_merge from the conformance fixtures' repository
+ClientHello; tunnel_exchange from requests and answers inside a decrypted
+tunnel; repo_policy_merge from the conformance fixtures' repository
 policies; check_diff_parse from check-diff's test diffs; mcp_relay_framing
 from host and server message scripts. Run from the repository root:
 
@@ -171,4 +172,38 @@ for script in [
     + S + b'{"jsonrpc":"2.0","id":7,"result":{}}\n',
 ]:
     write("mcp_relay_framing", script)
+
+# tunnel_exchange: a flags byte (1 the request rule, 2 the taint), the agent's
+# bytes' length (two bytes, big-endian), the agent's bytes, the host's answer
+# (openmoat_proxy::fuzzing::split). The cases of crates/openmoat-proxy/src/fuzzing/tests.rs.
+TUNNEL_HOST = b"owner.test"
+OWN = b"moat-secret:gh:placeholder"
+OTHER = b"fake-other-brokered-91c0e2b7a4"
+OK = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
+
+
+def tunnel(flags: int, client: bytes, upstream: bytes) -> bytes:
+    return bytes([flags]) + len(client).to_bytes(2, "big") + client + upstream
+
+
+def tunnel_get(path: bytes, host: bytes = TUNNEL_HOST) -> bytes:
+    return b"GET " + path + b" HTTP/1.1\r\nHost: " + host + b"\r\nAuthorization: Bearer " + OWN + b"\r\n\r\n"
+
+
+for flags, client, upstream in [
+    (0, tunnel_get(b"/repos/o/r"), OK),
+    (0, tunnel_get(b"/repos/o/r", b"other.test"), OK),
+    (0, tunnel_get(b"/repos/o/r") + tunnel_get(b"/user/keys"), OK),
+    (0, b"POST /repos/o/r/issues HTTP/1.1\r\nHost: owner.test\r\nTransfer-Encoding: chunked\r\n\r\n"
+        b"9\r\n" + OTHER[:9] + b"\r\n15\r\n" + OTHER[9:] + b"\r\n0\r\n\r\n", OK),
+    (0, b"POST /repos/o/r/issues HTTP/1.1\r\nHost: owner.test\r\nContent-Length: 2\r\n"
+        b"Expect: 100-continue\r\n\r\n{}", OK),
+    (0, tunnel_get(b"/repos/o/r"), b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        b"5\r\nfake-\r\n1d\r\ntls-brokered-3f9a8c21d7e46b05\r\n0\r\n\r\n"),
+    (0, tunnel_get(b"/repos/o/r"), b"HTTP/1.1 100 Continue\r\n\r\n" + OK),
+    (1, b"POST /repos/o/r/pulls HTTP/1.1\r\nHost: owner.test\r\nContent-Length: 2\r\n\r\n{}", OK),
+    (2, b"POST /repos/o/r/issues HTTP/1.1\r\nHost: owner.test\r\nContent-Length: 2\r\n\r\n{}", OK),
+    (3, tunnel_get(b"/repos/o/r/../../user"), OK),
+]:
+    write("tunnel_exchange", tunnel(flags, client, upstream))
 print(f"seeded {len(commands)} commands and {len(repo_policies)} repository policies")

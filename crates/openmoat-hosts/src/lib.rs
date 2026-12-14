@@ -22,21 +22,29 @@ mod wire;
 pub use block::{NEVER_SUGGESTED, RULE_PAGE, rule_page};
 pub use contract::{
     AGENT_SKILLS, Activity, Advisories, Advisory, AlsoDir, AutoStart, BuiltinMcp, Bundle, Checked,
-    ConfigFormat, ConsentFile, Convention, Detect, ExtraFile, FailureOutcome, GUARD_BUDGET_S,
-    HEARTBEAT_FLAG, Heartbeat, Helper, HookDir, HookFailure, HookLayout, HookOff, HookSpec,
-    HookTrust, HookVersions, HostDocs, HostSpec, InstallSpec, KeyShape, Locate, Located, Location,
-    Managed, ManagedHooks, ManagedShape, Marketplace, McpAutoStart, McpCommandForm, McpFile,
-    McpNames, McpReader, McpServer, McpSpec, McpSyntax, Meta, OtherHooks, Paths, Platform, Plugin,
-    PluginDir, PluginFile, PluginSpec, ProcessSpec, ProjectFile, ProjectOff, ProjectSettingsSpec,
-    Protect, Proves, ProxySessions, RelaxedCheck, RelaxedKey, Reviews, RunFacts, RunWrite, Runner,
-    RunsLater, SandboxFormat, SandboxSpec, SessionDir, SessionOverride, SettingsFile,
-    SettingsReader, StandAside, SystemFile, SystemSettingsSpec, ToolRow, ToolToken, Unseen,
-    Version, Weekly, WeeklyInstall, WeeklyPayload, WeeklyRun, WeeklyRuns, WindowsSandboxLevel,
-    WindowsSandboxMode, WindowsSandboxReader, WorkspaceSpec, every_runs_later,
+    CodeDir, ConfigFormat, ConfinedRunChecked, ConsentFile, Convention, DEADLINE_MARGIN_S, Detect,
+    ExtraFile, FailState, FailureOutcome, GUARD_BUDGET_S, HEARTBEAT_FLAG, Heartbeat, Helper,
+    HookDir, HookFailure, HookLayout, HookOff, HookSpec, HookTrust, HookVersions, HostDocs,
+    HostSpec, InstallSpec, KeyShape, Ledger, LinuxProgram, LinuxSandboxNeeds, Liveness, Locate,
+    Located, Location, MIN_DEADLINE_S, Managed, ManagedHooks, ManagedShape, Marketplace,
+    McpAutoStart, McpCallIds, McpCommandForm, McpFile, McpNames, McpReader, McpRemoteForm,
+    McpServer, McpSpec, McpSyntax, McpTransport, Meta, Modes, OtherHooks, Paths, Platform, Plugin,
+    PluginDir, PluginFile, PluginHooks, PluginSpec, ProcessSpec, ProjectFile, ProjectOff,
+    ProjectSettingsSpec, Protect, Proves, ProxySessions, Refusal, RelaxedCheck, RelaxedKey,
+    RemoteEntry, Reviews, RunFacts, RunListen, RunWrite, Runner, RunsLater, SandboxFormat,
+    SandboxSpec, SessionDir, SessionOverride, Sessions, SettingsFile, SettingsReader, StandAside,
+    Started, SystemFile, SystemSettingsSpec, ToolRow, ToolToken, Unanswered, Unseen,
+    UsernsProfileFix, Version, Weekly, WeeklyInstall, WeeklyPayload, WeeklyRun, WeeklyRuns,
+    WindowsSandboxLevel, WindowsSandboxMode, WindowsSandboxReader, WorkspaceSpec, deadline_for,
+    every_runs_later,
 };
-pub use wire::guard_command::{EVENT_FLAG, GuardCommand, HOME_FLAG, decode_home, encode_home};
+pub use wire::guard_command::{
+    EVENT_FLAG, GuardCommand, HOME_FLAG, SH_TAIL, decode_home, encode_home,
+};
 pub use wire::hook_file::yaml as yaml_hooks;
-pub use wire::hook_file::{HookFile, HookFileError, HookFileState, HookOutcome};
+pub use wire::hook_file::{
+    ForeignEntry, HookFile, HookFileError, HookFileState, HookOutcome, commands_in,
+};
 pub use wire::mcp_call::{
     canonical_json, mcp_call_action, mcp_call_arguments, mcp_resource_action, mcp_tool_acts,
     mcp_tools_list_request,
@@ -395,6 +403,13 @@ pub enum HookEvent {
     SessionStart {
         /// Why it started (`startup`, `resume`, `clear`, `compact`).
         source: String,
+    },
+    /// A session ended (Claude Code only): no call to decide; OpenMoat
+    /// records the end, after which `openmoat proxy` refuses every credential
+    /// issued to the session before it (ADR-150).
+    SessionEnd {
+        /// Why it ended (`clear`, `logout`, `prompt_input_exit`, `other`, …).
+        reason: String,
     },
     /// A tool ran and the host reports what it returned (Claude Code
     /// `PostToolUse`): nothing to decide; OpenMoat keeps fingerprints of

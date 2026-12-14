@@ -13,7 +13,7 @@ use crate::{guard_relay, time};
 /// and the run's decisions for the host show the plugin loaded instead.
 pub(super) fn report(host: Host) -> Code {
     let home = Home::locate().ok();
-    let env = |var: &str| std::env::var(var).ok();
+    let env = guard_relay::lookup(host);
     if let guard_relay::Relay::Inside(_) = guard_relay::relay(&env, home.as_ref()) {
         return Code::Ok;
     }

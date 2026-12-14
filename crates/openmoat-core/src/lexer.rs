@@ -173,6 +173,8 @@ pub enum LexError {
     TrailingBackslash,
     #[error("command exceeds {max} bytes")]
     TooLong { max: usize },
+    #[error("`$( … )` nested more than {MAX_SUBSTITUTION_DEPTH} deep")]
+    TooDeep,
     #[error("braces expand past what can be checked ({MAX_BRACE_WORDS} words)")]
     TooManyBraceWords,
     #[error("`$'…'` decodes to a NUL byte, bytes that are not text or an escape not understood")]
@@ -181,6 +183,10 @@ pub enum LexError {
 
 /// Upper bound on input size; larger commands are refused (and therefore `review`).
 pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
+
+/// How deep `$( … )` may nest before the line is refused (and therefore `review`):
+/// each level's end is found by a lexer of its own.
+pub const MAX_SUBSTITUTION_DEPTH: usize = 64;
 
 /// Tokenise a command line.
 pub fn lex(input: &str) -> Result<Vec<Token>, LexError> {
@@ -201,6 +207,24 @@ struct Lexer {
     /// Offsets into the current word's text where its quoting changed (a quote
     /// or an escape began or ended), where a variable name ends (`names.rs`).
     boundaries: Vec<usize>,
+    /// Set while this lexer finds where a `$( … )` ends ([`Lexer::substitution_end`]).
+    closing: Option<Closing>,
+    /// How many `$( … )` this lexer is inside.
+    nesting: usize,
+}
+
+/// What a lexer finding the end of `$( … )` tracks: the `)` that ends it is the
+/// first one the shell would not match, so comments, quotes, here-document
+/// bodies and nested substitutions are read by the same rules as the rest of
+/// the line, and a `case` pattern's `)` does not end it.
+#[derive(Debug, Default)]
+struct Closing {
+    /// `(` operators not yet closed.
+    depth: usize,
+    /// `case` commands not yet closed by `esac`.
+    cases: usize,
+    /// Whether the next word starts a command.
+    command_start: bool,
 }
 
 impl Lexer {
@@ -212,7 +236,56 @@ impl Lexer {
             pending_heredocs: Vec::new(),
             current: None,
             boundaries: Vec::new(),
+            closing: None,
+            nesting: 0,
         }
+    }
+
+    /// Where the `$( … )` whose text starts at the current position ends: the
+    /// index of its closing `)`. A lexer of its own reads it, by the same
+    /// rules as the rest of the line; it borrows the input and gives it back.
+    fn substitution_end(&mut self) -> Result<usize, LexError> {
+        if self.nesting >= MAX_SUBSTITUTION_DEPTH {
+            return Err(LexError::TooDeep);
+        }
+        let mut sub = Self {
+            chars: std::mem::take(&mut self.chars),
+            pos: self.pos,
+            tokens: Vec::new(),
+            pending_heredocs: Vec::new(),
+            current: None,
+            boundaries: Vec::new(),
+            closing: Some(Closing {
+                command_start: true,
+                ..Closing::default()
+            }),
+            nesting: self.nesting + 1,
+        };
+        let end = sub.scan();
+        self.chars = std::mem::take(&mut sub.chars);
+        end?.ok_or(LexError::UnterminatedSubstitution)
+    }
+
+    /// In a lexer finding the end of `$( … )`: whether the `)` at the current
+    /// position ends it. Any other `(` or `)` is counted.
+    fn closes_substitution(&mut self, c: char) -> bool {
+        if self.closing.is_none() {
+            return false;
+        }
+        if c == ')' {
+            // A `)` ends the word before it: an `esac` right before it counts.
+            self.flush_word();
+        }
+        let Some(closing) = self.closing.as_mut() else {
+            return false;
+        };
+        match c {
+            '(' => closing.depth += 1,
+            ')' if closing.depth > 0 => closing.depth -= 1,
+            ')' if closing.cases == 0 => return true,
+            _ => {}
+        }
+        false
     }
 
     /// Note that the quoting changes here, at the end of the current word's text.
@@ -257,17 +330,48 @@ impl Lexer {
                 return;
             }
             names::end_names(&mut w, &boundaries);
+            if let Some(closing) = self.closing.as_mut() {
+                let bare = !w.quoted;
+                if bare && closing.command_start && w.text == "case" {
+                    closing.cases += 1;
+                } else if bare && w.text == "esac" {
+                    closing.cases = closing.cases.saturating_sub(1);
+                }
+                closing.command_start = false;
+            }
             self.tokens.push(Token::Word(w));
         }
     }
 
     fn push_operator(&mut self, op: Operator) {
         self.flush_word();
+        if let Some(closing) = self.closing.as_mut() {
+            closing.command_start = op.is_separator() || op.is_grouping();
+        }
         self.tokens.push(Token::Operator(op));
     }
 
     fn run(mut self) -> Result<Vec<Token>, LexError> {
+        self.scan()?;
+        self.flush_word();
+        // `<<` at end of input with no delimiter: treat as plain input redirect.
+        if let Some(delimiter) = self
+            .pending_heredocs
+            .iter()
+            .find_map(|h| h.delimiter.clone())
+        {
+            return Err(LexError::UnterminatedHereDoc { delimiter });
+        }
+        Ok(self.tokens)
+    }
+
+    /// Read to the end of the input, or, finding the end of `$( … )`, to its
+    /// closing `)`, whose index is returned.
+    fn scan(&mut self) -> Result<Option<usize>, LexError> {
         while let Some(c) = self.peek() {
+            if self.closes_substitution(c) {
+                return Ok(Some(self.pos));
+            }
             if let Some(first) = operator::First::of(c) {
                 self.operator(first);
                 continue;
@@ -281,6 +385,9 @@ impl Lexer {
                     self.bump();
                     self.flush_word();
                     self.consume_heredoc_bodies()?;
+                    if let Some(closing) = self.closing.as_mut() {
+                        closing.command_start = true;
+                    }
                     self.tokens.push(Token::Operator(Operator::Sequence));
                 }
                 '#' if self.current.is_none() => {
@@ -351,16 +458,7 @@ impl Lexer {
                 }
             }
         }
-        self.flush_word();
-        // `<<` at end of input with no delimiter: treat as plain input redirect.
-        if let Some(delimiter) = self
-            .pending_heredocs
-            .iter()
-            .find_map(|h| h.delimiter.clone())
-        {
-            return Err(LexError::UnterminatedHereDoc { delimiter });
-        }
-        Ok(self.tokens)
+        Ok(None)
     }
 
     /// Take off the `$` that ends the current word, when the shell reads it as the
@@ -456,53 +554,45 @@ impl Lexer {
         }
     }
 
-    /// `$( … )` with nesting; the inner text is recorded as a substitution.
+    /// `$( … )`; the inner text is recorded as a substitution. Its end is the
+    /// `)` the shell would close it at ([`Lexer::substitution_end`]): a `)` in a
+    /// comment, a quoted string, a here-document body or a `case` pattern
+    /// inside does not end it.
     fn dollar_paren(&mut self) -> Result<(), LexError> {
         let start = self.pos;
-        let mut depth = 1usize;
-        let mut in_single = false;
-        let mut in_double = false;
-        while let Some(c) = self.bump() {
-            match c {
-                '\\' => {
-                    self.bump();
-                }
-                '\'' if !in_double => in_single = !in_single,
-                '"' if !in_single => in_double = !in_double,
-                '(' if !in_single => depth += 1,
-                ')' if !in_single => {
-                    depth -= 1;
-                    if depth == 0 {
-                        let inner: String = self.chars[start..self.pos - 1].iter().collect();
-                        let w = self.word();
-                        w.quoted = true;
-                        w.substitutions.push(inner.trim().to_owned());
-                        w.text.push_str("$(…)");
-                        return Ok(());
-                    }
-                }
-                _ => {}
-            }
-        }
-        Err(LexError::UnterminatedSubstitution)
+        let end = self.substitution_end()?;
+        let inner: String = self.chars[start..end].iter().collect();
+        self.pos = end + 1;
+        let w = self.word();
+        w.quoted = true;
+        w.substitutions.push(inner.trim().to_owned());
+        w.text.push_str("$(…)");
+        Ok(())
     }
 
+    /// `` `…` ``; the inner text is recorded as a substitution as the shell runs
+    /// it: a backslash before `` ` ``, `\` or `$` is removed first, so a nested
+    /// `` \`…\` `` is a substitution of its own when the inner text is read.
     fn backtick(&mut self) -> Result<(), LexError> {
-        let start = self.pos;
+        let mut inner = String::new();
         while let Some(c) = self.bump() {
             match c {
-                '\\' => {
-                    self.bump();
-                }
+                '\\' => match self.bump() {
+                    Some(e @ ('`' | '\\' | '$')) => inner.push(e),
+                    Some(e) => {
+                        inner.push('\\');
+                        inner.push(e);
+                    }
+                    None => return Err(LexError::UnterminatedBacktick),
+                },
                 '`' => {
-                    let inner: String = self.chars[start..self.pos - 1].iter().collect();
                     let w = self.word();
                     w.quoted = true;
                     w.substitutions.push(inner.trim().to_owned());
                     w.text.push_str("`…`");
                     return Ok(());
                 }
-                _ => {}
+                c => inner.push(c),
             }
         }
         Err(LexError::UnterminatedBacktick)

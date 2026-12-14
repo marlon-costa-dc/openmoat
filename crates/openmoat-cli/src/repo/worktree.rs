@@ -64,7 +64,7 @@ pub(super) fn main(home: &Home, root: &Path) -> Result<Option<PathBuf>> {
     let registered = fs::canonicalize(common.join("worktrees"))?;
     if gitdir.parent() != Some(registered.as_path()) {
         bail!(
-            "repository worktree metadata {} is outside its common repository",
+            "worktree admin {} is outside its common repository",
             gitdir.display()
         );
     }

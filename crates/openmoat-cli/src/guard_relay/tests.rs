@@ -425,3 +425,67 @@ fn the_entry_s_event_is_passed_on_to_the_guard_the_run_starts() {
     let out = String::from_utf8(reply.stdout).unwrap();
     assert!(!out.contains("--event"), "{out}");
 }
+
+/// Gemini CLI keeps only `GEMINI_CLI_…` names in its hooks' environment when
+/// it redacts it (ADR-147): a guard installed for it reads each relay
+/// variable under that prefix when the plain name is gone, and finds the run;
+/// a guard of another host never reads a prefixed name.
+#[test]
+fn a_host_that_strips_its_hooks_environment_finds_the_relay_under_its_prefix() {
+    let stripped = |var: &str| match var {
+        "GEMINI_CLI_MOAT_GUARD_SOCKET" => Some("127.0.0.1:9".to_owned()),
+        "GEMINI_CLI_MOAT_GUARD_TOKEN" => Some("t".to_owned()),
+        "PATH" => Some("/usr/bin".to_owned()),
+        _ => None,
+    };
+    let gemini = lookup_in(Host::GeminiCli, stripped);
+    assert!(configured(&gemini).unwrap().is_ok());
+    assert_eq!(gemini(SOCKET_ENV).as_deref(), Some("127.0.0.1:9"));
+    assert_eq!(gemini("PATH").as_deref(), Some("/usr/bin"));
+    // Redaction of `TOKEN` names alone: the socket is plain, the token prefixed.
+    let token_only = |var: &str| match var {
+        "MOAT_GUARD_SOCKET" => Some("127.0.0.1:9".to_owned()),
+        "GEMINI_CLI_MOAT_GUARD_TOKEN" => Some("t".to_owned()),
+        _ => None,
+    };
+    assert!(
+        configured(&lookup_in(Host::GeminiCli, token_only))
+            .unwrap()
+            .is_ok()
+    );
+    // The plain name wins where both are there.
+    let both = |var: &str| match var {
+        "MOAT_GUARD_SOCKET" => Some("127.0.0.1:7".to_owned()),
+        "GEMINI_CLI_MOAT_GUARD_SOCKET" => Some("127.0.0.1:9".to_owned()),
+        "MOAT_GUARD_TOKEN" => Some("t".to_owned()),
+        _ => None,
+    };
+    let plain = lookup_in(Host::GeminiCli, both);
+    assert!(configured(&plain).unwrap().is_ok());
+    assert_eq!(plain(SOCKET_ENV).as_deref(), Some("127.0.0.1:7"));
+    for host in Host::EVERY
+        .into_iter()
+        .filter(|h| h.spec().relay_env_prefix.is_none())
+    {
+        assert!(configured(&lookup_in(host, stripped)).is_none(), "{host:?}");
+    }
+}
+
+/// What the run sets for a host is what its guard reads, and what tool
+/// shells, MCP servers and the run's own guard drop covers every such name.
+#[test]
+fn every_name_the_run_gives_a_host_is_one_the_wrappers_drop() {
+    assert_eq!(
+        names_for(Some(Host::GeminiCli), TOKEN_ENV),
+        ["MOAT_GUARD_TOKEN", "GEMINI_CLI_MOAT_GUARD_TOKEN"]
+    );
+    assert_eq!(names_for(None, SOCKET_ENV), [SOCKET_ENV]);
+    for base in [SOCKET_ENV, TOKEN_ENV] {
+        let every = every_name(base);
+        for host in Host::EVERY {
+            for name in names_for(Some(host), base) {
+                assert!(every.contains(&name), "{host:?}: {name}");
+            }
+        }
+    }
+}

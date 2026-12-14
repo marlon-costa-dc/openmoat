@@ -196,7 +196,7 @@ fn pre_tool_use_unknown_tool_without_a_path_needs_review() {
         "version: 1\ndefaults: { '*': review, tool.unknown: allow }\n",
     )
     .unwrap();
-    let accept = sb.moat_as_person(&["doctor", "--accept"]);
+    let accept = sb.accept_policy();
     assert!(text(&accept).contains("re-pinned"), "{}", text(&accept));
     let (code, doc) = guard(&sb, &fixture("preToolUse-unknown.json"));
     assert_eq!(code, Some(OK), "{doc}");

@@ -12,6 +12,10 @@
 //! The row recorded with the issue names the session's directory, which the
 //! proxy folds the session's taint with (`taint/issued.rs`); the file is
 //! written only after that row is, so a credential always has its row.
+//!
+//! The same lines set up git's and the AWS tools' helpers for the policy's
+//! minted `helper:` secrets (ADR-141, `session_start/helpers.rs`), which ask
+//! the proxy with that credential.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -25,6 +29,8 @@ use zeroize::Zeroizing;
 use crate::home::Home;
 use crate::integrity;
 use crate::proxy_session::{self, Key};
+
+mod helpers;
 
 /// The proxy variables the credential goes in, both cases, as `openmoat run`
 /// sets them (ADR-027).
@@ -127,6 +133,11 @@ pub(super) fn decision(
     if let Some(exports) = &trust {
         lines.push_str(exports);
     }
+    let (helper_lines, helper_notes) =
+        helpers::for_session(&policy, &request.session_id, &helpers::this_binary);
+    if let Some(helper_lines) = &helper_lines {
+        lines.push_str(helper_lines);
+    }
     lines.push_str("# openmoat: this session's openmoat proxy credential (ADR-044)\n");
     for variable in VARIABLES {
         lines.push_str("export ");
@@ -145,27 +156,30 @@ pub(super) fn decision(
         ),
     );
     decision.reasons.extend(trust_note);
+    decision.reasons.extend(helper_notes);
     Ok((decision, Some(Pending { path, lines })))
 }
 
 /// The session's trust files (ADR-062 §2), when the policy has `requests:`
-/// hosts the proxy holds and a pinned CA exists: the `export` lines that
-/// point the session's TLS clients at them, and what the row says. Only the
-/// certificate is written, never the key. `None` lines leave the session
-/// untrusted, so the proxy never terminates its tunnels.
+/// hosts the proxy holds, or `tls: terminate` secrets and
+/// `sandbox.proxy_tls_sessions` (ADR-141 §4), and a pinned CA exists: the
+/// `export` lines that point the session's TLS clients at them, and what the
+/// row says. Only the certificate is written, never the key. `None` lines
+/// leave the session untrusted, so the proxy never terminates its tunnels.
 fn session_trust(
     home: &Home,
     policy: &openmoat_core::Policy,
     session: &str,
 ) -> (Option<String>, Option<String>) {
-    let hosts = crate::proxy_ca::request_hosts(policy);
+    let hosts = crate::proxy_ca::session_hosts(policy);
     if hosts.is_empty() {
         return (None, None);
     }
     let Some(cert) = crate::proxy_ca::pinned_cert(home) else {
         let why = format!(
-            "{} have request rules, but there is no pinned proxy CA, so the session gets no \
-             trust files and `openmoat proxy` cannot read its HTTPS there",
+            "`openmoat proxy` would read HTTPS to {} (request rules, or `tls: terminate` with \
+             `sandbox.proxy_tls_sessions`), but there is no pinned proxy CA, so the session gets \
+             no trust files and its HTTPS there is not read",
             hosts.join(", ")
         );
         return (None, Some(why));

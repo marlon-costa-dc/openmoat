@@ -23,6 +23,9 @@ use zeroize::Zeroizing;
 
 pub use client::{Endpoint, configured};
 pub use service::Service;
+/// The VM boundary's guard port carries relay requests only (ADR-146).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use wire::REQUEST_MAGIC;
 pub use wire::Reply;
 
 /// What a guard does with the relay variables of its environment.
@@ -55,6 +58,66 @@ pub fn relay(var: &dyn Fn(&str) -> Option<String>, home: Option<&crate::home::Ho
 pub const SOCKET_ENV: &str = "MOAT_GUARD_SOCKET";
 /// The token `moat run` wants with each call.
 pub const TOKEN_ENV: &str = "MOAT_GUARD_TOKEN";
+
+/// Every name under which `openmoat run` gives `base` ([`SOCKET_ENV`] or
+/// [`TOKEN_ENV`]) to `host`: the name itself and, for a host that removes
+/// names from its hooks' environment but always keeps a prefix
+/// (`relay_env_prefix`, ADR-147), the same name under that prefix.
+pub fn names_for(host: Option<openmoat_hosts::Host>, base: &str) -> Vec<String> {
+    let prefixed = host.and_then(|h| h.spec().relay_env_prefix);
+    std::iter::once(base.to_owned())
+        .chain(prefixed.map(|prefix| format!("{prefix}{base}")))
+        .collect()
+}
+
+/// Set the relay's `(socket, token)` on `command`, which starts `host`, under
+/// every name [`names_for`] gives: also under the prefix the host keeps in its
+/// hooks' environment (ADR-147).
+pub fn give(
+    command: &mut std::process::Command,
+    host: Option<openmoat_hosts::Host>,
+    (socket, token): (&str, &str),
+) {
+    for (base, value) in [(SOCKET_ENV, socket), (TOKEN_ENV, token)] {
+        for name in names_for(host, base) {
+            command.env(name, value);
+        }
+    }
+}
+
+/// Every name under which any host could be given `base`: what a tool shell,
+/// an MCP server or a guard the run starts itself must not keep.
+pub fn every_name(base: &str) -> Vec<String> {
+    let mut names = vec![base.to_owned()];
+    for host in openmoat_hosts::Host::EVERY {
+        for name in names_for(Some(host), base) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+/// How a guard installed for `host` reads the relay's variables: each plain
+/// name, else the same name under the host's prefix (ADR-147). Any other
+/// variable is read as it is.
+pub fn lookup(host: openmoat_hosts::Host) -> impl Fn(&str) -> Option<String> {
+    lookup_in(host, |name| std::env::var(name).ok())
+}
+
+/// [`lookup`] over the environment `env` reads.
+pub fn lookup_in(
+    host: openmoat_hosts::Host,
+    env: impl Fn(&str) -> Option<String>,
+) -> impl Fn(&str) -> Option<String> {
+    move |var: &str| {
+        if var != SOCKET_ENV && var != TOKEN_ENV {
+            return env(var);
+        }
+        names_for(Some(host), var).iter().find_map(|name| env(name))
+    }
+}
 
 /// The most one copy of a call's arguments may hold: `moat guard` reads that
 /// much from standard input for each copy a host's payload carries

@@ -11,6 +11,8 @@ use serde::Serialize;
 use crate::home::Home;
 use crate::install::HostConfig;
 
+mod listen;
+
 /// How an agent without a sandbox of its own can get one here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "kebab-case")]
@@ -45,7 +47,7 @@ impl OsSandbox {
 /// What `openmoat run` can do on this system, found once per report: on Linux
 /// finding it starts `bwrap`.
 #[derive(Debug, Clone)]
-pub(super) struct RunHere {
+pub(crate) struct RunHere {
     /// Why `openmoat run` has no sandbox here.
     unavailable: Option<String>,
     /// Why it would refuse a `--write` path outside the project: Linux
@@ -56,19 +58,63 @@ pub(super) struct RunHere {
 }
 
 impl RunHere {
-    pub(super) fn detect() -> Self {
+    pub(crate) fn detect() -> Self {
         Self {
             unavailable: crate::commands::run_unavailable(),
             no_namespace: crate::commands::run_port_only_network().is_some(),
             start: crate::commands::sandboxing_words(),
         }
     }
+
+    /// A system where `openmoat run` works, with a network namespace; for
+    /// the shim tests, which run where `openmoat run` does (Unix).
+    #[cfg(all(test, unix))]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            unavailable: None,
+            no_namespace: false,
+            start: "openmoat run",
+        }
+    }
+}
+
+/// The `openmoat run` command that starts a host here, in parts: what
+/// `openmoat status` prints and what a sandboxed-start shim runs (ADR-106).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RunCommand {
+    /// `openmoat run`, with `--isolate` where plain `run` leaves the project open.
+    pub start: &'static str,
+    /// Each `--write` path.
+    pub writes: Vec<PathBuf>,
+    /// The host's program, by name.
+    pub program: &'static str,
+    /// The arguments it needs before the person's own.
+    pub args: &'static [&'static str],
+    /// The one loopback port it serves (`--listen`, ADR-108 §7).
+    pub listen: Option<u16>,
 }
 
 /// The way to an OS sandbox for `host` on this system.
 pub(super) fn of(home: &Home, host: Host, here: &RunHere) -> Result<OsSandbox> {
+    let run = match command(home, host, here)? {
+        Ok(run) => run,
+        Err(none) => return Ok(none),
+    };
+    let user = crate::home::user_home()?;
+    let command = line(&run, &user);
+    let note = (wrapped_servers(home, host)? > 0)
+        .then(|| "its wrapped MCP servers do not start inside `openmoat run`".to_owned());
+    Ok(OsSandbox::Command { command, note })
+}
+
+/// The `openmoat run` command for `host` here, or why there is none.
+pub(crate) fn command(
+    home: &Home,
+    host: Host,
+    here: &RunHere,
+) -> Result<std::result::Result<RunCommand, OsSandbox>> {
     if let Some(why) = &here.unavailable {
-        return Ok(OsSandbox::Unavailable { why: why.clone() });
+        return Ok(Err(OsSandbox::Unavailable { why: why.clone() }));
     }
     let (program, args, writes) = match host.spec().run {
         RunFacts::Known {
@@ -76,31 +122,54 @@ pub(super) fn of(home: &Home, host: Host, here: &RunHere) -> Result<OsSandbox> {
             args,
             writes,
         } => (program, args, writes),
-        RunFacts::Unknown { why } => return Ok(OsSandbox::Unknown { why }),
+        RunFacts::Unknown { why } => return Ok(Err(OsSandbox::Unknown { why })),
     };
     if here.no_namespace && !writes.is_empty() {
-        return Ok(OsSandbox::Unavailable {
+        return Ok(Err(OsSandbox::Unavailable {
             why: format!(
                 "`openmoat run` has no network namespace here, so it refuses a `--write` path \
                  outside the project, which {} needs; install bubblewrap and allow unprivileged \
                  user namespaces",
                 host.display_name()
             ),
-        });
+        }));
     }
+    let listen = match host.spec().run_listen {
+        Some(serves) => {
+            let settings = HostConfig::for_host(home, host)?.settings_path;
+            match listen::port(&serves, &settings, |name| std::env::var(name).ok()) {
+                Ok(port) => match crate::commands::run_listen_refused_here(port) {
+                    Some(why) => return Ok(Err(OsSandbox::Unavailable { why })),
+                    None => Some(port),
+                },
+                Err(why) => return Ok(Err(OsSandbox::Unavailable { why })),
+            }
+        }
+        None => None,
+    };
     let user = crate::home::user_home()?;
     let mut paths = Vec::with_capacity(writes.len());
     for write in writes {
-        paths.push(path_of(home, host, *write, &user)?);
+        let var = |name: &str| std::env::var(name).ok();
+        paths.push(path_of(home, host, *write, &user, &var)?);
     }
-    let command = line(here.start, &paths, program, args, &user);
-    let note = (wrapped_servers(home, host)? > 0)
-        .then(|| "its wrapped MCP servers do not start inside `openmoat run`".to_owned());
-    Ok(OsSandbox::Command { command, note })
+    Ok(Ok(RunCommand {
+        start: here.start,
+        writes: paths,
+        program,
+        args,
+        listen,
+    }))
 }
 
-/// Where `write` is for `host` here.
-fn path_of(home: &Home, host: Host, write: RunWrite, user: &Path) -> Result<PathBuf> {
+/// Where `write` is for `host` here, the variables read by `var`.
+pub(crate) fn path_of(
+    home: &Home,
+    host: Host,
+    write: RunWrite,
+    user: &Path,
+    var: &dyn Fn(&str) -> Option<String>,
+) -> Result<PathBuf> {
     Ok(match write {
         RunWrite::ConfigDir => HostConfig::for_host(home, host)?.dir().to_path_buf(),
         RunWrite::Home(path) => user.join(path),
@@ -108,7 +177,24 @@ fn path_of(home: &Home, host: Host, write: RunWrite, user: &Path) -> Result<Path
             user.join("Library/Caches").join(name)
         }
         RunWrite::Cache(name) => user.join(".cache").join(name),
+        RunWrite::Variable {
+            variable,
+            otherwise,
+        } => match moved_to(var(variable), user) {
+            Some(path) => path,
+            None => path_of(home, host, *otherwise, user, var)?,
+        },
     })
+}
+
+/// The directory a host's variable names, when it may be granted: an
+/// absolute path that is neither the root, the home `user` nor a folder
+/// that holds it. Anything else is ignored, so a variable can never make a
+/// grant of the whole home (ADR-147).
+fn moved_to(value: Option<String>, user: &Path) -> Option<PathBuf> {
+    let path = PathBuf::from(value?.trim());
+    let holds_home = user.starts_with(&path);
+    (path.is_absolute() && path.parent().is_some() && !holds_home).then_some(path)
 }
 
 /// How many of `host`'s user-level servers run through `moat mcp proxy`, which
@@ -124,16 +210,20 @@ fn wrapped_servers(home: &Home, host: Host) -> Result<usize> {
         .count())
 }
 
-/// `start --write <path>… -- program args…`, a path below `user` as `~/…`.
-fn line(start: &str, paths: &[PathBuf], program: &str, args: &[&str], user: &Path) -> String {
-    let mut words = vec![start.to_owned()];
-    for path in paths {
+/// `start [--listen <port>] --write <path>… -- program args…`, a path below
+/// `user` as `~/…`.
+fn line(run: &RunCommand, user: &Path) -> String {
+    let mut words = vec![run.start.to_owned()];
+    if let Some(port) = run.listen {
+        words.push(format!("--listen {port}"));
+    }
+    for path in &run.writes {
         words.push("--write".to_owned());
         words.push(word(path, user));
     }
     words.push("--".to_owned());
-    words.push(program.to_owned());
-    words.extend(args.iter().map(|a| (*a).to_owned()));
+    words.push(run.program.to_owned());
+    words.extend(run.args.iter().map(|a| (*a).to_owned()));
     words.join(" ")
 }
 
@@ -163,17 +253,56 @@ mod tests {
     #[test]
     fn a_path_below_the_home_is_written_with_a_tilde() {
         let user = Path::new("/Users/me");
-        let line = line(
-            "openmoat run",
-            &[PathBuf::from("/Users/me/.gemini"), PathBuf::from("/x/.y")],
-            "gemini",
-            &["--flag"],
-            user,
-        );
+        let mut run = RunCommand {
+            start: "openmoat run",
+            writes: vec![PathBuf::from("/Users/me/.gemini"), PathBuf::from("/x/.y")],
+            program: "gemini",
+            args: &["--flag"],
+            listen: None,
+        };
         assert_eq!(
-            line,
+            line(&run, user),
             "openmoat run --write ~/.gemini --write /x/.y -- gemini --flag"
         );
+        run.listen = Some(18789);
+        assert_eq!(
+            line(&run, user),
+            "openmoat run --listen 18789 --write ~/.gemini --write /x/.y -- gemini --flag"
+        );
+    }
+
+    /// A host's variable moves a write path only to a directory that does not
+    /// hold the home: a value of `/`, the home itself or a folder above it, or
+    /// a relative path, falls back to the default, so no variable makes a
+    /// `--write` of the whole home (ADR-147).
+    #[cfg(unix)]
+    #[test]
+    fn a_variable_moves_a_write_path_only_below_or_beside_the_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("state"));
+        let user = Path::new("/Users/me");
+        let write = RunWrite::Variable {
+            variable: "MADE_UP_CACHE_HOME",
+            otherwise: &RunWrite::Home(".made-up-cache"),
+        };
+        let at = |value: Option<&str>| {
+            let var = |name: &str| {
+                value
+                    .filter(|_| name == "MADE_UP_CACHE_HOME")
+                    .map(str::to_owned)
+            };
+            path_of(&home, Host::EVERY[0], write, user, &var).unwrap()
+        };
+        let fallback = PathBuf::from("/Users/me/.made-up-cache");
+        assert_eq!(at(None), fallback);
+        assert_eq!(
+            at(Some("/runner/tmp/cache")),
+            PathBuf::from("/runner/tmp/cache")
+        );
+        assert_eq!(at(Some("/Users/me/x")), PathBuf::from("/Users/me/x"));
+        for wide in ["/", "/Users", "/Users/me", "/Users/me/", "relative/dir", ""] {
+            assert_eq!(at(Some(wide)), fallback, "{wide}");
+        }
     }
 
     #[test]

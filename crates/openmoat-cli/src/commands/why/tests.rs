@@ -96,7 +96,7 @@ fn a_deny_names_its_rule_where_it_is_and_how_only_a_person_changes_it() {
     assert_eq!(rule.source.as_deref(), Some("~/.moat/policy.yaml:5"));
     assert_eq!(rule.origin, "your policy");
     assert!(
-        e.change[0].contains("only you can change it, with `openmoat edit`"),
+        e.change[0].contains("only you can change it, with `openmoat policy edit`"),
         "{:?}",
         e.change
     );

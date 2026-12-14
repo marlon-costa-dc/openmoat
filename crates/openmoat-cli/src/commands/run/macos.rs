@@ -2,22 +2,21 @@
 //! profile generated for the session (`crate::sandbox::seatbelt`). Before
 //! macOS 13 it refuses (exit 64): `sandbox-exec` there cannot read the profile.
 //!
-//! The Isolated tier here needs a Linux guest, since Seatbelt does not nest
-//! and bubblewrap is Linux-only (ADR-018). ADR-023 picks Apple's
-//! `containerization` toolchain for that; today `moat run --isolate` on macOS
-//! is still a stub that refuses to run the agent (exit 64), reporting either
-//! that `container` is missing or that the full implementation is still
-//! coming. It never falls back to the Lightweight tier.
+//! The Isolated tier here is a Linux guest of Virtualization.framework
+//! (ADR-146, a preview), which `--isolate` and `--vm` both start:
+//! `vm/macos/boot.rs`. It never starts by default, needs the image the
+//! person pins in `sandbox.vm`, and refuses (exit 64) where it cannot start,
+//! never falling back to the Seatbelt tier.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, ExitStatus};
 
 use anyhow::{Context as _, Result, bail};
-use openmoat_core::boundary::{LaunchCheck, Mechanism, NetworkMode, Restriction};
+use openmoat_core::boundary::{LaunchCheck, Mechanism, NetworkMode, Restriction, VmBoundary};
 use openmoat_core::{EvalContext, Policy};
 
+use super::vm::macos::boot::{self, Prepared};
 use crate::cli::IsolatedArgs;
-use crate::environment::find_in;
 use crate::exit::Code;
 use crate::os_version;
 use crate::sandbox::{Grants, Report, seatbelt_profile};
@@ -26,15 +25,15 @@ use crate::sandbox::{Grants, Report, seatbelt_profile};
 /// it, but Codex, Claude Code and Chromium still start their sandboxes with it.
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
-/// The command the Isolated tier on macOS will drive once the implementation
-/// lands (ADR-023): Apple's `containerization` CLI, which boots the Linux
-/// guest and projects the virtiofs mounts.
-const CONTAINER: &str = "container";
+/// The Isolated tier here is the VM boundary (ADR-146).
+pub const ISOLATED_IS_VM: bool = true;
 
-/// The agent, ready to start in its sandbox.
+/// The agent, ready to start in its sandbox: under `sandbox-exec`, or in
+/// the guest when `vm` is set.
 pub struct Confined {
     command: Command,
     report: Report,
+    vm: Option<Prepared>,
 }
 
 pub fn confine(
@@ -57,23 +56,28 @@ pub fn confine(
     Ok(Confined {
         command,
         report: generated.report,
+        vm: None,
     })
 }
 
-/// The Isolated tier on macOS (ADR-023, #175): a stub until the Apple
-/// Virtualization implementation lands. Refuses with a clear reason so no
-/// one is surprised by half-work.
-///
-/// - `container` not on `PATH`: exit 64 with the install hint.
-/// - `container` on `PATH`: exit 64 with "not yet implemented, see ADR-023".
-///
-/// Never a silent fallback to the Lightweight tier; the owner asked for the
-/// Isolated boundary, so refusing is fail-closed.
-pub fn isolate(_: &Policy, _: &EvalContext, _: Grants, _: &Path, _: &Path) -> Result<Confined> {
-    bail!(
-        "{}",
-        stub_message(&crate::environment::absolute_search_path(), CONTAINER)
-    )
+/// The Isolated tier on macOS: the agent in a Linux guest (ADR-146). The
+/// image's digests, the command line, the shares and the covers are checked
+/// and built here, before anything starts; a problem refuses (exit 64) and
+/// never falls back to the Seatbelt tier. The guest has no `~/.moat` at all,
+/// so `state` needs no check.
+pub fn isolate(
+    policy: &Policy,
+    ctx: &EvalContext,
+    grants: Grants,
+    program: &Path,
+    _state: &Path,
+) -> Result<Confined> {
+    let prepared = boot::prepare(policy, ctx, grants)?;
+    Ok(Confined {
+        command: Command::new(program),
+        report: Report::default(),
+        vm: Some(prepared),
+    })
 }
 
 pub fn inside(_: &IsolatedArgs) -> Result<Code> {
@@ -98,16 +102,91 @@ pub fn unavailable() -> Option<String> {
 /// How macOS holds the network: the profile allows the proxy's address alone.
 pub const NETWORK: NetworkMode = NetworkMode::Profile;
 
+/// Why `openmoat run --listen` is refused on macOS (ADR-108 §7, ADR-122):
+/// Seatbelt's `local ip "localhost:PORT"` filter lets a bind to every address
+/// (`0.0.0.0`) on the port through too, as the end-to-end test found on macOS
+/// 15, so the port could be reachable from the network, not only from this
+/// machine. No other filter form names that address, and guard sockets held
+/// by `openmoat run` would end with it while a process the agent left behind
+/// keeps the sandbox (ADR-122).
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "one signature on every platform: Linux's lets `--listen` through"
+)]
+pub fn listen_refused_here(port: u16) -> Option<String> {
+    Some(format!(
+        "`openmoat run --listen {port}` is refused on macOS: its sandbox cannot keep a \
+         listening port to this machine (a bind to every address on port {port} would go \
+         through too), so the port could be reachable from the network. Start the agent \
+         without `openmoat run`, under its hook, with the same command after `--`; \
+         docs/SANDBOX.md#openclaw-under-openmoat-run and ADR-122 say why"
+    ))
+}
+
+/// None: the tool-shell wrapper (ADR-075) works here.
+pub const TOOL_SHELL_GAP: Option<&str> = None;
+
+/// None: no name lookup leaves but through the proxy (ADR-135). The Seatbelt
+/// profile allows outbound connections to the proxy's address alone and no
+/// Mach service that resolves names (`mDNSResponder`'s), and `run/bypass`
+/// tests a lookup failing.
+pub const LOOKUPS_GAP: Option<&str> = None;
+
+/// `openmoat mcp wrap` starts servers under `openmoat run` by default here.
+pub const MCP_SANDBOX_BY_DEFAULT: bool = true;
+
 /// The restriction a macOS run plans (ADR-089): the Seatbelt profile.
 /// `sandbox-exec` reports nothing back and there is no `/proc`, so it is
 /// never marked applied or tested; the profile is what `openmoat sandbox
-/// show` prints.
+/// show` prints. A run in the guest (`isolated`) has none of the host's:
+/// the record's `vm` section and the VM table hold it (ADR-146).
 pub fn restrictions(
-    _isolated: bool,
+    isolated: bool,
     _port_only: bool,
     _kernel: Option<&crate::sandbox::landlock::abi::Kernel>,
+    _agent_account: crate::agent_account::RunAs,
 ) -> Vec<Restriction> {
+    if isolated {
+        return Vec::new();
+    }
     vec![Restriction::planned(Mechanism::Seatbelt, true, true)]
+}
+
+/// The person's own user: the agent account is Windows' (ADR-129).
+pub fn agent_account(_state: &Path) -> crate::agent_account::RunAs {
+    crate::agent_account::RunAs::Person
+}
+
+/// None: the proxy takes any free loopback port; only the Windows agent
+/// account's network filters fix a range (ADR-129).
+pub fn proxy_ports(_state: &Path) -> Option<[u16; 2]> {
+    None
+}
+
+/// Where `xcode-select` keeps the active developer directory: a link to it.
+const XCODE_SELECT_LINK: &str = "/var/db/xcode_select_link";
+
+/// The active developer directory, as `xcrun` finds it, for the session's
+/// read roots (ADR-147): `/usr/bin/make`, `git`, `clang` and the other tools
+/// in `/usr/bin` are shims that load `libxcrun.dylib` from it, and fail when
+/// it cannot be read. `DEVELOPER_DIR` when set, else the link `xcode-select
+/// -s` writes, resolved; an Xcode bundle (`/Applications/Xcode_16.4.app/
+/// Contents/Developer`) is given whole, as the default policy gives
+/// `/Applications/Xcode.app`, since its toolchains and SDKs are inside it.
+/// The Command Line Tools in `/Library/Developer` are a read root already.
+pub fn developer_dir() -> Option<std::path::PathBuf> {
+    let named = std::env::var_os("DEVELOPER_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::fs::read_link(XCODE_SELECT_LINK).ok())?;
+    let dir = std::fs::canonicalize(named).ok()?;
+    Some(bundle_of(&dir).unwrap_or(dir))
+}
+
+/// The `.app` bundle `dir` is in, if any.
+fn bundle_of(dir: &Path) -> Option<std::path::PathBuf> {
+    dir.ancestors()
+        .find(|a| a.extension().is_some_and(|e| e == "app"))
+        .map(Path::to_path_buf)
 }
 
 /// None: Landlock is Linux's (ADR-082).
@@ -125,8 +204,9 @@ pub fn no_network_namespace() -> Option<String> {
     None
 }
 
-/// No Isolated tier to start by default until ADR-023's lands: Seatbelt
-/// denies paths inside the project already, and `--isolate` refuses here.
+/// No Isolated tier to start by default: the guest needs an image the
+/// person pins (ADR-146), so only `--isolate` or `--vm` starts it, and
+/// Seatbelt denies paths inside the project already.
 pub fn isolation() -> super::isolation::Offered {
     super::isolation::Offered::Not
 }
@@ -134,6 +214,11 @@ pub fn isolation() -> super::isolation::Offered {
 /// None: Seatbelt denies paths inside the project, so plain `moat run` has
 /// no Linux-only gap to name (`tier.rs`).
 pub fn bubblewrap() -> Option<bool> {
+    None
+}
+
+/// None: no agent sandbox here uses user namespaces.
+pub fn bubblewrap_userns() -> Option<std::result::Result<(), String>> {
     None
 }
 
@@ -223,12 +308,29 @@ impl Confined {
         false
     }
 
+    /// The person's own user: the agent account is Windows' (ADR-129).
+    #[expect(
+        clippy::unused_self,
+        reason = "the method every platform's `Confined` has; Windows' reads itself"
+    )]
+    pub fn agent_account(&self) -> crate::agent_account::RunAs {
+        crate::agent_account::RunAs::Person
+    }
+
     /// Start the agent under `sandbox-exec`, tell `on_launch` it started
     /// (with no check to give: no `/proc` here), and wait for it.
+    /// The record's `vm` section, for a run in the guest.
+    pub fn vm_boundary(&self) -> Option<VmBoundary> {
+        self.vm.as_ref().map(Prepared::record)
+    }
+
     pub fn status(
         mut self,
         on_launch: impl FnOnce(Option<LaunchCheck>) -> Result<()>,
     ) -> Result<ExitStatus> {
+        if let Some(vm) = self.vm.take() {
+            return vm.run(&self.command, on_launch);
+        }
         // Seatbelt does not check a file opened before the profile applies.
         super::inherited::close_on_exec()?;
         let mut child = self.command.spawn().context("starting sandbox-exec")?;
@@ -269,50 +371,15 @@ fn refusal(reason: &str) -> String {
     )
 }
 
-/// What `moat run --isolate` tells the user on macOS today, with `#175` in
-/// it so hosts and tests can match on it as they did before.
-fn stub_message(path: &[PathBuf], program: &str) -> String {
-    let found = find_in(path, &[], program);
-    if found.is_some() {
-        format!(
-            "`openmoat run --isolate` on macOS: not yet implemented, see ADR-023 (#175). `{program}` \
-             is installed; the virtualization work ships in follow-up PRs. For now the Isolated \
-             tier is Linux-only; `openmoat run` without --isolate is the Lightweight tier"
-        )
-    } else {
-        format!(
-            "`openmoat run --isolate` on macOS needs Apple's `containerization` toolchain (ADR-023, \
-             #175): `{program}` is not on PATH. Install it with `brew install --cask container` \
-             or from https://github.com/apple/container/releases, then re-run. Refusing rather \
-             than starting the agent in a weaker tier"
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::fs::{self, File};
-    use std::os::unix::fs::PermissionsExt as _;
-    use std::path::PathBuf;
-
     use super::*;
 
-    /// A directory with one executable called `name`, as `PATH` would list it.
-    fn with_executable(dir: &Path, name: &str) -> PathBuf {
-        let bin = dir.join(name);
-        File::create(&bin).expect("creating a fake `container` binary");
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))
-            .expect("marking it executable");
-        dir.to_path_buf()
-    }
-
-    /// The stub never exits 0 or 2: hosts rely on these exit codes
-    /// (ADR-004), and the owner picked exit 64 for refusing to start.
     #[test]
-    fn exit_code_contract_is_64_whichever_branch_the_stub_takes() {
-        // The CLI maps `Err(_)` from `isolate()` to `Code::Usage` (64) in
-        // `main.rs`; this test asserts the mapping stays in that enum.
-        assert_eq!(Code::Usage as u8, 64);
+    fn a_seatbelt_run_plans_seatbelt_and_a_guest_run_plans_its_own_table() {
+        let person = crate::agent_account::RunAs::Person;
+        assert_eq!(restrictions(false, false, None, person).len(), 1);
+        assert_eq!(restrictions(true, false, None, person), Vec::new());
     }
 
     #[test]
@@ -330,56 +397,26 @@ mod tests {
         assert!(!message.contains("unbound variable"), "{message}");
     }
 
+    /// An Xcode bundle is given whole; a directory outside one as it is.
+    #[test]
+    fn the_developer_directory_is_its_bundle() {
+        let xcode = Path::new("/Applications/Xcode_16.4.app/Contents/Developer");
+        assert_eq!(
+            bundle_of(xcode),
+            Some(std::path::PathBuf::from("/Applications/Xcode_16.4.app"))
+        );
+        assert_eq!(
+            bundle_of(Path::new("/Library/Developer/CommandLineTools")),
+            None
+        );
+    }
+
     /// Only terminal devices, never `/dev/tty` or another device; under
     /// `cargo test` the streams are usually pipes, so often none.
     #[test]
     fn the_terminals_are_the_streams_own_ttys() {
         for terminal in terminals() {
             assert!(terminal.starts_with("/dev/ttys"), "{terminal}");
-        }
-    }
-
-    #[test]
-    fn missing_container_points_at_the_install_command() {
-        let dir = tempfile::tempdir().expect("a scratch dir");
-        let path = vec![dir.path().to_path_buf()];
-        let message = stub_message(&path, "container-not-here");
-        assert!(message.contains("ADR-023"), "{message}");
-        assert!(message.contains("#175"), "{message}");
-        assert!(
-            message.contains("brew install --cask container"),
-            "{message}"
-        );
-        assert!(
-            !message.contains("not yet implemented"),
-            "missing is a different branch: {message}"
-        );
-    }
-
-    #[test]
-    fn present_container_says_not_yet_implemented() {
-        let dir = tempfile::tempdir().expect("a scratch dir");
-        let path = vec![with_executable(dir.path(), "container")];
-        let message = stub_message(&path, "container");
-        assert!(message.contains("ADR-023"), "{message}");
-        assert!(message.contains("#175"), "{message}");
-        assert!(message.contains("not yet implemented"), "{message}");
-        assert!(
-            !message.contains("brew install"),
-            "present is a different branch: {message}"
-        );
-    }
-
-    #[test]
-    fn stub_message_never_promises_a_lightweight_fallback() {
-        // Fail-closed (ADR-018): the Isolated tier never silently downgrades.
-        let dir = tempfile::tempdir().expect("a scratch dir");
-        let missing = stub_message(&[dir.path().to_path_buf()], "nope");
-        let present = stub_message(&[with_executable(dir.path(), "container")], "container");
-        for message in [missing, present] {
-            let lowered = message.to_lowercase();
-            assert!(!lowered.contains("falls back"), "{message}");
-            assert!(!lowered.contains("falling back"), "{message}");
         }
     }
 }

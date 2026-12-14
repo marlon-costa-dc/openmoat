@@ -51,9 +51,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # `capture-payloads`: `openmoat guard` copies each payload a real agent
       # sends into OPENMOAT_CAPTURE_DIR, for the adapters' captured fixtures
-      # (scripts/ci/latest-agents/README.md, "Captured payloads"). No release
-      # build has the feature.
-      - run: cargo build --locked --release -p openmoat --bin openmoat --features capture-payloads
+      # (scripts/ci/latest-agents/README.md, "Captured payloads").
+      # `confined-fake-model`: `openmoat run`'s proxy reaches the one loopback
+      # fake model API OPENMOAT_CONFINED_FAKE_MODEL names, for the confined step
+      # (README "Under `openmoat run`", ADR-136). No release build has either.
+      - run: cargo build --locked --release -p openmoat --bin openmoat --features capture-payloads,confined-fake-model
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openmoat-${{ runner.os }}
@@ -115,6 +117,34 @@ jobs:
           # strace: which hook file Antigravity CLI opens (latest-agents.sh, agy_diagnose).
           bash scripts/ci/apt-install.sh bubblewrap socat strace
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # Claude Code's sandbox fails under Ubuntu's bwrap-userns-restrict, which the runner
+      # loads: its unpriv_bwrap takes every capability from what /usr/bin/bwrap starts, so
+      # the nested user namespace Claude Code's seccomp step makes cannot write
+      # /proc/self/setgroups (#784). Claude Code's sandboxing docs, "Add an AppArmor profile
+      # for bubblewrap", give its own profile for /usr/bin/bwrap; both name the profile
+      # `bwrap`, so Ubuntu's is disabled first (Ubuntu's way: a link in disable/, then -R).
+      # Claude Code's job only; it never fails the job.
+      - name: AppArmor profile for bwrap from Claude Code's sandboxing docs
+        if: runner.os == 'Linux' && matrix.agent == 'claude-code'
+        continue-on-error: true
+        run: |
+          if [ -e /etc/apparmor.d/bwrap-userns-restrict ]; then
+            sudo mkdir -p /etc/apparmor.d/disable
+            sudo ln -sf /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/
+            sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict || true
+          fi
+          sudo tee /etc/apparmor.d/bwrap > /dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+            include if exists <local/bwrap>
+          }
+          EOF
+          sudo systemctl reload apparmor || sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          sudo aa-status 2>/dev/null | grep -i bwrap || true
+          sysctl kernel.apparmor_restrict_unprivileged_unconfined 2>/dev/null || true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: openmoat-${{ runner.os }}
@@ -137,7 +167,7 @@ jobs:
 
   report:
     name: report
-    needs: agent
+    needs: [plan, agent]
     if: always() && needs.agent.result != 'skipped'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -156,27 +186,51 @@ jobs:
           RESULTS: ${{ runner.temp }}/results
           ON_MAIN: ${{ github.ref == 'refs/heads/main' }}
           AGENT_RESULT: ${{ needs.agent.result }}
+          MATRIX: ${{ needs.plan.outputs.matrix }}
         run: |
           shopt -s nullglob
           results=("$RESULTS"/*/result.json)
           {
             echo "## Latest agents"
             echo
-            echo "| agent | runner | installed | checked against | outcome | failed step |"
-            echo "|---|---|---|---|---|---|"
+            echo "| agent | runner | installed | checked against | outcome | failed step | under openmoat run |"
+            echo "|---|---|---|---|---|---|---|"
             for f in "${results[@]}"; do
-              jq -r '"| \(.agent) | \(.os) | \(.version | gsub("[^0-9A-Za-z.+_-]"; "")) | \(.checked) | \(.outcome) | \(if .outcome == "failed" then .step else "" end) |"' "$f"
+              jq -r '"| \(.agent) | \(.os) | \(.version | gsub("[^0-9A-Za-z.+_-]"; "")) | \(.checked) | \(.outcome) | \(if .outcome == "failed" then .step else "" end) | \(.confined // "not-run") |"' "$f"
             done
             echo
             echo "A version newer than the checked one is reported, not failed: read that release's changes."
           } >> "$GITHUB_STEP_SUMMARY"
+          # An agent whose every planned runner passed on main closes the issue this job
+          # opened for it; a runner that was cancelled wrote no result, so it proves nothing.
+          if [ "$ON_MAIN" = true ]; then
+            gh issue list --repo "$REPO" --state open --limit 200 --search 'in:title "breaks OpenMoat"' \
+              --json number,title > "$RUNNER_TEMP/open-pass.json"
+            for agent in $(jq -r '[.include[].agent] | unique[]' <<<"$MATRIX"); do
+              want=$(jq --arg a "$agent" '[.include[] | select(.agent == $a)] | length' <<<"$MATRIX")
+              got=$(jq -s --arg a "$agent" '[.[] | select(.agent == $a and .outcome == "passed")] | length' "${results[@]}" /dev/null)
+              [ "$got" -eq "$want" ] || continue
+              number=$(jq -r --arg a "$agent" '[.[] | select(.title | startswith("latest " + $a + " ")) | select(.title | endswith(" breaks OpenMoat"))] | first | .number // empty' "$RUNNER_TEMP/open-pass.json")
+              [ -n "$number" ] || continue
+              gh issue close "$number" --repo "$REPO" --comment "Every runner of \`$agent\` passed in $RUN_URL on main."
+              echo "closed #$number: $agent passes"
+            done
+          fi
+          # Not checked: npm's attestations service failed twice, so the agent was not run
+          # (scripts/ci/latest-agents/README.md, "When it fails"). Named, never an issue.
+          not_checked=$(jq -s -r '[.[] | select(.outcome == "not-checked") | "\(.agent) (\(.os))"] | unique | join(", ")' "${results[@]}" /dev/null)
+          [ -z "$not_checked" ] || echo "::warning::not checked, npm's attestations service failed: $not_checked"
           failed=$(jq -s -r '[.[] | select(.outcome == "failed") | .agent] | unique | .[]' "${results[@]}" /dev/null)
           if [ -z "$failed" ]; then
             if [ "$AGENT_RESULT" != success ]; then
               echo "::error::an agent job ended $AGENT_RESULT without writing its result; read the run"
               exit 1
             fi
-            echo "every agent passed"
+            if [ -n "$not_checked" ]; then
+              echo "no agent failed; not checked: $not_checked"
+            else
+              echo "every agent passed"
+            fi
             exit 0
           fi
           if [ "$ON_MAIN" != true ]; then

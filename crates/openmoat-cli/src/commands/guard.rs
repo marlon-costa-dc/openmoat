@@ -4,50 +4,58 @@
 //! Every failure path produces a `deny` response and exit code 2: a kernel
 //! that cannot evaluate must not let the action through.
 
-use std::io::{self, Read as _, Write as _};
-use std::sync::{Mutex, PoisonError};
+use std::io::{self, Write as _};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use openmoat_audit::KnownSecrets;
-use openmoat_core::rule_id::{APPROVED_SESSION, KERNEL_ERROR, UNGOVERNED};
+use openmoat_core::rule_id::{APPROVED_SESSION, HOOK_DEADLINE, KERNEL_ERROR, UNGOVERNED};
 use openmoat_core::{CompiledPolicy, Decision, Verdict};
 use openmoat_hosts::{HookEvent, HookRequest, Host};
 use record::Recorded;
 use relayed::relayed;
+use stdin::read_stdin;
 
 use crate::approvals::{self, Grants};
 use crate::cli::GuardArgs;
 use crate::context;
 use crate::environment::{Snapshot, WithOwnBinary};
 use crate::exit::Code;
-use crate::guard_relay::{self, MAX_PAYLOAD_BYTES};
+use crate::guard_relay;
 use crate::hangs::{self, Phase};
 use crate::home::Home;
-use crate::install::GUARD_BUDGET_S;
 use crate::integrity::{self, Drift};
 use crate::realpath::FsPathResolver;
 use crate::{notice, push, render, secrets, session_code, taint, time};
 
 mod capture;
 mod config_change;
+mod deadline;
 mod drift;
 mod entry;
 mod loaded;
+mod mcp_flow;
 mod placed;
 mod plugin;
 mod post_tool_use;
 mod record;
 mod relayed;
 mod required;
+mod session_end;
 mod session_start;
+mod shown;
+mod stdin;
 mod unattended;
-pub(crate) mod unseen;
+mod unbuilt;
+mod unseen;
 
-/// How far into [`GUARD_BUDGET_S`] the session's taint may be folded, leaving
-/// time to record: a session too long to fold in time is denied with a
-/// recorded reason, its progress kept, rather than by the budget's deny.
-pub(crate) const TAINT_BUDGET: Duration = Duration::from_secs(GUARD_BUDGET_S * 2 / 3);
+/// How far into its host's deadline ([`deadline::of`]) the session's taint
+/// may be folded, leaving time to record: a session too long to fold in time
+/// is denied with a recorded reason, its progress kept, rather than by the
+/// deadline's deny.
+pub(crate) fn taint_budget(host: Host) -> Duration {
+    deadline::of(host) * 2 / 3
+}
 
 /// The least time a call that got here late on a loaded machine still gets to
 /// read on a few events from its session's cache row.
@@ -57,6 +65,15 @@ pub fn run(args: &GuardArgs) -> Code {
     let host = args.host;
     entry::set(args.event.clone());
     entry::set_package(args.plugin);
+    // First, before anything that touches a file: whatever blocks below, the
+    // host gets a deny before its own time limit (ADR-120). A heartbeat
+    // decides no call.
+    if !args.heartbeat
+        && let Err(error) = deny_at_deadline(host, Instant::now(), args.home.is_some())
+    {
+        let error = anyhow::Error::new(error).context("starting the guard's deadline");
+        return respond(host, &HookEvent::default(), &kernel_error(&error));
+    }
     // The hook's command line names the state directory; the environment the
     // host gave the hook does not get to (ADR-071).
     if let Some(word) = &args.home
@@ -76,9 +93,6 @@ pub fn run(args: &GuardArgs) -> Code {
     }
     if args.heartbeat {
         return loaded::report(host);
-    }
-    if !args.plugin {
-        deny_when_over_budget(host, Instant::now());
     }
     // A panic would exit 101, which Claude Code treats as a non-blocking hook
     // failure, i.e. the call would proceed. Turn it into an explicit deny.
@@ -115,33 +129,57 @@ fn fault_point(point: &str) {
 fn fault_point(_: &str) {}
 
 /// A hook the host times out counts as failed, and most hosts then run the
-/// call, so after [`GUARD_BUDGET_S`] the guard denies on its own, in the
-/// default event's format; exit 2 denies whatever the event. The deny goes to
-/// the side file of [`hangs`], not the audit log: what is stuck may be the log.
-/// The line names the phase the guard was in and how long it had run, so a
-/// slow machine can be told from a stuck step. Exiting while the main thread is
+/// call, so at its host's deadline ([`deadline::of`], below every time limit
+/// the host was given) the guard denies on its own (ADR-120): in the form of
+/// the payload's event once it was read ([`deadline::saw`]), else the default
+/// event's; exit 2 denies whatever the event. The deny is recorded first in
+/// the side file of [`hangs`], which names the phase the guard was in and how
+/// long it had run, so a slow machine can be told from a stuck step; then,
+/// where the audit log can still be written, as a row with rule
+/// `hook-deadline`. Both are waited for a bounded time only: what is stuck may
+/// be the log. `pin_named`: the hook command names a state directory, which
+/// nothing is written to before it is pinned. Exiting while the main thread is
 /// inside the audit store's `BEGIN IMMEDIATE` is deliberate (fail closed): the
 /// OS drops the write lock, and the next open of the log drops the unfinished row.
-fn deny_when_over_budget(host: Host, started: Instant) {
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(GUARD_BUDGET_S));
+fn deny_at_deadline(installed_for: Host, started: Instant, pin_named: bool) -> io::Result<()> {
+    let after = deadline::of(installed_for);
+    deadline::arm(after, move || {
         let phase = hangs::current();
-        let decision = kernel_error(&anyhow::Error::msg(format!(
-            "no decision within {GUARD_BUDGET_S} s"
-        )));
-        if let Some(code) = answer_once(host, &Answer::To(&HookEvent::default()), &decision) {
-            if let Ok(home) = Home::locate() {
+        let (host, event) = deadline::seen(installed_for);
+        let decision = deadline_deny(after, phase);
+        if let Some(code) = answer_once(host, &Answer::To(&event), &decision) {
+            if (!pin_named || crate::home::is_pinned())
+                && let Ok(home) = Home::locate()
+            {
                 let elapsed_ms = started.elapsed().as_millis();
-                hangs::record(&home, host, time::now_ms(), phase, elapsed_ms);
+                let row = record::deadline_row(home.clone(), host, &decision);
+                hangs::record(&home, host, (time::now_ms(), phase, elapsed_ms), row);
             }
             std::process::exit(code as i32);
         }
-    });
+    })
 }
 
-/// Whether a response was written: the decision's or the budget's deny,
-/// whichever comes first. The guard answers once.
-static RESPONDED: Mutex<bool> = Mutex::new(false);
+/// The deny the deadline answers with: `kernel-error`, whose words and page
+/// the block message uses, and `hook-deadline`, which says why.
+fn deadline_deny(after: Duration, phase: Phase) -> Decision {
+    let waited = if after.subsec_millis() == 0 {
+        format!("{} s", after.as_secs())
+    } else {
+        format!("{} ms", after.as_millis())
+    };
+    let mut decision = kernel_error(&anyhow::Error::msg(format!(
+        "no decision within {waited} (while {}), so it is denied before the agent's own time \
+         limit could run it",
+        phase.doing()
+    )));
+    decision.rules.push(HOOK_DEADLINE.to_owned());
+    decision
+}
+
+/// The one answer the guard writes: the decision's or the deadline's deny,
+/// whichever comes first.
+static GATE: deadline::Gate = deadline::Gate::new();
 
 /// [`answer_once`]; when the budget's deny came first, its exit code.
 fn respond(host: Host, event: &HookEvent, decision: &Decision) -> Code {
@@ -158,11 +196,11 @@ enum Answer<'a> {
 /// Write `decision` for `answer` and return the exit code that goes with it, or
 /// `None` when a response was already written.
 fn answer_once(host: Host, answer: &Answer<'_>, decision: &Decision) -> Option<Code> {
-    let mut responded = RESPONDED.lock().unwrap_or_else(PoisonError::into_inner);
-    if *responded {
-        return None;
-    }
-    *responded = true;
+    GATE.once(|| write_answer(host, answer, decision))
+}
+
+/// Write `decision` for `answer`, holding [`GATE`]; the exit code that goes with it.
+fn write_answer(host: Host, answer: &Answer<'_>, decision: &Decision) -> Code {
     let response = match answer {
         Answer::For(request) => host.render_response_for(request, decision),
         Answer::To(event) => host.render_response(event, decision),
@@ -178,9 +216,9 @@ fn answer_once(host: Host, answer: &Answer<'_>, decision: &Decision) -> Option<C
         // Without a response the host falls back to its own default, which
         // may be to proceed; exit 2 is the one signal every host honours.
         eprintln!("moat: could not write the hook response: {error}");
-        return Some(Code::Deny);
+        return Code::Deny;
     }
-    Some(match decision.verdict {
+    match decision.verdict {
         Verdict::Allow | Verdict::Defer | Verdict::Review => Code::Ok,
         // `Deny`, and any verdict added to the core later, blocks the call.
         _ => {
@@ -191,7 +229,7 @@ fn answer_once(host: Host, answer: &Answer<'_>, decision: &Decision) -> Option<C
             );
             deny_code(host)
         }
-    })
+    }
 }
 
 /// The exit code of a deny whose response was written: 2, or 0 for a host
@@ -213,7 +251,7 @@ fn decide_and_respond(installed_for: Host, by_run: bool, event: &mut HookEvent) 
     // Inside `moat run` the sandbox holds no OpenMoat home: the run decides
     // (ADR-028). Only there: a guard that can open its lock, or that no sandbox
     // of `openmoat run` holds, decides itself whatever its environment says.
-    let env = |var: &str| std::env::var(var).ok();
+    let env = guard_relay::lookup(installed_for);
     let stray_relay = match guard_relay::relay(&env, Home::locate().ok().as_ref()) {
         guard_relay::Relay::Inside(endpoint) => return relayed(installed_for, endpoint, started),
         guard_relay::Relay::Outside => true,
@@ -230,6 +268,7 @@ fn decide_and_respond(installed_for: Host, by_run: bool, event: &mut HookEvent) 
             // The Continue CLI runs the Claude Code hook but cannot prompt.
             host = installed_for.sender(&payload, entry::caller_set());
             *event = host.event_of_as(&payload, entry::event());
+            deadline::saw(host, event);
             // What a call returned: nothing to decide or record (ADR-057).
             if matches!(event, HookEvent::PostToolUse { .. }) {
                 return post_tool_use::answer(host, &payload, event);
@@ -338,7 +377,7 @@ fn evaluate(
     out: &mut Evaluated,
     (started, within_run): (Instant, bool),
 ) -> Result<(Option<HookRequest>, Decision)> {
-    hangs::enter(Phase::Lock);
+    hangs::enter(Phase::Parse);
     let request = host
         .parse_request_as(payload, entry::event())
         .context("parsing hook payload")?;
@@ -349,6 +388,10 @@ fn evaluate(
         let env = |name: &str| std::env::var_os(name);
         let (decision, pending) = session_start::decision(&home, &request, &env, within_run)?;
         out.proxy_credential = pending;
+        return Ok((Some(request), decision));
+    }
+    if let HookEvent::SessionEnd { .. } = &request.event {
+        let decision = session_end::decision(&request, within_run);
         return Ok((Some(request), decision));
     }
     if let HookEvent::ConfigChange {
@@ -364,6 +407,7 @@ fn evaluate(
     // files drifted would tell whoever tampered that nothing noticed. Drift of
     // only Claude Code toggles and permission lists changes no decision, so the
     // call is decided as usual and the drift recorded (`integrity/relaxed.rs`).
+    hangs::enter(Phase::Lock);
     let verified = integrity::check(&home)?;
     if let Some(decision) = verified.checked.deny {
         return Ok((Some(request), decision));
@@ -371,6 +415,7 @@ fn evaluate(
     out.drifted = verified.checked.relaxed;
     // From here each pinned state file is read as the lock check matched it.
     let home = verified.home;
+    hangs::enter(Phase::Placed);
     let request = placed::placed(&home, host, request, &out.drifted)?;
     // A server whose definition a person has not accepted runs a command
     // nobody reviewed; only its own tool calls are held back (ADR-026).
@@ -398,8 +443,14 @@ fn evaluate(
         .context("resolving working directory")?;
     hangs::enter(Phase::Context);
     let ctx = context::eval_context(&home, Some(&cwd), None)?;
-    let policy = crate::repo::effective_policy(&home, &ctx)?;
-    out.known = secrets::known(&policy.secrets, &ctx.home)?;
+    // The decoy keys a person had `init` plant (ADR-106): their paths are the
+    // first deny rule, their values masked and refused below.
+    let decoys = crate::canary::Record::load(&home)?.decoys();
+    hangs::enter(Phase::Policy);
+    let mut policy = crate::repo::effective_policy(&home, &ctx)?;
+    decoys.guard(&mut policy);
+    hangs::enter(Phase::Secrets);
+    out.known = secrets::known_with(&policy.secrets, &ctx.home, &decoys.values)?;
     out.unattended = policy.unattended();
     // An agent below the level the policy requires gets no decision but this
     // deny, on every call (ADR-064); nothing to read when none is required.
@@ -412,9 +463,11 @@ fn evaluate(
     if let Some(decision) = required::unmet(&call, &policy) {
         return Ok((Some(request), decision));
     }
+    hangs::enter(Phase::Snapshot);
     let snapshot = Snapshot::load_in(&home)?;
     hangs::enter(Phase::Compile);
     let compiled = CompiledPolicy::compile(&policy, &ctx)?;
+    hangs::enter(Phase::Decide);
     let programs = WithOwnBinary {
         snapshot: &snapshot,
         binary: &verified.lock.binary,
@@ -424,14 +477,21 @@ fn evaluate(
     // A write that leaves a project settings file turning its host's hook off;
     // only tightens, and before the grant, which cannot lift a deny.
     let decision = crate::project_settings::written::checked(&home, &request, &ctx, decision);
-    hangs::enter(Phase::Taint);
+    hangs::enter(Phase::Audit);
     let store = home.open_audit()?;
+    hangs::enter(Phase::Taint);
     // A part of the call that came from untrusted output the session read
     // (ADR-057); before the grant, so a person's grant for this exact call
     // answers it.
     let session_of = (host, request.session_id.as_str());
-    let mut decision =
+    let decision =
         taint::injected::checked(&home, &store, session_of, &compiled, action, decision)?;
+    // The policy's argument conditions (ADR-113): before the grant, as any
+    // rule's review is.
+    let arguments = crate::arguments::of_mcp(request.mcp_arguments.as_deref());
+    let mut decision = taint::injected::with_lookup(&home, &store, session_of, |seen| {
+        compiled.with_arguments(decision, action, &FsPathResolver, &arguments, seen)
+    })?;
     // A grant a person made with `moat allow` turns a `review` or a `defer` into an
     // `allow` (Cursor's file tools get a review for a defer, so they need it); a deny stays a deny.
     if matches!(decision.verdict, Verdict::Review | Verdict::Defer)
@@ -461,7 +521,7 @@ fn evaluate(
     // (`CacheWrite::save_in` says why that handle comes from the key's module).
     let mut save = |write: &taint::CacheWrite| write.save_in(&home);
     let mut progress = taint::Progress {
-        deadline: (started + TAINT_BUDGET).max(Instant::now() + MIN_TAINT_TIME),
+        deadline: (started + taint_budget(host)).max(Instant::now() + MIN_TAINT_TIME),
         save: &mut save,
         every: taint::checkpoint_every(),
         folded: 0,
@@ -481,9 +541,12 @@ fn evaluate(
         content: request.content.as_deref(),
         edits: &request.edits,
         untrusted: session.taint.untrusted.as_deref(),
+        taint: &session.taint,
     };
     out.provenance = taint::provenance::observe(&store, &compiled, &seen)?;
-    let tainted = compiled.with_taint(decision.clone(), action, &FsPathResolver, &session.taint);
+    // with the labels of files this call reads or publishes (ADR-140)
+    let labelled = out.provenance.labelled(&session.taint);
+    let tainted = compiled.with_taint(decision.clone(), action, &FsPathResolver, &labelled);
     let call = taint::Call {
         home: &home,
         store: &store,
@@ -511,6 +574,9 @@ fn evaluate(
         &session.staging,
         &taint::is_dir,
     );
+    // Private data, untrusted content and a way out in one session (ADR-113);
+    // after the grant, which did not see the session's reads.
+    let decision = compiled.with_trifecta(decision, action, &FsPathResolver, &session.taint);
     // Code this session wrote, run with no OS sandbox below the hook; only
     // tightens (ADR-039). Part of the taint phase: it reads the audit log.
     let code = session_code::Call {
@@ -533,55 +599,29 @@ fn evaluate(
     )?;
     // Another MCP server's result carried into a tool that acts; only
     // tightens (ADR-058).
-    let flow = crate::mcp::flow::Sink {
-        home: &home,
-        store: &store,
-        host,
-        session: &request.session_id,
-        action,
-        arguments: request.mcp_arguments.as_deref(),
-        policy: compiled.policy(),
-    };
-    let decision = crate::mcp::flow::checked(&flow, decision)?;
+    let decision = mcp_flow::checked(&home, &store, host, &request, action, &compiled, decision)?;
+    // The lockfile or requirements file an install reads (ADR-139); only
+    // tightens, after the grant, which approved the command and not the file.
+    let installs = crate::lock_install::Installs::of(&compiled, action, &ctx, &snapshot);
+    let decision = installs.checked(&store, session_of, decision);
     drop(store);
     // Last: a push is checked for what it would publish (push.rs); only tightens.
     let tainted = session.taint.untrusted.is_some() || !session.taint.secrets.is_empty();
     let pushes = compiled.pushes(action);
     let decision = push::check(&pushes, &snapshot, &out.known, tainted, decision);
+    // A hook, plugin hook or git program this agent loads that no person
+    // accepted since it was added or changed; only tightens, and after the
+    // grant, which cannot answer it (ADR-109).
+    let kind = crate::hook_ledger::CallKind::of(action);
+    let hold =
+        crate::hook_ledger::violation(&home, &verified.lock, host, Some(&cwd), &compiled, kind);
+    let decision = crate::hook_ledger::tightened(decision, hold);
+    // After every check that matches the compile's globs (ADR-132).
+    unbuilt::checked(&compiled, out)?;
+    // A decoy's value anywhere in the call, content and arguments included.
+    let decision = decoys.checked_text(payload, decoys.checked(action, decision));
     out.titles = notice::Titles::of(compiled.policy(), &decision);
     Ok((Some(request), decision))
-}
-
-/// The hook payload on stdin, up to the limit for `host`: [`MAX_PAYLOAD_BYTES`]
-/// for each copy of the call's arguments its payload carries
-/// ([`openmoat_hosts::HostSpec::payload_copies`]), so a file is refused at the
-/// same size whichever agent writes it.
-fn read_stdin(host: Host) -> Result<String> {
-    if let Some(payload) = entry::kept_payload() {
-        return Ok(payload);
-    }
-    let limit = guard_relay::payload_limit(host);
-    let mut payload = String::new();
-    // One byte past the limit tells a payload that is too large from one that
-    // only ends there; cut off, it would fail as malformed JSON instead.
-    io::stdin()
-        .lock()
-        .take(limit + 1)
-        .read_to_string(&mut payload)
-        .context("reading hook payload from stdin (must be UTF-8)")?;
-    if payload.len() as u64 > limit {
-        bail!(
-            "this tool call's arguments are larger than {} MiB, more than OpenMoat checks in \
-             one call, so it is refused unchecked; write the file in smaller parts (create \
-             it, then append to it)",
-            MAX_PAYLOAD_BYTES / (1024 * 1024)
-        );
-    }
-    if payload.trim().is_empty() {
-        bail!("empty hook payload on stdin");
-    }
-    capture::keep(host, &payload);
-    Ok(payload)
 }
 
 /// A tool OpenMoat does not govern is recorded, and the host decides it as if no

@@ -107,7 +107,7 @@ fn doctor_says_whether_claude_code_masks_each_secret() {
     std::fs::write(&policy, yaml).unwrap();
     // `--accept` re-pins the edited policy, then still reports the sandbox that
     // differs from it (exit 64) until `sandbox sync` writes the new settings.
-    let accept = sb.moat_as_person(&["doctor", "--accept"]);
+    let accept = sb.accept_policy();
     assert!(text(&accept).contains("re-pinned"), "{}", text(&accept));
     let sync = sb.moat_as_person(&["sandbox", "sync"]);
     assert_eq!(sync.status.code(), Some(OK), "{}", text(&sync));

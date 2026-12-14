@@ -23,12 +23,14 @@ use grants::Migration;
 
 mod grants;
 mod summary;
+mod widening;
 
 pub fn run(args: &UpgradeArgs) -> Result<Code> {
     let home = Home::locate()?;
     if !home.policy_path().is_file() {
         bail!(
-            "no policy at {}; run `openmoat init`",
+            "no policy at {}; run `openmoat init`, then `openmoat policy upgrade --dry-run` \
+             (docs/USAGE.md#after-upgrading-openmoat)",
             home.policy_path().display()
         );
     }
@@ -39,6 +41,10 @@ pub fn run(args: &UpgradeArgs) -> Result<Code> {
     let grants = Migration::for_home(&home, &plan.merge.text)?;
     let mut out = Deferred::default();
     describe(&plan, grants.as_ref(), args, &mut out)?;
+    let widened = widening::check(&plan)?;
+    if let Some(report) = &widened {
+        widening::write(&mut out, report)?;
+    }
     let binary = crate::install::hook_binary()?;
     let hook_upgrade = crate::install::migrate_hooks::needed(&home, &binary)?;
     if hook_upgrade {
@@ -69,19 +75,46 @@ pub fn run(args: &UpgradeArgs) -> Result<Code> {
     integrity::refuse_drift(&home, "upgrade the policy")?;
     let checkpoint = integrity::Checkpoint::take(&home)?;
     lint(&home, &plan.merge.text)?;
+    if let Some(report) = &widened
+        && widening::refused(&mut out, report, args.accept_widening)?
+    {
+        out.finish()?;
+        return Ok(Code::Review);
+    }
     if !args.yes && !confirm(&plan, grants.as_ref(), &mut out)? {
         writeln!(out, "the policy was not changed")?;
         out.finish()?;
         return Ok(Code::Ok);
     }
+    // A widening upgrade, accepted, asks the gate too (ADR-117); `--yes` never
+    // skips it.
+    let pass = match &widened {
+        Some(report) if widening::needs_acceptance(report) => Some((
+            crate::gate::pass(&home, "openmoat policy upgrade --accept-widening")?,
+            crate::widen::ledger_lines(report),
+        )),
+        _ => None,
+    };
     // The re-pin after the writes covers every pinned file: one changed while
     // the question waited would be accepted unseen.
     checkpoint.verify(&home, &[])?;
     apply(&home, &plan, grants.as_ref(), &mut out)?;
+    if let Some((pass, details)) = pass {
+        pass.record(
+            &home,
+            &format!("policy upgraded to the {VERSION} default, widening it"),
+            &details,
+        );
+    }
     if hook_upgrade {
         trust_steps(&home, &binary, &mut out)?;
     }
     sync(&home, &mut out)?;
+    writeln!(
+        out,
+        "Next: `openmoat status` shows the protection in place; \
+         `openmoat policy upgrade --undo` puts the previous policy back"
+    )?;
     out.finish()?;
     Ok(Code::Ok)
 }
@@ -257,7 +290,7 @@ fn describe_policy(
     if plan.merge.conflicts().next().is_some() {
         writeln!(
             out,
-            "Make those by hand with `openmoat edit` if you want them."
+            "Make those by hand with `openmoat policy edit` if you want them."
         )?;
     } else if count == 0 {
         writeln!(
@@ -382,8 +415,11 @@ fn undo(home: &Home, yes: bool) -> Result<Code> {
         out.finish()?;
         return Ok(Code::Ok);
     }
+    // An upgrade most often narrows, so going back is taken as a widening.
+    let pass = crate::gate::pass(home, "openmoat policy upgrade --undo")?;
     checkpoint.verify(home, &[])?;
     write_private(&home.policy_path(), previous.as_bytes())?;
+    pass.record(home, "policy restored to before the upgrade", &[]);
     copy_or_remove(&base_backup, &home.policy_base_path())?;
     fs::remove_file(&policy_backup)
         .with_context(|| format!("removing {}", policy_backup.display()))?;

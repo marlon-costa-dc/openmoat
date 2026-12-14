@@ -357,6 +357,7 @@ fn an_interrupted_fold_never_answers_cleaner() {
             upto: head[4].id,
             state: serde_json::to_string(&partial).unwrap(),
         },
+        wait: false,
     }
     .write(&store);
     let (resumed, folded) = call(&store, CWDS[1], far()).unwrap();
@@ -462,6 +463,7 @@ impl Covering {
                 content: None,
                 edits: &edits,
                 untrusted: Some(UNTRUSTED),
+                taint: &Taint::default(),
             },
         )
         .unwrap();
@@ -476,6 +478,7 @@ impl Covering {
             taint: Taint {
                 secrets: Vec::new(),
                 untrusted: Some(UNTRUSTED.to_owned()),
+                ..Taint::default()
             },
             untrusted_last_ms: Some(1_000),
             untrusted_last_row: Some(read_row.0),
@@ -564,3 +567,4 @@ fn the_behind_message_says_the_call_was_not_judged_and_to_run_it_again() {
 
 mod approved_writes;
 mod long_session;
+mod policy_change;

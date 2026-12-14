@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::home::{Home, write_private};
 use crate::install::{HookState, HostConfig};
 
+pub mod accepted;
 pub mod binary;
 mod checkpoint;
 mod digest;
@@ -83,6 +84,20 @@ pub struct Lock {
     /// lock from before MCP pinning; their drift holds back only that server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<crate::mcp::Pins>,
+    /// The hook commands, plugin hooks and program-running settings a person
+    /// accepted besides OpenMoat's own hook (`hook_ledger.rs`, ADR-109).
+    /// `None` in a lock from before the ledger, which holds nothing; a new or
+    /// changed entry holds only the calls of the agent that loads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_ledger: Option<crate::hook_ledger::Pins>,
+    /// The places the ledger reads that were added after ADR-109 (the
+    /// person's and the system's git configuration, each agent's plugin and
+    /// extension folders, ADR-138) that a record covered. What the ledger
+    /// finds in a place not listed is recorded by the next record, as on
+    /// the ledger's first, and holds nothing until then but what the policy
+    /// denies. Empty in a lock from before ADR-138.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub hook_ledger_scopes: std::collections::BTreeSet<String>,
     /// Pinned hook file → id of the host that owns it, for each file the lock
     /// pins in that host's pinned form rather than by its bytes (OpenClaw's
     /// `openclaw.json` without `mcp.servers`; `forms.rs`). `None` in a lock
@@ -108,14 +123,28 @@ pub enum HookPins<'a> {
     /// (its spec's `InstallSpec::dir_variable`: `CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
     /// …), which need not be this shell's, so a re-pin must not decide again which files those are.
     Keep,
-    /// `moat init --hooks-only`: keep existing pins, MCP pins, and sandbox
-    /// profiles intact, and adopt only the hook files of the selected hosts.
+    /// `moat init --hooks-only`: the pins of a readable lock (hook files, MCP
+    /// servers, sandbox files) plus the hook files of these hosts. Without a
+    /// readable lock there is nothing to keep, so it pins what `Adopt` does:
+    /// pinning more is never weaker.
     Selected(&'a [Host]),
 }
 
+impl<'a> HookPins<'a> {
+    /// `init`'s: `Adopt`, or with `--hooks-only` the `hosts` it writes.
+    pub fn for_init(hooks_only: bool, hosts: &'a [Host]) -> Self {
+        if hooks_only {
+            Self::Selected(hosts)
+        } else {
+            Self::Adopt
+        }
+    }
+}
+
 /// Pin everything the kernel trusts: policy, environment snapshot, approval
-/// files and the host hook files `hooks` selects. Used by `init`,
-/// `doctor --accept` and `allow`, which are the only human paths that may re-pin.
+/// files and the host hook files `hooks` selects, and keep the pinned policy
+/// as the last accepted one (`accepted.rs`). Used by `init`, `doctor --accept`
+/// and `allow`, which are the only human paths that may re-pin.
 pub fn repin(home: &Home, binary: &Path, hooks: HookPins<'_>) -> Result<Lock> {
     repin_with(home, binary, hooks, &[], &[])
 }
@@ -135,10 +164,14 @@ pub fn repin_with(
     let lock_path = home.lock_path();
     let had_lock = lock_path.exists();
     let mut mcp_servers = None;
+    let (mut hook_ledger, mut hook_ledger_scopes) = (None, std::collections::BTreeSet::new());
     let mut owners = Vec::new();
+    // Whether the pins of a readable lock are carried over.
+    let mut kept_old = false;
     if had_lock {
         match (Lock::load(&lock_path), hooks) {
             (Ok(old), _) => {
+                kept_old = true;
                 // This shell's hook files, which an older lock's guessed
                 // owners are kept for (`owner.rs`); none when they cannot be
                 // told, and none needed when the lock records its owners.
@@ -157,6 +190,8 @@ pub fn repin_with(
                 owners = old.owners_with(&here);
                 // Only `moat mcp accept` and `moat doctor --accept` change these.
                 mcp_servers = old.mcp_servers;
+                // Only `hooks accept`, `doctor --accept` and `init` change these.
+                (hook_ledger, hook_ledger_scopes) = (old.hook_ledger, old.hook_ledger_scopes);
                 paths.extend(old.entries.into_keys().map(PathBuf::from));
                 profiles.extend(old.codex_profiles.into_keys().map(PathBuf::from));
             }
@@ -169,32 +204,28 @@ pub fn repin_with(
             (Err(_), HookPins::Adopt | HookPins::Selected(_)) => {}
         }
     }
-    match hooks {
-        HookPins::Selected(selected) => {
-            for host in selected {
-                let config = HostConfig::for_host(home, *host)?;
-                if config.state(binary) == HookState::Installed {
-                    owners.push((config.settings_path.clone(), config.host));
-                    paths.extend(pinned_with(&config));
-                }
+    // Without pins to keep (no lock, or one that cannot be read), every hook
+    // and sandbox file installed under this environment is pinned, whatever
+    // `hooks` says: `Selected` names the hooks `init` writes, and pinning
+    // only those would leave another agent's installed hook unchecked.
+    let adopt_all = match hooks {
+        HookPins::Adopt => true,
+        HookPins::Keep | HookPins::Selected(_) => !kept_old,
+    };
+    if adopt_all {
+        let installed = installed_hooks(home, binary)?;
+        owners.extend(installed.iter().map(|c| (c.settings_path.clone(), c.host)));
+        paths.extend(installed.iter().flat_map(pinned_with));
+        profiles.extend(crate::sandbox::install::part_pinned_settings(home)?);
+        paths.extend(crate::sandbox::install::whole_pinned_settings(home)?);
+    } else if let HookPins::Selected(selected) = hooks {
+        for host in selected {
+            let config = HostConfig::for_host(home, *host)?;
+            if config.state(binary) == HookState::Installed {
+                owners.push((config.settings_path.clone(), config.host));
+                paths.extend(pinned_with(&config));
             }
         }
-        HookPins::Adopt => {
-            let installed = installed_hooks(home, binary)?;
-            owners.extend(installed.iter().map(|c| (c.settings_path.clone(), c.host)));
-            paths.extend(installed.iter().flat_map(pinned_with));
-            profiles.extend(crate::sandbox::install::part_pinned_settings(home)?);
-            paths.extend(crate::sandbox::install::whole_pinned_settings(home)?);
-        }
-        HookPins::Keep if !had_lock => {
-            // Without a lock there is nothing to keep, so this environment's hooks it is.
-            let installed = installed_hooks(home, binary)?;
-            owners.extend(installed.iter().map(|c| (c.settings_path.clone(), c.host)));
-            paths.extend(installed.iter().flat_map(pinned_with));
-            profiles.extend(crate::sandbox::install::part_pinned_settings(home)?);
-            paths.extend(crate::sandbox::install::whole_pinned_settings(home)?);
-        }
-        HookPins::Keep => {}
     }
     let mut lock = Lock::pin_owned(binary, &paths, &owners)?;
     // A state file that is missing (one a person accepted as deleted) is
@@ -206,6 +237,7 @@ pub fn repin_with(
             .or_insert_with(|| kept::ABSENT.to_owned());
     }
     lock.mcp_servers = mcp_servers;
+    (lock.hook_ledger, lock.hook_ledger_scopes) = (hook_ledger, hook_ledger_scopes);
     // What the guard compares its own file with (ADR-071); a person's re-pin
     // is what records it.
     (lock.binary_sha256, lock.binary_version) = binary::record(home, binary).unzip();
@@ -214,12 +246,14 @@ pub fn repin_with(
         lock.codex_profiles.insert(key(path), digest);
     }
     lock.save(&lock_path)?;
+    // What the next re-pin over a changed policy shows the change against.
+    accepted::record(home, &lock);
     Ok(lock)
 }
 
 /// OpenMoat's own files, pinned by every lock whatever the environment.
 fn state_files(home: &Home) -> Vec<PathBuf> {
-    vec![
+    let mut files = vec![
         home.policy_path(),
         home.environment_path(),
         home.grants_path(),
@@ -229,7 +263,14 @@ fn state_files(home: &Home) -> Vec<PathBuf> {
         // Where the audit log is sent (ADR-081): a changed file could send it
         // to another place, so it is pinned as the policy is.
         home.delivery_config_path(),
-    ]
+        // The person's opt-in choices (ADR-106): the decoys the guard checks
+        // for, the sandboxed-start record and each shim it lists, which runs
+        // whenever the person types the agent's command.
+        crate::canary::record_path(home),
+        crate::start::record_path(home),
+    ];
+    files.extend(crate::start::pinned_files(home));
+    files
 }
 
 /// The signing files only `moat policy trust-key`, `install` and `remove` pin
@@ -237,8 +278,10 @@ fn state_files(home: &Home) -> Vec<PathBuf> {
 /// Another re-pin keeps their pins and never adds them, so a file planted
 /// there is never trusted by a re-pin made for something else.
 pub fn signing_files(home: &Home) -> Vec<PathBuf> {
-    let mut files = vec![home.signers_path(), home.packs_path()];
+    let mut files = vec![home.signers_path(), home.packs_path(), home.team_path()];
     files.extend(crate::packs::installed_files(home));
+    // The joined team's bundle and key (ADR-119).
+    files.extend(crate::team::installed_files(home));
     files
 }
 
@@ -495,6 +538,8 @@ impl Lock {
             permission_keys,
             relaxed_rest,
             mcp_servers: None,
+            hook_ledger: None,
+            hook_ledger_scopes: std::collections::BTreeSet::new(),
             pinned_forms: Some(pinned_forms),
             hook_owners: Some(hook_owners),
         })
@@ -559,8 +604,9 @@ impl Lock {
 
     /// Drift for one pinned file, or `None` when it is intact or not pinned.
     pub fn verify_one(&self, path: &Path) -> Option<Drift> {
-        let expected = self.entries.get(&key(path))?;
-        self.check_one(&PathBuf::from(key(path)), expected)
+        let stored = key(path);
+        let expected = self.entries.get(&stored)?;
+        self.check_one(&stored, expected)
             .err()
             .map(|(drift, _)| drift)
     }
@@ -604,9 +650,33 @@ impl Lock {
 /// canonicalised so `/var/...` and `/private/var/...` agree on macOS and a
 /// deleted file still has a key.
 fn key(path: &Path) -> String {
+    key_in(path, |parent| fs::canonicalize(parent).ok())
+}
+
+/// [`key`] of each of `paths`, each distinct directory canonicalised once:
+/// the paths the guard asks the lock check to keep the bytes of, most of
+/// them in the state directory. Only names the bytes kept; whether each
+/// pinned file still has its key is checked file by file.
+fn keys_of<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Vec<String> {
+    let mut canonical: BTreeMap<PathBuf, Option<PathBuf>> = BTreeMap::new();
+    paths
+        .into_iter()
+        .map(|path| {
+            key_in(path, |parent| {
+                canonical
+                    .entry(parent.to_path_buf())
+                    .or_insert_with(|| fs::canonicalize(parent).ok())
+                    .clone()
+            })
+        })
+        .collect()
+}
+
+/// [`key`] of `path`, with `canonical` resolving its directory.
+fn key_in(path: &Path, canonical: impl FnOnce(&Path) -> Option<PathBuf>) -> String {
     let located = match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) => {
-            fs::canonicalize(parent).map_or_else(|_| path.to_path_buf(), |p| p.join(name))
+            canonical(parent).map_or_else(|| path.to_path_buf(), |p| p.join(name))
         }
         _ => path.to_path_buf(),
     };

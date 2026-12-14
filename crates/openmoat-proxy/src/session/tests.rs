@@ -168,6 +168,48 @@ fn an_issued_credential_names_the_session_its_verifier_says() {
     );
 }
 
+/// A lookup that says which sessions have ended (ADR-150).
+struct EndedLookup(&'static [&'static str]);
+
+impl TaintLookup for EndedLookup {
+    fn taint(&self, _session: &str) -> Result<Taint, String> {
+        Ok(Taint::default())
+    }
+
+    fn ended(&self, session: &str) -> bool {
+        self.0.contains(&session)
+    }
+}
+
+/// A valid issued credential of a session that has ended opens nothing: a
+/// process the session left running, or anyone it handed the credential to,
+/// cannot replay it in another session's time. Other sessions are unaffected.
+#[test]
+fn an_issued_credential_of_an_ended_session_is_refused() {
+    let lookup = EndedLookup(&["claude-a"]);
+    let ended = Issued::new("claude-a");
+    let live = Issued::new("claude-b");
+    let sessions = Sessions::issued(&ended, &lookup);
+    assert_eq!(
+        sessions.verify(&[header(&ended.user, &ended.password)]),
+        Err(AuthError::Ended)
+    );
+    assert!(sessions.ended("claude-a"));
+    let sessions = Sessions::issued(&live, &lookup);
+    assert_eq!(
+        sessions
+            .verify(&[header(&live.user, &live.password)])
+            .as_deref(),
+        Ok("claude-b")
+    );
+    // A wrong password for an ended session is still just invalid.
+    let sessions = Sessions::issued(&ended, &lookup);
+    assert_eq!(
+        sessions.verify(&[header(&ended.user, &fresh_token())]),
+        Err(AuthError::Invalid)
+    );
+}
+
 #[test]
 fn a_missing_wrong_or_borrowed_credential_is_refused() {
     let lookup = Fixed(HashMap::new());
@@ -297,6 +339,7 @@ fn taint_comes_from_the_lookup_for_that_session() {
             host: None,
         }],
         untrusted: None,
+        ..Taint::default()
     };
     let lookup = Fixed(HashMap::from([
         ("run-a", read.clone()),
@@ -324,6 +367,7 @@ impl TaintLookup for Growing {
                 })
                 .collect(),
             untrusted: None,
+            ..Taint::default()
         })
     }
 
@@ -388,6 +432,7 @@ fn without_a_version_a_recent_taint_is_looked_up_again() {
             host: None,
         }],
         untrusted: None,
+        ..Taint::default()
     });
     assert_eq!(
         sessions.taint_within("run-a", long).unwrap().secrets.len(),
@@ -395,4 +440,45 @@ fn without_a_version_a_recent_taint_is_looked_up_again() {
     );
     *lookup.0.lock().unwrap() = Err("audit log unreadable".to_owned());
     assert!(sessions.taint_within("run-a", long).is_err());
+}
+
+/// An issued credential that says whether its session received the trust
+/// files: `<session>.t` did, anything else did not.
+struct Marked(String);
+
+impl Verify for Marked {
+    fn verify(&self, user: &[u8], password: &[u8]) -> Option<String> {
+        let user = std::str::from_utf8(user).ok()?;
+        constant_time_eq(password, self.0.as_bytes())
+            .then(|| user.trim_end_matches(".t").to_owned())
+    }
+
+    fn trusted(&self, user: &[u8]) -> bool {
+        user.ends_with(b".t")
+    }
+}
+
+/// `sandbox.proxy_tls_sessions` (ADR-141 §4) widens what a session that
+/// received the trust files may have terminated, and nothing else: a session
+/// without them is never terminated, with or without the setting.
+#[test]
+fn only_a_trusted_issued_session_is_terminated_for_secrets_and_only_with_the_setting() {
+    let lookup = Fixed(HashMap::new());
+    let password = fresh_token();
+    let issued = Marked(password.clone());
+    let trust = |sessions: &Sessions<'_>, user: &str| {
+        sessions
+            .admit(&[header(user, &password)])
+            .map(|admitted| admitted.trust)
+    };
+    let without = Sessions::issued(&issued, &lookup);
+    assert_eq!(trust(&without, "claude-a.t"), Ok(Trust::Requests));
+    assert_eq!(trust(&without, "claude-a.n"), Ok(Trust::None));
+    let with = Sessions::issued(&issued, &lookup).terminating_secrets();
+    assert_eq!(trust(&with, "claude-a.t"), Ok(Trust::All));
+    assert_eq!(trust(&with, "claude-a.n"), Ok(Trust::None));
+    assert_eq!(
+        with.admit(&[header("claude-a.t", &fresh_token())]),
+        Err(AuthError::Invalid)
+    );
 }

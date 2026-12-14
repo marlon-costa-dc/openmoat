@@ -114,7 +114,7 @@ pub fn of(
         return None;
     }
     let words = decision.rules.iter().find_map(|r| titles.get(r))?;
-    let next = words
+    let mut next = words
         .next
         .filter(|(verdict, _)| *verdict == decision.verdict)
         .map(|(_, next)| next.to_owned());
@@ -130,18 +130,25 @@ pub fn of(
         .collect::<Vec<_>>()
         .join("; ");
     if !decision.context.is_empty() {
-        let allowed = decision
+        let context = decision
             .context
             .iter()
             .take(3)
-            .map(|c| middle(&masked(known, c), 120))
+            .map(|part| middle(&masked(known, part), 120))
             .collect::<Vec<_>>()
             .join(", ");
-        let compound = format!("allowed sub-actions in this call: {allowed}");
+        let compound = format!("other sub-actions in this call: {context}");
         if detail.is_empty() {
             detail = compound;
         } else {
             detail = format!("{detail}; {compound}");
+        }
+        if next.is_none() && decision.verdict == Verdict::Deny {
+            next = Some(
+                "one part of this compound call triggered the rule above; if you need that part, \
+                 do it yourself in your own terminal"
+                    .to_owned(),
+            );
         }
     }
     Some(Box::new(Notice {

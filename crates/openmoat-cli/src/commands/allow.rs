@@ -221,6 +221,17 @@ fn approve(
         covers_taint,
         for_ms,
     } = approval;
+    // After every question: the code confirms what the person just agreed to.
+    let pass = crate::gate::pass(home, "openmoat allow")?;
+    let what = format!(
+        "{} {}",
+        if always {
+            "permanent rule:"
+        } else {
+            "session grant:"
+        },
+        approvals::describe(action)
+    );
     if always {
         let path = home.overlay_path();
         let mut overlay = Overlay::load(&path)?;
@@ -246,7 +257,7 @@ fn approve(
             }
             writeln!(
                 out,
-                "  `openmoat allow --dir <dir>` allows a whole directory, `openmoat edit` any pattern"
+                "  `openmoat allow --dir <dir>` allows a whole directory, `openmoat policy edit` any pattern"
             )?;
         }
         writeln!(out, "  {ends}")?;
@@ -312,6 +323,7 @@ fn approve(
             )?;
         }
     }
+    pass.record(home, &what, &[]);
     repin(home, checkpoint, out)?;
     // a command rule is the hook's alone; a file rule is also a sandbox grant
     if always && !matches!(action, Action::Shell { .. }) {
@@ -407,7 +419,10 @@ fn change_overlay(home: &Home, args: &AllowArgs, out: &mut Deferred) -> Result<(
         })?;
         ("removed from", rule)
     } else if let Some(host) = &args.site {
-        ("added to", Entry::Rule(overlay.allow_site(host)?.clone()))
+        (
+            "added to",
+            Entry::Rule(Box::new(overlay.allow_site(host)?.clone())),
+        )
     } else {
         let dir = args
             .dir
@@ -426,10 +441,22 @@ fn change_overlay(home: &Home, args: &AllowArgs, out: &mut Deferred) -> Result<(
     } else {
         verb
     };
+    // Taking a rule out only narrows; adding or extending one asks the gate.
+    let pass = match args.remove {
+        Some(_) => None,
+        None => Some(crate::gate::pass(home, "openmoat allow")?),
+    };
     overlay.save(&path)?;
     if let Err(error) = home.load_policy() {
         before.save(&path)?;
         return Err(error.context(format!("{} left unchanged", path.display())));
+    }
+    if let Some(pass) = pass {
+        pass.record(
+            home,
+            &format!("rule {} {verb} the allow rules", rule.id()),
+            &[],
+        );
     }
     writeln!(out, "✔ {verb} {}:", path.display())?;
     for line in openmoat_core::yaml::to_string(&[&rule])?.lines() {
@@ -475,7 +502,7 @@ fn dir_spellings(dir: &Path) -> Result<Vec<String>> {
         !spellings
             .iter()
             .any(|s| s.contains(['*', '?', '[', ']', '{', '}', '\\'])),
-        "{} contains glob characters; write it in the policy with `openmoat edit` instead",
+        "{} contains glob characters; write it in the policy with `openmoat policy edit` instead",
         written.display()
     );
     Ok(spellings)
@@ -509,7 +536,7 @@ pub(super) fn reviewed(event: &Event) -> Result<Action> {
         .with_context(|| {
             format!(
                 "review {} names no file `openmoat allow` can approve (none, or a relative path \
-                 without a working directory); allow it with `openmoat edit` instead",
+                 without a working directory); allow it with `openmoat policy edit` instead",
                 event.id
             )
         })

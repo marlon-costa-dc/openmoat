@@ -48,6 +48,7 @@ pub mod mask;
 mod nodes;
 mod owned;
 mod rules;
+mod runtime;
 mod settings;
 mod state_dir;
 
@@ -64,10 +65,11 @@ pub use settings::{apply, deny_write, in_sync, protect, remove, weaknesses};
 
 use super::Report;
 use super::patterns::{
-    Spot, domain, git_exclusion, has_glob, literal_tree, push_unique, runs_later_exclusion, split,
+    Spot, domain, git_exclusion, literal, literal_tree, push_unique, runs_later_exclusion, split,
     spot,
 };
 use git_internals::runs_later;
+use runtime::is_glob;
 
 /// Claude Code's own directory, whose settings it keeps read-only in the
 /// working directory itself (the sandbox runtime's `.claude/settings.json`,
@@ -104,6 +106,7 @@ pub fn generate(ir: &Enforcement, proxy_port: Option<u16>, linux: bool) -> Resul
     deny_rules.extend(filesystem.node_rules(&report));
     if linux {
         filesystem.hide_state_dirs(&mut report);
+        filesystem.linux_glob_names(&mut report);
         deny_rules.extend(filesystem.read_rules(&mut report));
         for rule in filesystem.edit_rules(&mut report) {
             push_unique(&mut deny_rules, rule);
@@ -172,6 +175,9 @@ struct Filesystem {
     denied_read: Vec<String>,
     /// `denyWrite` entries a policy deny rule produced, not an exception to an allow.
     denied_write: Vec<String>,
+    /// `denyRead` entries naming one place, whose directory name the runtime
+    /// reads as a glob (`/h/a[*]b/.ssh`): see [`Self::linux_glob_names`].
+    glob_names: Vec<String>,
 }
 
 impl Filesystem {
@@ -190,9 +196,20 @@ impl Filesystem {
         fs.allow_rules(&ir.fs.write, Kind::FsWrite, report);
         for allowance in ir.allowances.iter().filter(|a| a.kind == Kind::FsRead) {
             for root in allowance.patterns.iter().filter(|p| !p.ends_with("/**")) {
-                let read = AtomicAction::FsRead { path: root.clone() };
+                // the path the root names, which the runtime must read as one
+                let Some(path) = literal(root).filter(|p| !is_glob(p)) else {
+                    report.loss(
+                        Kind::FsRead,
+                        &allowance.rule,
+                        format!("`{root}` cannot be granted as a path, so it stays denied"),
+                    );
+                    continue;
+                };
+                let read = AtomicAction::FsRead {
+                    path: path.clone().into_owned(),
+                };
                 if checker.check_os(&read) == Some(Effect::Allow) {
-                    push_unique(&mut fs.allow_read, root.clone());
+                    push_unique(&mut fs.allow_read, path.into_owned());
                 } else {
                     report.loss(
                         Kind::FsRead,
@@ -236,15 +253,22 @@ impl Filesystem {
         let anchored = match spot(pattern) {
             Spot::Project("" | "**") => "/".to_owned(),
             Spot::Project(rest) | Spot::Anywhere(rest) => format!("/**/{rest}"),
-            Spot::Absolute(path) => path.to_owned(),
+            Spot::Absolute(path) => {
+                // a literal place whose name the runtime still reads as a glob
+                if kind == Kind::FsRead && literal_tree(path).is_some_and(|p| is_glob(&p)) {
+                    push_unique(&mut self.glob_names, runtime::spelling(path).into_owned());
+                }
+                path.to_owned()
+            }
         };
+        let anchored = runtime::spelling(&anchored).into_owned();
         let list = match kind {
             Kind::FsRead => &mut self.deny_read,
             _ => &mut self.deny_write,
         };
         if let Some(base) = anchored.strip_suffix("/**") {
             push_unique(list, base.to_owned());
-            if has_glob(base) {
+            if is_glob(base) {
                 push_unique(list, anchored.clone());
             }
             if kind == Kind::FsWrite {
@@ -298,8 +322,9 @@ impl Filesystem {
                     Kind::FsRead => &mut self.allow_read,
                     _ => &mut self.allow_write,
                 };
-                match literal {
-                    Some(dir) => push_unique(list, dir.to_owned()),
+                // a path the runtime would read as a glob would grant more
+                match literal.filter(|dir| !is_glob(dir)) {
+                    Some(dir) => push_unique(list, dir.into_owned()),
                     None => report.loss(
                         kind,
                         &rule.id,
@@ -352,17 +377,17 @@ impl Filesystem {
             .iter()
             .chain(&self.trees)
             .filter_map(|e| e.strip_prefix("/**/"))
-            .filter(|name| !name.contains('/') && !has_glob(name) && *name != CLAUDE_DIR)
+            .filter(|name| !name.contains('/') && !is_glob(name) && *name != CLAUDE_DIR)
             .collect();
         let mut rules = Vec::new();
         let mut dropped = Vec::new();
         for entry in &self.deny_write {
             let path = entry.strip_suffix("/**").unwrap_or(entry);
-            if !has_glob(path) {
+            if !is_glob(path) {
                 continue;
             }
             if let Some(name) = path.strip_prefix("/**/")
-                && !has_glob(name)
+                && !is_glob(name)
                 && name
                     .split_once('/')
                     .is_none_or(|(dir, _)| denied_dirs.contains(&dir))
@@ -473,6 +498,12 @@ fn through_moat_proxy(net: &Access, port: u16, report: &mut Report) -> Value {
         ),
     );
     value
+}
+
+/// An IR glob in the sandbox runtime's syntax.
+#[cfg(test)]
+pub(super) fn runtime_spelling(pattern: &str) -> std::borrow::Cow<'_, str> {
+    runtime::spelling(pattern)
 }
 
 #[cfg(test)]

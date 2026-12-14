@@ -14,6 +14,8 @@ use openmoat_audit::Event;
 use openmoat_core::Verdict;
 use openmoat_core::rule_id::{APPROVED_REMOTE, APPROVED_SESSION, KERNEL_ERROR, RUN_GUARD_OUTSIDE};
 use openmoat_hosts::{FailureOutcome, Host};
+
+use crate::hangs::Phase;
 use serde::Serialize;
 
 #[cfg(test)]
@@ -55,15 +57,21 @@ pub struct HookFailureFacts {
     pub times_out: String,
     /// The hook's time limit as `openmoat init` installs it, in seconds.
     pub timeout_s: Option<u32>,
+    /// Seconds after which the guard answers deny on its own for this agent
+    /// (ADR-120).
+    pub deadline_s: u64,
 }
 
 impl HookFailureFacts {
     fn of(host: Host) -> Self {
-        let facts = host.spec().hook_failure;
+        let spec = host.spec();
+        let facts = spec.hook_failure;
+        let deadline_s = spec.guard_deadline_s();
         Self {
             fails: FailureOutcome::words(facts.fails),
-            times_out: FailureOutcome::words(facts.times_out),
+            times_out: facts.times_out.words_at(Some(deadline_s)),
             timeout_s: facts.timeout_s,
+            deadline_s,
         }
     }
 }
@@ -80,6 +88,10 @@ pub struct Figures {
     pub per_100_calls: Verdicts<f64>,
     /// Decision time; `None` without calls.
     pub latency: Option<Latency>,
+    /// The decision time split by the guard's phases, in the order the guard
+    /// takes them, from the calls that recorded them (ADR-130); empty when
+    /// none did (rows an older build wrote have no phase times).
+    pub phases: Vec<PhaseLatency>,
     /// Calls that ran because a person approved them (`openmoat allow` for the
     /// session, or an approval from another device).
     pub approved: u64,
@@ -145,6 +157,40 @@ impl Latency {
     }
 }
 
+/// The time one phase of the guard took, over the calls that went through it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PhaseLatency {
+    /// The phase's name (`stdin`, `lock`, `context`, …).
+    pub phase: String,
+    /// Calls that went through it.
+    pub calls: u64,
+    /// Its percentiles.
+    #[serde(flatten)]
+    pub latency: Latency,
+}
+
+impl PhaseLatency {
+    /// One entry per phase in `samples`: the guard's phases in their order,
+    /// then any name this build does not know, by name.
+    fn of(samples: BTreeMap<String, Vec<u64>>) -> Vec<Self> {
+        let order = |name: &str| Phase::from_name(name).map_or(usize::MAX, Phase::order);
+        let mut phases: Vec<Self> = samples
+            .into_iter()
+            .filter_map(|(phase, samples)| {
+                let calls = u64::try_from(samples.len()).unwrap_or(u64::MAX);
+                Some(Self {
+                    latency: Latency::of(samples)?,
+                    phase,
+                    calls,
+                })
+            })
+            .collect();
+        // Stable: names this build does not know stay sorted by name.
+        phases.sort_by_key(|p| order(&p.phase));
+        phases
+    }
+}
+
 /// `count` per 100 of `total`, to two decimals; 0 when `total` is 0.
 fn per_100(count: u64, total: u64) -> f64 {
     if total == 0 {
@@ -158,8 +204,9 @@ fn per_100(count: u64, total: u64) -> f64 {
 /// The agent whose tool call `event` records; `None` for any other row.
 fn agent_of(event: &Event) -> Option<Host> {
     let host = Host::EVERY.into_iter().find(|h| h.id() == event.host)?;
-    let bookkeeping =
-        event.tool == crate::remote::ROW_TOOL || event.rules.iter().any(|r| r == RUN_GUARD_OUTSIDE);
+    let bookkeeping = event.tool == crate::remote::ROW_TOOL
+        || event.tool == openmoat_audit::RAN_AFTER_REVIEW_TOOL
+        || event.rules.iter().any(|r| r == RUN_GUARD_OUTSIDE);
     (!bookkeeping).then_some(host)
 }
 
@@ -238,6 +285,7 @@ fn later_allowed(events: &[Event]) -> HashSet<usize> {
 struct Tally {
     figures: Figures,
     latencies: Vec<u64>,
+    phases: BTreeMap<String, Vec<u64>>,
 }
 
 impl Tally {
@@ -268,6 +316,9 @@ impl Tally {
         }
         self.latencies
             .push(u64::try_from(event.latency_us).unwrap_or(0));
+        for (phase, us) in event.phases_us.iter().flatten() {
+            self.phases.entry(phase.clone()).or_default().push(*us);
+        }
     }
 
     fn merge(&mut self, other: &Self) {
@@ -283,6 +334,12 @@ impl Tally {
         f.kernel_errors += o.kernel_errors;
         f.guard_timeouts += o.guard_timeouts;
         self.latencies.extend_from_slice(&other.latencies);
+        for (phase, samples) in &other.phases {
+            self.phases
+                .entry(phase.clone())
+                .or_default()
+                .extend_from_slice(samples);
+        }
     }
 
     fn finish(self) -> Figures {
@@ -295,6 +352,7 @@ impl Tally {
             deny: per_100(v.deny, calls),
         };
         f.latency = Latency::of(self.latencies);
+        f.phases = PhaseLatency::of(self.phases);
         f
     }
 }

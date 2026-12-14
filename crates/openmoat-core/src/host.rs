@@ -15,6 +15,7 @@
 use crate::shell::tables::{FILE_EXTENSIONS, KNOWN_TLDS};
 
 mod canonical;
+pub(crate) mod data;
 pub(crate) mod web;
 
 pub(crate) use canonical::{canonical, parents};

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{CompiledPolicy, EvalContext, checked_atoms};
 use crate::action::{Action, AtomicAction};
-use crate::pattern::{GlobPattern, any_match};
+use crate::pattern::{Built, GlobPattern, any_match};
 use crate::policy::{Policy, PolicyError};
 use crate::realpath::PathResolver;
 use crate::repo::REPO_RULE_PREFIX;
@@ -41,6 +41,37 @@ pub struct Taint {
     pub secrets: Vec<Secret>,
     /// The first untrusted content the session read (`fetch docs.rs`), if any.
     pub untrusted: Option<String>,
+    /// The first private data the session read other than secret material:
+    /// an agent's or a build tool's credentials, a decoy key, the whole
+    /// environment, a file `taint.private_paths` names (ADR-113).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private: Option<String>,
+    /// The first output the session read that someone else may have written:
+    /// what `untrusted` counts, and also a forge's issue and pull-request text
+    /// and a command's read from a host the policy does not allow
+    /// (`CompiledPolicy::output_source`, ADR-057). Not a metadata tool's
+    /// result. One part of the lethal trifecta (ADR-113).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<String>,
+    /// Where the data the session holds came from, by source, not by text
+    /// (ADR-126): `web`, `mcp:<server>`, `secret`, …, each with the first call
+    /// that brought it in. [`Taint::label_set`] adds the ones the other facts
+    /// imply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<super::labels::Label>,
+    /// The labels no file or commit of the session can hold yet: each came in
+    /// after the session's last write, by a call that wrote nothing (ADR-140).
+    /// A sink that sends files the session made, not words the model chose
+    /// (`git push`, `npm publish`), carries every label but these. Empty is the
+    /// strict side: a fold from before this was kept says every label may be
+    /// in a file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unwritten: Vec<String>,
+    /// Whether the call this taint was taken from wrote a file or a commit:
+    /// read by [`Taint::absorb`], which then counts every label held so far as
+    /// written. Never set on a session's fold.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub writes: bool,
 }
 
 /// Where untrusted content a session read came from: the one list of what
@@ -96,8 +127,19 @@ impl UntrustedKind {
 }
 
 impl Taint {
-    /// Add what another call exposed the session to.
+    /// Add what another call exposed the session to. `other` came after what
+    /// `self` holds: when it wrote, its files may hold every label held so
+    /// far (ADR-140).
     pub fn absorb(&mut self, other: Taint) {
+        if other.writes {
+            self.unwritten.clear();
+        }
+        for label in &other.labels {
+            let new = self.add_label(&label.name, &label.source);
+            if new && other.unwritten.contains(&label.name) {
+                self.unwritten.push(label.name.clone());
+            }
+        }
         for secret in other.secrets {
             if !self.secrets.contains(&secret) {
                 self.secrets.push(secret);
@@ -106,6 +148,12 @@ impl Taint {
         if self.untrusted.is_none() {
             self.untrusted = other.untrusted;
         }
+        if self.private.is_none() {
+            self.private = other.private;
+        }
+        if self.seen.is_none() {
+            self.seen = other.seen;
+        }
     }
 }
 
@@ -113,10 +161,26 @@ impl Taint {
 pub(super) fn compile_protected(
     policy: &Policy,
     ctx: &EvalContext,
+    built: &mut Built,
 ) -> Result<Vec<GlobPattern>, PolicyError> {
     crate::taint::protected_writes(policy.taint.as_ref())
         .flat_map(|p| ctx.spellings(p))
-        .map(|p| GlobPattern::compile(&p, ctx.case_insensitive_paths))
+        .map(|p| GlobPattern::compile_in(&p, ctx.case_insensitive_paths, built))
+        .collect()
+}
+
+/// The paths `policy`'s `taint.private_paths` names, compiled for `ctx`.
+pub(super) fn compile_private(
+    policy: &Policy,
+    ctx: &EvalContext,
+    built: &mut Built,
+) -> Result<Vec<GlobPattern>, PolicyError> {
+    policy
+        .taint
+        .iter()
+        .flat_map(|t| &t.private_paths)
+        .flat_map(|p| ctx.spellings(p))
+        .map(|p| GlobPattern::compile_in(&p, ctx.case_insensitive_paths, built))
         .collect()
 }
 
@@ -133,7 +197,7 @@ impl CompiledPolicy<'_> {
             ..self.ctx.clone()
         };
         let (atoms, _) = checked_atoms(action, &ctx, self.opens_as(), paths);
-        self.exposure_of(&atoms)
+        self.exposure_in(action, &atoms)
     }
 
     /// [`Self::exposure`] and [`Self::collection`] of one call that ran in
@@ -154,9 +218,43 @@ impl CompiledPolicy<'_> {
         };
         let (atoms, _) = checked_atoms(action, &ctx, self.opens_as(), paths);
         (
-            self.exposure_of(&atoms),
+            self.exposure_in(action, &atoms),
             self.collected(&atoms, &ctx, paths, is_dir),
         )
+    }
+
+    /// [`Self::exposure_of`] of `action`'s atoms, with the private data they
+    /// read and the output someone else may have written that `action` read
+    /// (ADR-113).
+    fn exposure_in(&self, action: &Action, atoms: &[AtomicAction]) -> Taint {
+        let mut taint = self.exposure_of(atoms);
+        taint.private = self.private_read(atoms);
+        let metadata = atoms.iter().any(|atom| {
+            matches!(atom, AtomicAction::McpTool { .. }) && self.taints(atom).is_none()
+        });
+        if !metadata {
+            taint.seen = self.output_source_in(action, atoms);
+        }
+        if let Some(secret) = taint.secrets.first().map(|s| s.source.clone()) {
+            taint.add_label(super::labels::LABEL_SECRET, &secret);
+        }
+        if let Some(private) = taint.private.clone() {
+            taint.add_label(super::labels::LABEL_PRIVATE, &private);
+        }
+        for atom in atoms {
+            if let Some(kind) = self.taints(atom) {
+                let name = super::labels::untrusted_label(kind, atom);
+                taint.add_label(&name, &atom.describe());
+            }
+        }
+        if let Some(seen) = taint.seen.clone() {
+            taint.add_label(super::labels::LABEL_EXTERNAL, &seen);
+        }
+        taint.writes = super::labels::writes(atoms);
+        if !taint.writes {
+            taint.unwritten = taint.labels.iter().map(|l| l.name.clone()).collect();
+        }
+        taint
     }
 
     /// What the checked atoms of one call exposed its session to.
@@ -170,7 +268,7 @@ impl CompiledPolicy<'_> {
                             source: atom.describe(),
                             host: None,
                         }],
-                        untrusted: None,
+                        ..Taint::default()
                     });
                 }
                 _ if self.taints(atom).is_some() => {
@@ -207,7 +305,7 @@ impl CompiledPolicy<'_> {
     /// that returns metadata, not content (a browser's tab list,
     /// `taint.metadata_tools`). Injected input still reads that result
     /// ([`Self::output_source`]): a page sets its own title and URL.
-    fn taints(&self, atom: &AtomicAction) -> Option<UntrustedKind> {
+    pub(super) fn taints(&self, atom: &AtomicAction) -> Option<UntrustedKind> {
         let kind = UntrustedKind::of(atom)?;
         match atom {
             AtomicAction::McpTool { name }
@@ -223,9 +321,20 @@ impl CompiledPolicy<'_> {
     /// network to any host but the secret's own, and every MCP call, web
     /// search and unknown tool (the hosts they reach are unknown), needs review; after untrusted content, a write to
     /// a protected path needs review. Merging keeps the strictest verdict, so this
-    /// never loosens a decision.
+    /// never loosens a decision. Once a glob did not build, the `kernel-error`
+    /// deny (`engine/unbuilt.rs`).
     #[must_use]
     pub fn with_taint(
+        &self,
+        decision: Decision,
+        action: &Action,
+        paths: &dyn PathResolver,
+        taint: &Taint,
+    ) -> Decision {
+        self.checked(self.tightened_by(decision, action, paths, taint))
+    }
+
+    fn tightened_by(
         &self,
         decision: Decision,
         action: &Action,
@@ -255,11 +364,13 @@ impl CompiledPolicy<'_> {
             .iter()
             .filter_map(|atom| self.matched_rules(atom))
             .filter(|hit| matches!(hit.verdict, Verdict::Deny | Verdict::Review));
-        self.atoms(action, paths)
-            .0
+        let atoms = self.atoms(action, paths).0;
+        let flows = self.label_flows(action, &atoms, taint);
+        atoms
             .iter()
             .filter_map(|atom| self.tainted(atom, taint))
             .chain(encoded)
+            .chain(flows)
             .fold(decision, |mut acc, next| {
                 acc.merge(next);
                 acc
@@ -293,7 +404,7 @@ impl CompiledPolicy<'_> {
         Some(Decision::single(Verdict::Review, TAINT_RULE, reason))
     }
 
-    fn names_secret(&self, atom: &AtomicAction) -> bool {
+    pub(super) fn names_secret(&self, atom: &AtomicAction) -> bool {
         // A repository policy's rules are renamed to `repo:<id>` by `RepoPolicy::merge`,
         // so match the base id and the prefixed one; `repo_review` carries the review rules
         // merged in (ADR-022), so iterate it too.

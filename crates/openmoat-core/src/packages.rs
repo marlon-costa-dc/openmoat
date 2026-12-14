@@ -11,7 +11,7 @@
 //! that fetches and runs a name not on the lists needs review
 //! (`package-run-unknown`), so for runners the lists are an allowlist.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 /// A package registry whose installs the shell classifier recognises.
@@ -137,10 +137,20 @@ impl Ecosystem {
     }
 }
 
-/// One ecosystem's list: names in popularity order, normalised and as written.
+/// One ecosystem's list: names in popularity order, normalised and as
+/// written, and indexes into it by what [`near_miss`] compares, made once
+/// rather than on every call: a lockfile of thousands of entries asks for
+/// each of them (ADR-139).
 struct Top {
     names: Vec<(String, &'static str)>,
     known: HashSet<String>,
+    /// For each form, the most popular listed name of [`MIN_LEN`] or more
+    /// characters that has it: the key itself, without separators, with runs collapsed.
+    by_key: HashMap<String, usize>,
+    by_stripped: HashMap<String, usize>,
+    by_collapsed: HashMap<String, usize>,
+    /// The listed names of [`MIN_LEN`] or more characters by length, most popular first.
+    by_len: HashMap<usize, Vec<usize>>,
 }
 
 impl Top {
@@ -154,7 +164,25 @@ impl Top {
             .map(|l| (ecosystem.normalise(l), l))
             .collect();
         let known = names.iter().map(|(n, _)| n.clone()).collect();
-        Self { names, known }
+        let mut top = Self {
+            names: Vec::new(),
+            known,
+            by_key: HashMap::new(),
+            by_stripped: HashMap::new(),
+            by_collapsed: HashMap::new(),
+            by_len: HashMap::new(),
+        };
+        for (i, (key, _)) in names.iter().enumerate() {
+            if key.len() < MIN_LEN {
+                continue;
+            }
+            top.by_key.entry(key.clone()).or_insert(i);
+            top.by_stripped.entry(without_separators(key)).or_insert(i);
+            top.by_collapsed.entry(collapse_runs(key)).or_insert(i);
+            top.by_len.entry(key.len()).or_default().push(i);
+        }
+        top.names = names;
+        top
     }
 }
 
@@ -190,17 +218,34 @@ pub fn near_miss(ecosystem: Ecosystem, name: &str) -> Option<&'static str> {
     let (prefixes, suffixes) = ecosystem.affixes();
     let stripped = without_separators(&key);
     let collapsed = collapse_runs(&key);
-    top.names
+    let mut found: Vec<usize> = Vec::new();
+    if stripped.len() >= MIN_LEN {
+        found.extend(top.by_stripped.get(&stripped));
+    }
+    if collapsed.len() >= MIN_LEN {
+        found.extend(top.by_collapsed.get(&collapsed));
+    }
+    // one edit changes the length by at most one
+    for len in key.len().saturating_sub(1)..=key.len() + 1 {
+        let bucket = top.by_len.get(&len).into_iter().flatten();
+        found.extend(bucket.copied().find(|&i| one_edit(&key, &top.names[i].0)));
+    }
+    // `key` is a listed name with an affix added
+    let shorter = prefixes
         .iter()
-        .filter(|(popular, _)| popular.len() >= MIN_LEN)
-        .find(|(popular, _)| {
-            (stripped.len() >= MIN_LEN && stripped == without_separators(popular))
-                || (collapsed.len() >= MIN_LEN && collapsed == collapse_runs(popular))
-                || one_edit(&key, popular)
-                || affixed(&key, popular, prefixes, suffixes)
-                || (key.len() >= MIN_LEN && affixed(popular, &key, prefixes, suffixes))
-        })
-        .map(|(_, written)| *written)
+        .filter_map(|p| key.strip_prefix(p))
+        .chain(suffixes.iter().filter_map(|s| key.strip_suffix(s)));
+    found.extend(shorter.filter_map(|base| top.by_key.get(base)));
+    // a listed name is `key` with an affix added
+    if key.len() >= MIN_LEN {
+        let longer = prefixes
+            .iter()
+            .map(|p| format!("{p}{key}"))
+            .chain(suffixes.iter().map(|s| format!("{key}{s}")));
+        found.extend(longer.filter_map(|long| top.by_key.get(&long)));
+    }
+    // the most popular of them, as a search of the list in order finds it
+    found.into_iter().min().map(|i| top.names[i].1)
 }
 
 /// Whether `name` is on the bundled list of `ecosystem`'s popular packages,
@@ -227,16 +272,6 @@ fn collapse_runs(name: &str) -> String {
         }
     }
     out
-}
-
-/// Whether `long` is `base` with one of the prefixes or suffixes added.
-fn affixed(long: &str, base: &str, prefixes: &[&str], suffixes: &[&str]) -> bool {
-    prefixes
-        .iter()
-        .any(|p| long.strip_prefix(p).is_some_and(|rest| rest == base))
-        || suffixes
-            .iter()
-            .any(|s| long.strip_suffix(s).is_some_and(|rest| rest == base))
 }
 
 /// Whether `a` and `b` differ by exactly one insertion, deletion, substitution

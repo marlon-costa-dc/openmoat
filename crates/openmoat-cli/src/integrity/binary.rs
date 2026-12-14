@@ -200,8 +200,9 @@ fn cached_digest(cache: &Path, exe: &Path) -> Result<String> {
     Ok(sha256)
 }
 
-/// The lowercase hex SHA-256 of the file at `path`, read in pieces.
-fn sha256_file(path: &Path) -> Result<String> {
+/// The lowercase hex SHA-256 of the file at `path`, read in pieces; also
+/// the VM image's check before a boot (ADR-146).
+pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 16];

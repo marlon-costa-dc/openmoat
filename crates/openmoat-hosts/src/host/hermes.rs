@@ -63,9 +63,9 @@ pub(crate) const EVENT: &str = "pre_tool_call";
 /// plugin callback, and runs every `pre_tool_call` callback under
 /// `plugins.hook_callback_timeout` (30 s by default, at most 600, `0` for
 /// none), after which it blocks the call (`_run_hook_callbacks` in
-/// `hermes_cli/plugins_dispatch.py`: "`pre_tool_call` plugin callback timed out"). 30 s is
-/// [`crate::GUARD_BUDGET_S`]; the guard denies on its own at that point too, so
-/// whichever comes first, the call is blocked. `openmoat init` leaves that
+/// `hermes_cli/plugins_dispatch.py`: "`pre_tool_call` plugin callback timed out"). The
+/// guard's own deadline comes before it ([`HostSpec::guard_deadline_s`]: 25 s, ADR-120),
+/// so a slow guard's deny is what Hermes reads; either way the call is blocked. `openmoat init` leaves that
 /// setting alone: it bounds every Python plugin's callbacks, not only
 /// OpenMoat's, and a larger one only lets a stuck plugin hold the agent longer.
 const HOOK_TIMEOUT_S: u64 = 60;
@@ -89,9 +89,17 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         defer_is_review_on_no_prompt: false,
         unseen: Some(Unseen {
             env: &["HERMES_YOLO_MODE"],
+            env_values: &[],
             file: None,
-            config: settings::approves_unseen,
+            config: Some(settings::approves_unseen),
         }),
+        modes: crate::Modes {
+            payload: None,
+            not_shown: "the in-session `/yolo` toggle and a `hermes -z` one-shot run, which \
+                        approve a review unseen",
+            sources: &["https://github.com/NousResearch/hermes-agent/releases/tag/v0.23.0"],
+            refusal: None,
+        },
         ..Reviews::BASE
     },
     on_hook_failure: "blocks the call when the hook cannot start, times out, exits non-zero \
@@ -136,6 +144,16 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         // used with `hermes -p <name>`, where OpenMoat's hook does not run
         // unless that profile's `config.yaml` has it
         also_dirs: &[crate::contract::AlsoDir::EachIn("profiles")],
+        // Every session is a row of one database, `state.db` in the Hermes
+        // home (https://hermes-agent.nousresearch.com/docs/developer-guide/session-storage).
+        liveness: Some(crate::Liveness {
+            settings: &[],
+            sessions: crate::Sessions::Unknown(
+                "Hermes keeps every session in one database, `state.db`, which gateway, cron \
+                 and ACP sessions write too, and those never run the shell hook",
+            ),
+            started: None,
+        }),
         ..InstallSpec::BASE
     }),
     // `mcp_servers` in the profile's `config.yaml`
@@ -146,7 +164,19 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         user_reader: &mcp::McpServersYaml,
         project_files: &[],
         tool_names: &mcp::HermesNames,
+        call_ids: None,
         auto_start: None,
+        // A `url` with `headers` is Streamable HTTP, `transport: sse` the
+        // older one. The file is YAML: `openmoat mcp wrap` names what to set.
+        remote: Some(crate::contract::McpRemoteForm {
+            url_keys: &[("url", crate::contract::McpTransport::StreamableHttp)],
+            kind_key: "transport",
+            kinds: &[("sse", crate::contract::McpTransport::Sse)],
+            kind_required: false,
+            remote_keys: &["headers"],
+            stdio_kind: None,
+            source: "https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp",
+        }),
     }),
     protect: protect::PROTECT,
     process: protect::PROCESS,
@@ -168,6 +198,18 @@ pub(crate) static SPEC: HostSpec = HostSpec {
     weekly: weekly::WEEKLY,
     hook_off: hook_off::HOOK_OFF,
     plugin: crate::contract::Plugin::Package(&plugin::SPEC),
+    // Each `plugins/<name>/` is in-process Python (`__init__.py`'s
+    // `register`), loaded once `plugins.enabled` names it; OpenMoat's own
+    // package installs as `plugins/openmoat` (ADR-138).
+    ledger: crate::Ledger {
+        code_dirs: &[crate::CodeDir::new(
+            &["plugins"],
+            "plugin (Python Hermes Agent loads into its process)",
+            "https://hermes-agent.nousresearch.com/docs/user-guide/features/plugins",
+        )
+        .except(&["openmoat"])],
+        ..crate::Ledger::BASE
+    },
     ..HostSpec::BASE
 };
 

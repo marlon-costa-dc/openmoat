@@ -4,7 +4,9 @@
 
 use std::io::{self, Write};
 
-use openmoat_core::boundary::{EffectiveBoundary, NetworkMode, Restriction, ToolToken, Weaker};
+use openmoat_core::boundary::{
+    EffectiveBoundary, NetworkMode, Restriction, RunEnvironment, ToolToken, VmBoundary, Weaker,
+};
 
 /// The record as lines, each without a newline.
 pub fn lines(record: &EffectiveBoundary) -> Vec<String> {
@@ -17,6 +19,7 @@ pub fn lines(record: &EffectiveBoundary) -> Vec<String> {
             Weaker::Tier => "tier",
             Weaker::Network => "network",
             Weaker::ProjectTop => "project top",
+            Weaker::Dns => "dns",
         };
         let how = if downgrade.chosen { "chosen" } else { "forced" };
         lines.push(format!("  downgrade ({what}, {how}): {}", downgrade.why));
@@ -25,8 +28,22 @@ pub fn lines(record: &EffectiveBoundary) -> Vec<String> {
         NetworkMode::Namespace => "a network namespace; the proxy is the only way out",
         NetworkMode::PortOnly => "port only: any host on the proxy's port",
         NetworkMode::Profile => "the Seatbelt profile allows the proxy's address alone",
+        NetworkMode::ProxyVariables => {
+            "the proxy variables only: nothing in the OS holds the network, so a program that \
+             ignores HTTP_PROXY connects directly"
+        }
+        NetworkMode::WfpAccount => {
+            "the agent account's Windows Filtering Platform filters: only the proxy's ports on \
+             loopback, no listen"
+        }
+        NetworkMode::VmVsock => {
+            "a guest with no network device; a vsock port to the proxy is the only way out"
+        }
     };
     lines.push(format!("  network: {network}"));
+    if let Some(vm) = &record.vm {
+        lines.extend(vm_lines(vm));
+    }
     if let Some(landlock) = &record.landlock {
         let abi = landlock
             .abi
@@ -45,8 +62,85 @@ pub fn lines(record: &EffectiveBoundary) -> Vec<String> {
         ToolToken::UnknownAgent => "no agent OpenMoat knows".to_owned(),
     };
     lines.push(format!("  relay token: {token}"));
+    if let Some(environment) = &record.environment {
+        lines.extend(environment_lines(environment));
+    }
     lines.push("  restriction             available configured applied tested".to_owned());
     lines.extend(record.restrictions.iter().map(row));
+    if let Some(score) = &record.score {
+        lines.push(format!("  protection score: {}", score.line()));
+    }
+    lines
+}
+
+/// The guest of a run in a VM (ADR-146): its monitor, size, image, shares.
+fn vm_lines(vm: &VmBoundary) -> Vec<String> {
+    let mut lines = vec![format!(
+        "  vm: {}, {} MiB, {} CPUs, network device: {}, vsock ports {:?}",
+        vm.monitor,
+        vm.memory_mib,
+        vm.cpus,
+        if vm.network_device { "yes" } else { "none" },
+        vm.vsock_ports
+    )];
+    for file in &vm.image {
+        let state = if file.matched { "matches" } else { "MISMATCH" };
+        let short = file.sha256.get(..12).unwrap_or(&file.sha256);
+        lines.push(format!(
+            "    image {} {} (sha256 {short}…): {state}",
+            file.what,
+            super::clean(&file.path)
+        ));
+    }
+    for share in &vm.shares {
+        let how = if share.read_only {
+            "read-only"
+        } else {
+            "read-write"
+        };
+        lines.push(format!("    shared {how}: {}", super::clean(&share.path)));
+    }
+    lines.push(format!(
+        "    denied paths covered in the guest: {}",
+        vm.covered
+    ));
+    if let Some(ms) = vm.start_ms {
+        lines.push(format!("    monitor start to launch report: {ms} ms"));
+    }
+    lines
+}
+
+/// What of the inherited environment passes (ADR-105), names only.
+fn environment_lines(environment: &RunEnvironment) -> Vec<String> {
+    let names = |list: &[String]| {
+        if list.is_empty() {
+            "none".to_owned()
+        } else {
+            list.iter()
+                .map(|n| super::clean(n).to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    let how = if environment.scrubbed {
+        "scrubbed: only the allowlist passes"
+    } else {
+        "inherited: every variable passes"
+    };
+    let mut lines = vec![format!(
+        "  environment: {how} ({})",
+        super::clean(&environment.why)
+    )];
+    if environment.scrubbed {
+        lines.push(format!("    passed: {}", names(&environment.passed)));
+        lines.push(format!("    withheld: {}", names(&environment.withheld)));
+    }
+    if !environment.brokered.is_empty() {
+        lines.push(format!(
+            "    placeholder instead of the value: {}",
+            names(&environment.brokered)
+        ));
+    }
     lines
 }
 
@@ -105,6 +199,9 @@ mod tests {
                 Restriction::planned(Mechanism::NetworkNamespace, false, false),
             ],
             launch: None,
+            environment: None,
+            score: None,
+            vm: None,
         };
         let shown = lines(&record).join("\n");
         for expected in [
@@ -117,5 +214,40 @@ mod tests {
         ] {
             assert!(shown.contains(expected), "{expected}:\n{shown}");
         }
+        assert!(!shown.contains("environment"), "{shown}");
+    }
+
+    #[test]
+    fn the_environment_names_what_passes_and_what_is_withheld() {
+        let environment = RunEnvironment {
+            scrubbed: true,
+            why: "`openmoat run --scrub-env`".to_owned(),
+            passed: vec!["HOME".to_owned(), "PATH".to_owned()],
+            withheld: vec!["AWS_SECRET_ACCESS_KEY\u{1b}[31m".to_owned()],
+            brokered: vec!["GITHUB_TOKEN".to_owned()],
+        };
+        let shown = environment_lines(&environment).join("\n");
+        for expected in [
+            "environment: scrubbed: only the allowlist passes (`openmoat run --scrub-env`)",
+            "passed: HOME, PATH",
+            "withheld: AWS_SECRET_ACCESS_KEY",
+            "placeholder instead of the value: GITHUB_TOKEN",
+        ] {
+            assert!(shown.contains(expected), "{expected}:\n{shown}");
+        }
+        assert!(!shown.contains('\u{1b}'), "{shown}");
+        let inherited = RunEnvironment {
+            scrubbed: false,
+            why: "the default (`sandbox.env: inherited`)".to_owned(),
+            passed: Vec::new(),
+            withheld: Vec::new(),
+            brokered: Vec::new(),
+        };
+        let shown = environment_lines(&inherited).join("\n");
+        assert!(
+            shown.contains("inherited: every variable passes"),
+            "{shown}"
+        );
+        assert!(!shown.contains("withheld"), "{shown}");
     }
 }

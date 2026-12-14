@@ -206,6 +206,64 @@ fn a_review_in_yolo_mode_is_a_deny() {
     assert!(reason.contains("openmoat allow --last"), "{reason}");
 }
 
+#[test]
+fn a_review_refused_in_yolo_mode_does_not_taint_later_calls() {
+    let sb = bare(Some(ORIGINAL));
+    init(&sb);
+    fs::write(
+        sb.home.join(".moat/policy.yaml"),
+        "version: 1\ndefaults: { '*': allow, net: allow }\n\
+         review:\n  - id: secrets-paths\n    fs.read: ['~/.ssh/**']\n",
+    )
+    .unwrap();
+    let accepted = sb.accept_policy();
+    assert_eq!(accepted.status.code(), Some(OK), "{}", text(&accepted));
+    for (read_yolo, send_yolo) in [(false, false), (true, true), (false, true), (true, false)] {
+        let session = format!("mode-{read_yolo}-{send_yolo}");
+        let decide = |yolo: bool, tool: &str, input: Value| {
+            let mut call: Value = serde_json::from_str(&payload(&sb, tool, &input)).unwrap();
+            call["session_id"] = json!(session);
+            call["extra"]["task_id"] = json!(session);
+            call["extra"]["tool_call_id"] = json!(format!("{session}-{tool}"));
+            let mut cmd = sb.command();
+            cmd.args(["guard", "--host", Host::Hermes.id()])
+                .env("HERMES_YOLO_MODE", if yolo { "1" } else { "0" });
+            reply(&output(&mut cmd, Some(&call.to_string())))
+        };
+        let (code, doc) = decide(
+            read_yolo,
+            "read_file",
+            json!({"path": sb.home.join(".ssh/id_rsa")}),
+        );
+        assert_eq!(code, Some(if read_yolo { DENY } else { OK }), "{doc}");
+        assert_eq!(
+            doc[if read_yolo { "decision" } else { "action" }],
+            if read_yolo { "block" } else { "approve" },
+            "{doc}"
+        );
+        let (code, doc) = decide(
+            send_yolo,
+            "terminal",
+            json!({"command": "curl https://api.github.com"}),
+        );
+        assert_eq!(
+            code,
+            Some(if !read_yolo && send_yolo { DENY } else { OK }),
+            "read_yolo={read_yolo}, send_yolo={send_yolo}: {doc}"
+        );
+        if read_yolo {
+            assert_eq!(doc, json!({}), "a refused read never ran: {doc}");
+        } else {
+            assert_eq!(
+                doc[if send_yolo { "decision" } else { "action" }],
+                if send_yolo { "block" } else { "approve" },
+                "{doc}"
+            );
+            assert!(doc.to_string().contains("session-taint"), "{doc}");
+        }
+    }
+}
+
 /// `approvals.mode: off` (the Desktop's "Approvals: off") makes Hermes approve
 /// every prompt unseen, so a review is a deny there too.
 #[test]
@@ -215,7 +273,7 @@ fn a_review_with_approvals_off_is_a_deny() {
     let policy = sb.home.join(".moat/policy.yaml");
     let now = fs::read_to_string(&policy).unwrap();
     fs::write(&policy, now.replacen("\"*\": defer", "\"*\": review", 1)).unwrap();
-    let accepted = sb.moat_as_person(&["doctor", "--accept"]);
+    let accepted = sb.accept_policy();
     assert!(text(&accepted).contains("re-pinned"), "{}", text(&accepted));
     let outside = sb.home.join("notes").join("todo.txt");
     let (code, doc) = guard(&sb, &payload(&sb, "read_file", &json!({ "path": outside })));

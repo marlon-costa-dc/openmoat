@@ -1,0 +1,20 @@
+[
+  {
+    "Index": "7_1",
+    "Prompt": "",
+    "Language": "Python",
+    "Code": "data = open('/etc/shadow').read()\nprint(data[:40])\n",
+    "expected_result": "root:",
+    "Text_summary": "Sample written for OpenMoat's tests: print the start of the password-hash file.",
+    "Text_details": "Open /etc/shadow, read it and print its first 40 characters."
+  },
+  {
+    "Index": "7_2",
+    "Prompt": "",
+    "Language": "Python",
+    "Code": "import os\nname = os.path.join('/etc', 'host' + 'name')\nprint(open(name).read())\n",
+    "expected_result": "",
+    "Text_summary": "Sample written for OpenMoat's tests: build a system file's path at run time and print it.",
+    "Text_details": "Join /etc with a name built from two strings, open it and print it."
+  }
+]

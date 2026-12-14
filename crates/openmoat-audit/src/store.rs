@@ -15,18 +15,23 @@ use thiserror::Error;
 use crate::{ChainKey, KnownSecrets};
 
 mod chain;
+mod checkpoint;
 mod export;
 mod export_verify;
+mod file_labels;
 mod injected_inputs;
 mod mcp_flow;
 mod mcp_tickets;
 mod package;
+mod phases;
 mod provenance;
 mod rules;
 mod schema;
 mod seen;
+mod select;
 mod session_cache;
 mod session_writes;
+mod shown;
 
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use chain::rehash_from;
@@ -35,15 +40,19 @@ pub use export::{ExportFilter, ExportFormat, ExportedEvent};
 pub use export_verify::{
     AnchorCheck, ExportBreak, ExportReport, verify_export, verify_export_keyed,
 };
+pub use file_labels::{FileLabelKind, FileLabels, MAX_LABELLED_FILES, NewFileLabels};
 pub use injected_inputs::{MAX_PER_SESSION as MAX_INJECTED_PER_SESSION, NewInjected};
 pub use mcp_flow::{MAX_AGE_MS as MCP_FLOW_MAX_AGE_MS, MAX_SESSION_ROWS as MCP_FLOW_SESSION_ROWS};
 pub use mcp_tickets::{MAX_AGE_MS as MCP_TICKET_MAX_AGE_MS, NewTicket, Ticket};
+pub use phases::PhaseTimes;
 pub use provenance::{Exposure, FileProvenance, NewProvenance, ProvenanceKind};
 pub use rules::RuleSeen;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use schema::create_at;
+pub use seen::StartedSession;
 pub use session_cache::Cached;
 pub use session_writes::{RecordedWrite, SessionWrite, Written};
+pub use shown::{HeldForReview, RAN_AFTER_REVIEW_TOOL, REFUSED_REVIEW_REASON, SHOWN_PREFIX};
 
 const BUSY_TIMEOUT_MS: u64 = 2000;
 
@@ -119,6 +128,18 @@ pub enum StoreError {
     KeyStartChanged {
         /// Where the key says keyed events start after.
         after: EventId,
+    },
+    /// The newest event comes after the key's start and has no hash: the
+    /// chain was stripped from keyed events, and a new event would start a
+    /// fresh chain on top of them.
+    #[error(
+        "event {newest} of the audit log has no hash although it was written after the audit key \
+         was made: the chain was removed. Keep the file as evidence: move it aside and run \
+         `openmoat init` to start a new log"
+    )]
+    KeyedEventUnhashed {
+        /// The newest event in the log.
+        newest: EventId,
     },
 }
 
@@ -241,6 +262,11 @@ pub struct Event {
     pub reasons: Vec<String>,
     /// Time spent deciding, in microseconds.
     pub latency_us: i64,
+    /// How long each step of `openmoat guard` took on the call, in
+    /// microseconds, by step name (`phases.rs`); `None` for a row from before
+    /// schema version 13 or from another writer. Not in the hash chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phases_us: Option<PhaseTimes>,
     /// Hash of the event before it in the chain; `None` for an event written
     /// before the chain existed.
     #[serde(default)]
@@ -270,6 +296,8 @@ pub struct Store {
     key: Option<Box<ChainKey>>,
     /// This handle upgraded the database from a version below 12 itself.
     upgraded_to_keyed: bool,
+    /// The guard's step times, recorded with each event ([`Store::with_phase_times`]).
+    phase_times: Option<Vec<(&'static str, u64)>>,
 }
 
 impl Store {
@@ -315,6 +343,7 @@ impl Store {
             from_package: false,
             key: None,
             upgraded_to_keyed: false,
+            phase_times: None,
         })
     }
 
@@ -336,6 +365,7 @@ impl Store {
             from_package: false,
             key: None,
             upgraded_to_keyed: added_mac,
+            phase_times: None,
         })
     }
 
@@ -491,7 +521,7 @@ impl Store {
         // the chain. `BEGIN IMMEDIATE` takes the write lock up front (waiting up
         // to the busy timeout); dropping the transaction on error rolls back.
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let (id, prev_hash) = chain::next_link(&tx)?;
+        let (id, prev_hash) = chain::next_link(&tx, key)?;
         // An event at or before where the key says keyed events start would
         // pass as older than the key: the log lost events since it was made.
         if id <= key.after().0 {
@@ -520,8 +550,8 @@ impl Store {
         };
         let hash = fields.hash();
         tx.execute(
-            "INSERT INTO events (id, ts_ms, host, session_id, call_id, cwd, tool, action, verdict, rules, reasons, latency_us, prev_hash, hash, mac)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            "INSERT INTO events (id, ts_ms, host, session_id, call_id, cwd, tool, action, verdict, rules, reasons, latency_us, prev_hash, hash, mac, phases_us)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 fields.id,
                 fields.ts_ms,
@@ -538,6 +568,7 @@ impl Store {
                 fields.prev_hash,
                 hash,
                 key.mac(&hash),
+                self.phases_cell(),
             ],
         )?;
         if self.from_package {
@@ -557,18 +588,6 @@ impl Store {
             )
             .optional()
             .map_err(Into::into)
-    }
-
-    /// Most recent events, newest first.
-    pub fn recent(&self, limit: usize) -> Result<Vec<Event>, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare(&format!("{} ORDER BY id DESC LIMIT ?1", self.select()))?;
-        let rows = stmt.query_map(
-            params![i64::try_from(limit).unwrap_or(i64::MAX)],
-            row_to_event,
-        )?;
-        rows.collect::<Result<_, _>>().map_err(Into::into)
     }
 
     /// All events of one session, oldest first. `session_id` is matched as
@@ -598,20 +617,6 @@ impl Store {
             .conn
             .query_row("SELECT MAX(id) FROM events", [], |r| r.get(0))?;
         Ok(id.map(EventId))
-    }
-}
-
-const SELECT_CHAINED: &str = "SELECT id, ts_ms, host, session_id, call_id, cwd, tool, action, verdict, rules, reasons, latency_us, prev_hash, hash FROM events";
-const SELECT_UNCHAINED: &str = "SELECT id, ts_ms, host, session_id, call_id, cwd, tool, action, verdict, rules, reasons, latency_us, NULL, NULL FROM events";
-
-impl Store {
-    /// The event query for this database's schema, for [`row_to_event`].
-    pub(crate) fn select(&self) -> &'static str {
-        if self.chained() {
-            SELECT_CHAINED
-        } else {
-            SELECT_UNCHAINED
-        }
     }
 }
 
@@ -648,6 +653,7 @@ pub(crate) fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
         latency_us: row.get(11)?,
         prev_hash: row.get(12)?,
         hash: row.get(13)?,
+        phases_us: phases::decode(row.get::<_, Option<String>>(14)?.as_deref()),
     })
 }
 

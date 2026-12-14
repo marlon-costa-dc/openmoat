@@ -26,7 +26,7 @@ fn older_home(policy: &str) -> Sandbox {
     let sb = Sandbox::installed(&[&dir_of(Host::ClaudeCode)]);
     std::fs::write(sb.home.join(".moat/policy.yaml"), policy).unwrap();
     std::fs::remove_file(sb.home.join(".moat/policy.base.yaml")).unwrap();
-    sb.moat_as_person(&["doctor", "--accept"]);
+    sb.accept_policy();
     let out = sb.moat_as_person(&["sandbox", "sync"]);
     assert_eq!(out.status.code(), Some(OK), "{}", text(&out));
     intact(&sb);
@@ -74,6 +74,55 @@ fn a_new_policy_records_its_base_and_has_nothing_to_upgrade() {
     assert!(text(&out).contains("has every change"), "{}", text(&out));
 }
 
+/// The default before `unattended: review` (ADR-134), as the previous release
+/// wrote it and recorded it as the base.
+fn before_unattended_review() -> String {
+    let before = default_lf().replace("\nunattended: review\n", "\n");
+    assert_ne!(
+        before,
+        default_lf(),
+        "the default holds `unattended: review`"
+    );
+    before
+}
+
+/// A policy from the release before offers `unattended: review` as a new
+/// protection, with no widening and no `--accept-widening`; once applied, a
+/// deferred call in a mode that asks no one is a deny that says how to
+/// approve it.
+#[test]
+fn upgrade_offers_unattended_review_as_a_protection() {
+    let sb = Sandbox::installed(&[&dir_of(Host::ClaudeCode)]);
+    let before = before_unattended_review();
+    std::fs::write(sb.home.join(".moat/policy.yaml"), &before).unwrap();
+    std::fs::write(sb.home.join(".moat/policy.base.yaml"), &before).unwrap();
+    sb.accept_policy();
+    let bypass = || {
+        let payload = json!({
+            "session_id": "s1", "cwd": sb.project().to_string_lossy(),
+            "hook_event_name": "PreToolUse", "tool_name": "Bash",
+            "tool_input": {"command": "npm install left-pad"}, "tool_use_id": "t1",
+            "permission_mode": "bypassPermissions",
+        });
+        verdict(&sb.guard(Host::ClaudeCode.id(), &payload.to_string()))
+    };
+    // before the upgrade the call is left to Claude Code, which in
+    // `bypassPermissions` runs it unasked
+    assert_eq!(bypass(), "defer");
+
+    let out = sb.moat(&["policy", "upgrade", "--dry-run"]);
+    let shown = text(&out);
+    assert_eq!(out.status.code(), Some(OK), "{shown}");
+    assert!(shown.contains("  New protections\n"), "{shown}");
+    assert!(shown.contains("`unattended: review`"), "{shown}");
+    assert!(!shown.contains("widens your policy"), "{shown}");
+
+    let out = sb.moat_as_person(&["policy", "upgrade", "--yes"]);
+    assert_eq!(out.status.code(), Some(OK), "{}", text(&out));
+    assert_eq!(policy(&sb), default_lf());
+    assert_eq!(bypass(), "deny");
+}
+
 /// The changes are shown grouped by what they do; `--diff`, or `d` at the
 /// question, shows the full diff, and the question's default stays no.
 #[test]
@@ -103,10 +152,12 @@ fn the_changes_are_grouped_and_d_shows_the_diff() {
     assert!(shown.contains(r#""!${project}/**/.git/**""#), "{shown}");
 
     // `d` shows the full diff and asks again; an empty answer is still no.
+    // 0.3.0 → this default widens, so the question comes only with
+    // `--accept-widening` (ADR-111).
     let mut person = sb.command();
     person
         .env("MOAT_ASSUME_TTY", "1")
-        .args(["policy", "upgrade"]);
+        .args(["policy", "upgrade", "--accept-widening"]);
     let out = output(&mut person, Some("d\n\n"));
     let shown = text(&out);
     assert_eq!(
@@ -142,7 +193,20 @@ fn a_0_3_0_policy_gains_the_new_defaults_and_undo_restores_it() {
     );
     assert_eq!(policy(&sb), V0_3_0);
 
+    // The quiet default (ADR-025) leaves calls to the agent that 0.3.0 held
+    // for review: a widening, listed case by case and applied only with
+    // `--accept-widening` (ADR-111).
     let out = sb.moat_as_person(&["policy", "upgrade", "--yes"]);
+    assert_eq!(out.status.code(), Some(REVIEW), "{}", text(&out));
+    let shown = text(&out);
+    assert!(
+        shown.contains("This upgrade widens your policy:"),
+        "{shown}"
+    );
+    assert!(shown.contains("--accept-widening"), "{shown}");
+    assert_eq!(policy(&sb), V0_3_0);
+
+    let out = sb.moat_as_person(&["policy", "upgrade", "--yes", "--accept-widening"]);
     assert_eq!(out.status.code(), Some(OK), "{}", text(&out));
     assert!(
         text(&out).contains("openmoat policy upgrade --undo"),
@@ -205,7 +269,7 @@ fn the_owners_changes_are_kept_and_a_conflicting_change_is_listed() {
         "{shown}"
     );
 
-    let out = sb.moat_as_person(&["policy", "upgrade", "--yes"]);
+    let out = sb.moat_as_person(&["policy", "upgrade", "--yes", "--accept-widening"]);
     assert_eq!(out.status.code(), Some(OK), "{}", text(&out));
     let upgraded = policy(&sb);
     assert!(
@@ -328,15 +392,24 @@ fn init_doctor_and_the_home_screen_offer_an_available_update() {
     assert!(shown.contains("`openmoat policy upgrade`") && !shown.contains("Nothing needs you"));
     assert_eq!(policy(&sb), V0_3_0);
 
+    // 0.3.0 → this default widens (calls 0.3.0 held for review now defer):
+    // the home screen shows the cases and refuses, as `policy upgrade` does
+    // without `--accept-widening` (ADR-111); it never asks to apply them.
     let out = output(sb.command().env("MOAT_ASSUME_TTY", "1"), Some("y\ny\n"));
     let shown = text(&out);
-    assert_eq!(out.status.code(), Some(OK), "{shown}");
+    assert_eq!(out.status.code(), Some(REVIEW), "{shown}");
     assert!(
         shown.contains("See the changes? [y/N]")
-            && shown.contains("Apply these changes? [y/N/d]")
-            && shown.contains("✔ Policy upgraded"),
+            && shown.contains("This upgrade widens your policy:")
+            && shown.contains("openmoat policy upgrade --accept-widening")
+            && !shown.contains("Apply these changes? [y/N/d]"),
         "{shown}"
     );
+    assert_eq!(policy(&sb), V0_3_0);
+
+    let out = sb.moat_as_person(&["policy", "upgrade", "--yes", "--accept-widening"]);
+    assert_eq!(out.status.code(), Some(OK), "{}", text(&out));
+    assert!(text(&out).contains("✔ Policy upgraded"), "{}", text(&out));
     assert_eq!(policy(&sb), default_lf());
     assert!(text(&sb.moat(&[])).contains("Nothing needs you."));
 }
@@ -390,7 +463,7 @@ fn an_old_dir_grant_is_brought_up_to_date() {
     }
     let overlay = sb.home.join(".moat/policy.d/approved.yaml");
     std::fs::write(&overlay, old_dir_rule(&spellings)).unwrap();
-    sb.moat_as_person(&["doctor", "--accept"]);
+    sb.accept_policy();
     let settings = shared.join(".vscode/settings.json");
     assert_eq!(
         write_check(&sb, &settings),

@@ -75,15 +75,32 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         on_pre_tool_use: Some("Crush has no hook answer that asks the person"),
         on_no_prompt: None,
         defer_is_review_on_no_prompt: false,
+        // Neither the hook input nor its `CRUSH_*` variables name YOLO mode
+        // (hooks guide). Every review is a deny.
+        modes: crate::Modes {
+            payload: None,
+            not_shown: "`--yolo`, which skips every permission prompt, and the tools \
+                        `permissions allow` names: a call OpenMoat defers runs unasked there",
+            sources: &[
+                "https://github.com/charmbracelet/crush/blob/main/docs/hooks/README.md",
+                "https://github.com/charmbracelet/crush/blob/main/README.md",
+            ],
+            refusal: None,
+        },
         ..Reviews::BASE
     },
-    on_hook_failure: "runs the call when the hook is missing, cannot start, crashes, exits \
-         non-zero other than 2 or 49 without a decision, prints output it cannot read, or \
-         times out (600 s as `openmoat init` writes it); Crush has no setting that blocks a \
-         failed hook",
+    on_hook_failure: "blocks the call when `openmoat` is missing, cannot start or is killed \
+         (the hook command exits 2 itself then, ADR-109); a slow hook is denied by the guard \
+         itself after 30 s, before the 600 s limit `openmoat init` writes (ADR-120); runs the \
+         call only when the guard cannot answer at all before that limit (stopped, or killed \
+         with the hook command): Crush has no setting that blocks a failed hook",
+    // Exit 2 blocks (hooks README, `runner.go`); the entry's command turns
+    // any status but the guard's 0 or 2 into it (`hook_file.rs`). A timeout
+    // runs the call; the guard's own deny at its deadline comes first
+    // (ADR-120).
     hook_failure: crate::HookFailure {
-        fails: crate::FailureOutcome::Runs,
-        times_out: crate::FailureOutcome::Runs,
+        fails: crate::FailureOutcome::Blocks,
+        times_out: crate::FailureOutcome::GuardDenies(crate::Unanswered::Runs),
         timeout_s: Some(600),
         turned_off_by: "deleting the entry: no setting turns hooks off, and the hooks of every \
                         configuration file are appended to one another",
@@ -93,8 +110,9 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         ],
     },
     gaps: "preview: built from Crush's documentation and source, not yet run against a real \
-         `crush`; no OS sandbox from OpenMoat; a hook that fails or times out lets the call \
-         run; reviews become denies; a call OpenMoat defers runs unasked under `--yolo`; the \
+         `crush`; no OS sandbox from OpenMoat; a hook that cannot answer at all before its \
+         time limit (its process stopped) lets the call run; \
+         reviews become denies; a call OpenMoat defers runs unasked under `--yolo`; the \
          tool calls of a subagent (`agent`, `agentic_fetch`) fire no hook, so starting one \
          needs review; a project's `crush.json`, `.crush.json` or `.crushrc` can add a hook \
          that rewrites a call's arguments (`updated_input`), and a `.crushrc` is a Bash script \
@@ -114,6 +132,16 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         hook_file: HookLayout::Entries(&hook_file::Crush),
         location: Location::Custom(&location::LOCATE),
         versions: Some(VERSIONS),
+        // Its data is in each project's `.crush` directory, which
+        // `CRUSH_DATA_DIR` overrides (https://github.com/charmbracelet/crush#readme).
+        liveness: Some(crate::Liveness {
+            settings: &[],
+            sessions: crate::Sessions::Unknown(
+                "Crush keeps its sessions in a database in each project's `.crush` directory, \
+                 not in its configuration directory",
+            ),
+            started: None,
+        }),
         ..InstallSpec::BASE
     }),
     // `mcp` in each `crush.json` Crush merges (`MCPConfig` in
@@ -128,7 +156,22 @@ pub(crate) static SPEC: HostSpec = HostSpec {
             (".crush/crush.json", &mcp::CrushJson),
         ],
         tool_names: &SinglePrefixed,
+        call_ids: None,
         auto_start: None,
+        // `type: http` or `sse` with a `url` and `headers`; `type: stdio`
+        // with a `command` (`MCPConfig` in `internal/config/config.go`).
+        remote: Some(crate::contract::McpRemoteForm {
+            url_keys: &[("url", crate::contract::McpTransport::Either)],
+            kind_key: "type",
+            kinds: &[
+                ("http", crate::contract::McpTransport::StreamableHttp),
+                ("sse", crate::contract::McpTransport::Sse),
+            ],
+            kind_required: true,
+            remote_keys: &["headers"],
+            stdio_kind: Some("stdio"),
+            source: "https://github.com/charmbracelet/crush#mcps",
+        }),
     }),
     // A project's `crush.json`, `.crush.json` and its workspace's
     // `.crush/crush.json`, found from the working directory up to the git
@@ -161,9 +204,34 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         why: "Crush runs its `bash` tool and its hooks in its own embedded shell; which \
               variables that shell reads was not checked",
     },
-    run: crate::RunFacts::Unknown {
-        why: "which directories `crush` writes outside the project was not checked",
+    // Outside the project Crush writes its state, `~/.local/share/crush`
+    // ("JSON state only; Crush does not execute a `crushrc` from them", the
+    // README), and its cache, `~/.cache/crush` on every Unix including macOS
+    // (`GlobalConfigData()` and `GlobalCacheDir()` in `internal/config/load.go`);
+    // its logs and database are in the project's `.crush`. The global
+    // `crush.json`, which holds OpenMoat's hook, is not written (ADR-108).
+    run: crate::RunFacts::Known {
+        program: "crush",
+        args: &[],
+        writes: &[
+            crate::RunWrite::Home(".local/share/crush"),
+            crate::RunWrite::Home(".cache/crush"),
+        ],
     },
+    // The model providers' keys of the README's table, less the cloud
+    // accounts (ADR-077), and the variables that move its files.
+    run_env: &[
+        "HYPER_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GROQ_API_KEY",
+        "XAI_API_KEY",
+        "CRUSH_GLOBAL_CONFIG",
+        "CRUSH_GLOBAL_DATA",
+        "CRUSH_DATA_DIR",
+    ],
     weekly: crate::contract::Weekly {
         runs: crate::WeeklyRuns::NotRun(
             "not yet: how the npm package `@charmland/crush` places its binary when the job \
@@ -171,11 +239,18 @@ pub(crate) static SPEC: HostSpec = HostSpec {
              archives is not written",
         ),
         env: &[],
+        confined_run_checked: crate::contract::ConfinedRunChecked::NONE,
     },
     hook_off: hook_off::HOOK_OFF,
     plugin: crate::contract::Plugin::None {
         why: "Crush has no plugin channel: Agent Skills are its only extensions, and a skill \
               carries no hook",
+    },
+    // The project's own files that hold hooks laid out as the hook file
+    // (ADR-109).
+    ledger: crate::Ledger {
+        project_hook_files: &["crush.json", ".crush.json", ".crush/crush.json"],
+        ..crate::Ledger::BASE
     },
     ..HostSpec::BASE
 };

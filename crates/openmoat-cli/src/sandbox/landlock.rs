@@ -26,7 +26,9 @@ use openmoat_core::{AtomicAction, Kind};
 use serde::{Deserialize, Serialize};
 
 use super::links;
-use super::patterns::{Spot, literal_tree, push_unique, split, spot};
+use std::borrow::Cow;
+
+use super::patterns::{Spot, escaped, literal_start, literal_tree, push_unique, split, spot};
 use super::{Grants, Report};
 
 /// What every process reads and writes besides the policy's paths: the
@@ -44,6 +46,8 @@ const PLATFORM_WRITE: [&str; 3] = ["/dev/null", "/dev/zero", "/dev/tty"];
 
 /// The allowance listed when the proxy's port is reachable on any host.
 pub const TCP_PORT_ALLOWANCE: &str = "landlock.tcp-port";
+/// The allowance listed for `openmoat run --listen`.
+pub const LISTEN_ALLOWANCE: &str = "landlock.listen";
 /// The allowance listed for denied paths inside a granted directory.
 pub const INSIDE_GRANTS_ALLOWANCE: &str = "landlock.inside-grants";
 
@@ -61,6 +65,12 @@ pub struct Rules {
     pub list: Vec<String>,
     /// The only TCP port connections may go to.
     pub connect_port: Option<u16>,
+    /// The only TCP port a socket may be bound to (`openmoat run --listen`,
+    /// ADR-108 §7); none without it. Landlock restricts a bind by port only,
+    /// so `openmoat run` grants it only inside a network namespace of the
+    /// agent's own, whose one interface is loopback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_port: Option<u16>,
 }
 
 /// Generated rules.
@@ -78,6 +88,7 @@ pub fn generate(ir: &Enforcement, grants: &Grants) -> anyhow::Result<Generated> 
     let mut g = Generated {
         rules: Rules {
             connect_port: grants.proxy_port,
+            bind_port: grants.listen,
             ..Rules::default()
         },
         report: Report::default(),
@@ -121,7 +132,7 @@ pub fn generate(ir: &Enforcement, grants: &Grants) -> anyhow::Result<Generated> 
     g.allows(&ir.fs.read, read, &checker);
     for allowance in &ir.allowances {
         let roots = allowance.patterns.iter().filter_map(|p| literal_tree(p));
-        for root in roots.map(str::to_owned).collect::<Vec<_>>() {
+        for root in roots.map(Cow::into_owned).collect::<Vec<_>>() {
             g.add(read, &allowance.rule, root, &checker);
         }
         g.report.allowances.push(allowance.clone());
@@ -143,6 +154,19 @@ pub fn generate(ir: &Enforcement, grants: &Grants) -> anyhow::Result<Generated> 
                        reachable on any host";
         g.report
             .allowance(Kind::Net, TCP_PORT_ALLOWANCE, Vec::new(), message);
+    }
+    if let Some(port) = grants.listen {
+        let message = format!(
+            "`openmoat run --listen {port}`: commands may bind port {port} alone, inside a \
+             network of their own whose only interface is loopback; OpenMoat forwards this \
+             machine's loopback port {port} to it"
+        );
+        g.report.allowance(
+            Kind::Net,
+            LISTEN_ALLOWANCE,
+            vec![format!("localhost:{port}")],
+            &message,
+        );
     }
     g.report.proxy_only(&ir.egress.net);
     Ok(g)
@@ -178,7 +202,7 @@ impl Generated {
         for rule in &access.allow {
             for pattern in split(&rule.patterns).0 {
                 match literal_tree(pattern) {
-                    Some(tree) => self.add(kind, &rule.id, tree.to_owned(), checker),
+                    Some(tree) => self.add(kind, &rule.id, tree.into_owned(), checker),
                     None => self.report.loss(
                         kind,
                         &rule.id,
@@ -205,17 +229,20 @@ impl Generated {
 
     /// Deny rules and `!` exceptions that fall inside a granted tree.
     fn unenforced(&mut self, access: &Access, kind: Kind) {
-        let granted = self.list(kind).clone();
+        // The grants are paths and the patterns IR text, so a grant is
+        // compared as IR text (`/w/a*b` as `/w/a[*]b`).
+        let granted: Vec<String> = self
+            .list(kind)
+            .iter()
+            .map(|g| escaped(g).into_owned())
+            .collect();
         // A pattern is inside a grant when the part before its first glob
         // character is the granted path or below it; `**/x` is anywhere. The
         // grants are resolved, so the pattern is compared where it resolves
         // too (`~/.claude/settings.json` with `~/.claude` a link).
         let inside = |pattern: &str| {
             let within = |pattern: &str| {
-                let base = pattern
-                    .split(['*', '?', '[', '{'])
-                    .next()
-                    .unwrap_or(pattern);
+                let base = literal_start(pattern);
                 granted.iter().any(|g| {
                     base == g || base.starts_with(&format!("{}/", g.trim_end_matches('/')))
                 })

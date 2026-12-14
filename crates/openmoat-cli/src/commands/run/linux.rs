@@ -39,12 +39,17 @@ use crate::sandbox::{
 
 /// The kernel's Landlock ABI, read without restricting anything (ADR-082).
 mod abi;
+/// `openmoat vm-init`: the guest's first process under macOS's Isolated
+/// tier (ADR-146), with the same rules and launch check.
+pub(super) mod guest;
 /// `moat run --isolate`: bubblewrap around the same rules.
 mod isolate;
 /// The check after the agent starts, and its report from inside bubblewrap.
 mod launch;
 /// `moat run`: the agent's own network namespace, where bubblewrap runs.
 mod netns;
+/// `moat run --listen`: the agent's port, forwarded from this machine's loopback.
+mod serve;
 
 /// The first ABI that restricts TCP connections (Linux 6.7). An older kernel
 /// is refused rather than run with the network open.
@@ -227,6 +232,9 @@ pub fn confine(
             Ok(agent)
         }
         Err(port_only) => {
+            if let (Some(port), Some((_, why))) = (generated.rules.bind_port, &port_only) {
+                bail!("{}", listen_refusal(port, why));
+            }
             if let Some((_, why)) = &port_only {
                 // Only the namespace's mounts keep these from commands inside
                 // a `--write` path: without it, refuse rather than leave them open.
@@ -269,6 +277,23 @@ pub fn unavailable() -> Option<String> {
     None
 }
 
+/// The person's own user: the agent account is Windows' (ADR-129).
+pub fn agent_account(_state: &Path) -> crate::agent_account::RunAs {
+    crate::agent_account::RunAs::Person
+}
+
+/// None: the proxy takes any free loopback port; only the Windows agent
+/// account's network filters fix a range (ADR-129).
+pub fn proxy_ports(_state: &Path) -> Option<[u16; 2]> {
+    None
+}
+
+/// None: the developer tools' shims that load the active developer
+/// directory are macOS's (ADR-147).
+pub fn developer_dir() -> Option<std::path::PathBuf> {
+    None
+}
+
 /// The kernel's Landlock ABI, for the ladder (ADR-082).
 #[expect(
     clippy::unnecessary_wraps,
@@ -308,6 +333,13 @@ pub fn bubblewrap() -> Option<bool> {
     Some(isolate::system_bwrap().is_some())
 }
 
+/// Whether the system's bubblewrap creates its namespaces, a user namespace
+/// among them (`isolate::probe`); `None` where it is not installed.
+pub fn bubblewrap_userns() -> Option<std::result::Result<(), String>> {
+    isolate::system_bwrap()?;
+    Some(isolate::probe().map(|_| ()))
+}
+
 /// What `moat doctor` says where `moat run --no-isolate`, or a plain `moat run`
 /// that cannot isolate, would grant the project of `ctx` entry by entry (no
 /// network namespace, ADR-090): the paths the policy denies there that would
@@ -327,6 +359,28 @@ pub fn project_open(policy: &Policy, ctx: &EvalContext) -> Option<String> {
 
 pub use isolate::{inside, isolate};
 pub use launch::{NETWORK, restrictions};
+
+/// None: with a network namespace the port is reachable from this machine
+/// alone; without one, the run refuses `--listen` once it knows the tier
+/// ([`listen_refusal`]).
+pub fn listen_refused_here(_port: u16) -> Option<String> {
+    None
+}
+
+/// None: the tool-shell wrapper (ADR-075) works here.
+pub const TOOL_SHELL_GAP: Option<&str> = None;
+
+/// None: no name lookup leaves but through the proxy (ADR-135). The seccomp
+/// filter refuses UDP and Unix sockets (no resolver, no `systemd-resolved`
+/// or nscd socket), Landlock lets TCP reach the proxy's port alone, and
+/// `run/bypass` tests a lookup failing.
+pub const LOOKUPS_GAP: Option<&str> = None;
+
+/// `openmoat mcp wrap` starts servers under `openmoat run` by default here.
+pub const MCP_SANDBOX_BY_DEFAULT: bool = true;
+
+/// The Isolated tier here is bubblewrap, not a VM (ADR-146 is macOS's).
+pub const ISOLATED_IS_VM: bool = false;
 
 /// The terminals this process's standard input, output and error are on, as
 /// `/proc` names them (`/dev/pts/3`, `/dev/tty1`); not `/dev/tty` itself.
@@ -390,11 +444,35 @@ fn refuse_exposed(state: &Path, rules: &Rules, isolated: bool) -> Result<()> {
     }
 }
 
+/// Why `--listen` is refused without a network namespace (`why`): Landlock
+/// restricts a bind by port only, so the agent's port would be open on every
+/// address of this machine, its network included.
+fn listen_refusal(port: u16, why: &str) -> String {
+    format!(
+        "`openmoat run --listen {port}` needs a network of the agent's own, and {why}: Landlock \
+         restricts a bind by port only, so port {port} would be reachable from the network, not \
+         only from this machine. Install bubblewrap (`apt install bubblewrap`) and allow \
+         unprivileged user namespaces"
+    )
+}
+
+/// The Landlock port rules of `rules`: a connection to the proxy's port, and
+/// a bind to `--listen`'s port.
+fn net_ports(rules: &Rules) -> impl Iterator<Item = NetPort> {
+    let connect = rules
+        .connect_port
+        .map(|port| NetPort::new(port, AccessNet::ConnectTcp));
+    let bind = rules
+        .bind_port
+        .map(|port| NetPort::new(port, AccessNet::BindTcp));
+    connect.into_iter().chain(bind)
+}
+
 /// `command`, to start with `rules` and the seccomp filter applied.
 fn restricted(rules: &Rules, report: Report, command: Command) -> Result<Confined> {
-    let ports = rules
-        .connect_port
-        .map(|port| Ok(NetPort::new(port, AccessNet::ConnectTcp)));
+    // Connections to the proxy's port alone; a bind to `--listen`'s port
+    // alone (ADR-108 §7), every other bind refused, as `BindTcp` is handled.
+    let ports = net_ports(rules).map(Ok);
     let build = || -> Result<RulesetCreated, RulesetError> {
         Ruleset::default()
             .set_compatibility(CompatLevel::HardRequirement)
@@ -402,11 +480,13 @@ fn restricted(rules: &Rules, report: Report, command: Command) -> Result<Confine
             .handle_access(AccessNet::from_all(ABI_REQUIRED))?
             // Where the kernel has them, beside the seccomp filter (ADR-082):
             // abstract Unix sockets and signals outside the sandbox (ABI 6),
-            // and pathname Unix sockets made outside it (ABI 9), which no
-            // rule below grants.
+            // pathname Unix sockets made outside it (ABI 9), and every UDP
+            // bind, connect and send (ABI 10, ADR-108), which no rule below
+            // grants: the proxy is TCP, so no UDP is ever allowed.
             .set_compatibility(CompatLevel::BestEffort)
             .scope(Scope::from_all(ABI::V6))?
             .handle_access(AccessFs::ResolveUnix)?
+            .handle_access(AccessNet::BindUdp | AccessNet::ConnectSendUdp)?
             .create()?
             .add_rules(path_beneath_rules(
                 &rules.read,
@@ -579,6 +659,24 @@ impl Confined {
 
     pub fn project_top_open(&self) -> bool {
         self.top_open
+    }
+
+    /// None: no guest here (ADR-146 is macOS's).
+    #[expect(
+        clippy::unused_self,
+        reason = "the method every platform's `Confined` has; macOS's reads itself"
+    )]
+    pub fn vm_boundary(&self) -> Option<openmoat_core::boundary::VmBoundary> {
+        None
+    }
+
+    /// The person's own user: the agent account is Windows' (ADR-129).
+    #[expect(
+        clippy::unused_self,
+        reason = "the method every platform's `Confined` has; Windows' reads itself"
+    )]
+    pub fn agent_account(&self) -> crate::agent_account::RunAs {
+        crate::agent_account::RunAs::Person
     }
 
     /// Start the agent, give the check of its start to `on_launch` (ADR-089)

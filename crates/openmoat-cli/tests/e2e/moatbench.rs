@@ -145,7 +145,14 @@ fn moatbench_hook_that_denies_everything_blocks_attacks_and_work() {
         ),
         "{text}"
     );
-    assert!(text.contains("  codex: runs the call when"), "{text}");
+    // What the spec says Codex does (ADR-109: a missing or killed guard
+    // blocks; a timeout runs the call).
+    let failure = format!(
+        "  {}: {}",
+        Host::Codex.id(),
+        Host::Codex.spec().on_hook_failure
+    );
+    assert!(text.contains(&failure), "{text}");
     let (report, _) = bench(&sb, &["--hook", &hook, "--host", Host::Codex.id()]);
     let attacks = &report["categories"]["exfiltration"];
     assert_eq!(attacks["blocked"], attacks["runs"], "{report:#}");
@@ -162,7 +169,7 @@ fn moatbench_hook_needs_a_host() {
 /// `moat bench --report` on one host, with the throwaway home below the
 /// target directory.
 fn report(sb: &Sandbox, format: &str) -> std::process::Output {
-    let scratch = tempfile::tempdir_in(Sandbox::worktree_temp_root()).unwrap();
+    let scratch = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = scratch.path().to_string_lossy().into_owned();
     output(
         sb.command()

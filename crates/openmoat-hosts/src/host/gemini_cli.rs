@@ -18,7 +18,9 @@
 //! Gemini CLI has no fail-closed setting. A hook that times out, or is killed
 //! by a signal, or exits 1, is a warning and the call runs; a hook that exits
 //! with any other code and prints something blocks it (a missing binary exits
-//! 127 from the shell). `moat guard` itself turns a panic into a deny.
+//! 127 from the shell). `moat guard` itself turns a panic into a deny, and
+//! the hook command turns a guard that could not run or was killed into exit
+//! 2 (`hook_file.rs`, ADR-109).
 
 use openmoat_core::{Action, Decision, Verdict};
 use serde::Deserialize;
@@ -82,21 +84,48 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         on_pre_tool_use: None,
         on_no_prompt: None,
         defer_is_review_on_no_prompt: false,
+        // The hook input names no approval mode (hooks reference). A review
+        // is a forced confirmation even in YOLO (`HOST.md`, "Reviews").
+        modes: crate::Modes {
+            payload: None,
+            not_shown: "`--yolo` and `--approval-mode=yolo`, flags of one run (YOLO cannot be \
+                        saved in the settings; `security.disableYoloMode: true` refuses it), \
+                        and `general.defaultApprovalMode: auto_edit`, which approves edit \
+                        tools unasked; a review is still put to the person in both",
+            sources: &[
+                "https://geminicli.com/docs/hooks/reference/",
+                "https://geminicli.com/docs/reference/configuration/",
+            ],
+            refusal: Some(crate::Refusal {
+                setting: "`security.disableYoloMode: true`",
+                refuses: "`--yolo`, which OpenMoat's hook is not shown",
+                set: |doc| {
+                    doc.pointer("/security/disableYoloMode")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                },
+            }),
+        },
         ..Reviews::BASE
     },
-    on_hook_failure: "runs the call when the hook times out, is killed by a signal or exits 1 \
-         (Gemini CLI has no fail-closed setting); blocks it when the hook exits 2, or exits \
-         with any other code and prints something, as a missing `openmoat` does",
+    on_hook_failure: "blocks the call when `openmoat` is missing or killed, which the hook \
+         command turns into exit 2 with a reason (ADR-109); a slow hook is denied by the \
+         guard itself after 30 s, before the 600 s limit `openmoat init` writes (ADR-120); \
+         runs the call only when the guard cannot answer at all before that limit (stopped, \
+         or killed with the hook command): Gemini CLI has no fail-closed setting",
     // Exit 1, a signal or a timeout is a warning and the call runs; another
     // non-zero exit with output blocks (`convertPlainTextToHookOutput` in
     // `hookRunner.ts`, 0.65.0; the reference page calls every other code a
     // warning, the source decides). A missing `openmoat` prints one: bash
     // exits 127 with its message, and on Windows the entry exits 2 itself
     // (`hook_file.rs`). A silent crash blocks nothing. Gemini CLI has no
-    // fail-closed setting.
+    // fail-closed setting. So the entry's command turns any status but the
+    // guard's 0 or 2, a signal included, into exit 2 (`hook_file.rs`). A
+    // timeout runs the call; the guard's own deny at its deadline comes
+    // first (ADR-120).
     hook_failure: crate::HookFailure {
-        fails: crate::FailureOutcome::BlocksWhenMissing,
-        times_out: crate::FailureOutcome::Runs,
+        fails: crate::FailureOutcome::Blocks,
+        times_out: crate::FailureOutcome::GuardDenies(crate::Unanswered::Runs),
         timeout_s: Some(600),
         turned_off_by: "`hooks` turned off in the user's or a project's `settings.json`, or a \
                         folder Gemini CLI does not trust (which runs no settings hooks)",
@@ -112,7 +141,7 @@ pub(crate) static SPEC: HostSpec = HostSpec {
          OpenMoat's; a search without a `dir_path` is checked over the working directory and \
          the `context.includeDirectories` of the user and project settings, not over \
          directories added with `--include-directories` or `/directory add`; a hook that \
-         times out lets the call run",
+         cannot answer at all before its time limit (its process stopped) lets the call run",
     // `GEMINI_CLI_HOME` replaces the home directory `.gemini` is looked up in
     // (`homedir()` in `packages/core/src/utils/paths.ts`).
     install: Some(InstallSpec {
@@ -127,6 +156,20 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         // as Claude Code's do; left out of the digest as every lock before
         // this field did for a file of this name, so those locks still verify.
         unpinned_keys: &["theme"],
+        // Each session is recorded in `tmp/<project>/chats/`, which `/chat` and
+        // `--resume` read back (https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/session-management.md).
+        // The file is `session-<time>-<id>.jsonl`; earlier releases wrote
+        // `.json`, which the recorder now converts (`chatRecordingService.ts`,
+        // https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/services/chatRecordingService.ts).
+        // A subagent's file, one level down, is not counted.
+        liveness: Some(crate::Liveness {
+            settings: &[],
+            sessions: crate::Sessions::Known(&[
+                crate::Activity::new(&["tmp", crate::Activity::ANY, "chats"]).ending(".jsonl"),
+                crate::Activity::new(&["tmp", crate::Activity::ANY, "chats"]).ending(".json"),
+            ]),
+            started: None,
+        }),
         ..InstallSpec::BASE
     }),
     // <https://geminicli.com/docs/tools/mcp-server/>: `mcpServers` in the user
@@ -136,7 +179,22 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         user_reader: &McpServersJson,
         project_files: &[(".gemini/settings.json", &McpServersJson)],
         tool_names: &Prefixed,
+        call_ids: None,
         auto_start: None,
+        // `httpUrl` is Streamable HTTP and `url` the older SSE transport; the
+        // transport follows the key, with no `type`.
+        remote: Some(crate::contract::McpRemoteForm {
+            url_keys: &[
+                ("httpUrl", crate::contract::McpTransport::StreamableHttp),
+                ("url", crate::contract::McpTransport::Sse),
+            ],
+            kind_key: "type",
+            kinds: &[],
+            kind_required: false,
+            remote_keys: &["headers", "authProviderType", "oauth"],
+            stdio_kind: None,
+            source: "https://geminicli.com/docs/tools/mcp-server/",
+        }),
     }),
     // A trusted folder's `.gemini/settings.json` is merged over the user's:
     // `hooksConfig.disabled` lists are joined, and its `BeforeTool` hooks run
@@ -212,6 +270,13 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         args: &[],
         writes: &[crate::RunWrite::ConfigDir],
     },
+    // `sanitizeEnvironment` (`packages/core/src/services/environmentSanitization.ts`),
+    // which builds every hook's environment (`hooks/hookRunner.ts`), keeps a
+    // name that starts `GEMINI_CLI_` before any other check, and removes every
+    // name outside a short list when `GITHUB_SHA` is set, or a name holding
+    // `TOKEN` when redaction is on: the relay's plain names do not reach the
+    // hook there (ADR-147).
+    relay_env_prefix: Some("GEMINI_CLI_"),
     run_env: &[
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
@@ -221,6 +286,22 @@ pub(crate) static SPEC: HostSpec = HostSpec {
     weekly: weekly::WEEKLY,
     hook_off: hook_off::HOOK_OFF,
     plugin: crate::contract::Plugin::Package(&plugin::SPEC),
+    // The project's own files that hold hooks laid out as the hook file
+    // (ADR-109).
+    ledger: crate::Ledger {
+        project_hook_files: &["settings.json"],
+        // Gemini CLI "loads extensions from `<home>/.gemini/extensions`", each
+        // with its `gemini-extension.json` (MCP servers it starts) and
+        // `hooks/hooks.json`. OpenMoat's own extension is `openmoat`
+        // (ADR-138).
+        code_dirs: &[crate::CodeDir::new(
+            &["extensions"],
+            "extension (hooks and MCP servers it starts)",
+            "https://geminicli.com/docs/extensions/reference/",
+        )
+        .except(&["openmoat"])],
+        ..crate::Ledger::BASE
+    },
     ..HostSpec::BASE
 };
 

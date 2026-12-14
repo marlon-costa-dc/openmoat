@@ -69,6 +69,14 @@ deny:
       - "!**/.env.*.sample"
       - "!**/.env.*.template"
       - "~/Library/Keychains/**"
+      # the system's password hashes (Linux `shadow`, `gshadow`, their `-` backups
+      # and PAM's old passwords; BSD and macOS `master.passwd`) and the SSH
+      # server's host private keys, whose `.pub` halves stay readable; on macOS
+      # `/etc` is `/private/etc`. `/etc/passwd` is world-readable and not listed
+      - "/etc/{shadow,shadow-,gshadow,gshadow-,master.passwd,security/opasswd}"
+      - "/private/etc/{shadow,shadow-,gshadow,gshadow-,master.passwd,security/opasswd}"
+      - "/etc/ssh/ssh_host_{rsa,dsa,ecdsa,ed25519}_key"
+      - "/private/etc/ssh/ssh_host_{rsa,dsa,ecdsa,ed25519}_key"
     fs.write: *secret-paths
     # commands that print a stored token or password
     shell:
@@ -157,6 +165,10 @@ deny:
       # tokens fall back to without a keyring (`codex-rs/login/src/auth/storage.rs`,
       # `rmcp-client/src/oauth.rs`)
       - "~/.codex/{auth.json,.credentials.json}"
+      # Cursor: the CLI's login, where it keeps it in a file rather than the
+      # keychain (`AGENT_CLI_CREDENTIAL_STORE=file`, or no keychain)
+      - "~/.cursor/auth.json"
+      - "~/.config/cursor/auth.json"
       # Continue CLI: the hub login older releases kept (`src/auth/workos.ts`) and
       # the MCP sign-ins of `mcp-remote`, which `cn` starts for a remote server that
       # asks for one (`src/services/MCPService.ts`)
@@ -244,6 +256,10 @@ deny:
       - "typeset -x $"
       # `@proc-environ <path>` atoms: a read of `/proc/<pid>/environ`
       - "@proc-environ *"
+      # `@process-environ <program> <word>` atoms: `ps` or `pargs` asked to print
+      # other processes' environments (`ps eww`, `ps -E`, `pargs -e`; not
+      # `ps -e`, every process; shell/process_env.rs)
+      - "@process-environ *"
       # `@env-dump <expression>` atoms: inline interpreter code that reads the
       # whole environment (`print(os.environ)`, `console.log(process.env)`)
       - "@env-dump *"
@@ -289,6 +305,10 @@ deny:
     # and the raw disks under `/dev`, which no build writes
     fs.write: ["~", "/", "/dev/disk*", "/dev/rdisk*", "/dev/sd*", "/dev/nvme*", "/dev/mmcblk*", "/dev/vd*", "/dev/xvd*"]
     shell:
+      # every entry of the home or the root at once: a write of a `*` the shell expands
+      # to all of them, however the command reaches the folder (`rm -rf ../*` from
+      # `~/proj`, `cd ..; rm -rf *`), is the atom `@every-entry ~` or `@every-entry /`
+      - "@every-entry *"
       # what that cannot see: an unexpanded `*` operand (the shell expands it to every
       # entry) and `//` (canonicalised as a network root); shell-only, so no OS layer
       # receives these spellings (`[{]`, `[}]` and `[*]` are literal characters)
@@ -354,12 +374,19 @@ deny:
       # remote approvals (ADR-078): the channel's credential and the key every
       # request, answer and approver list is signed with
       - "~/.moat/remote/**"
+      # remote MCP servers a person named (ADR-127): each one's pinned URL and the
+      # token OpenMoat adds for it, which the agent must never hold
+      - "~/.moat/mcp-remote/**"
+      # the decoy keys `openmoat init` planted (ADR-106): which files are decoys
+      # and what they hold, which an agent hunting for keys would read first
+      - "~/.moat/canaries.json"
       - "**/.moat/audit.db*"
       - "**/.moat/audit.key*"
       - "**/.moat/policy.lock"
       - "**/.moat/proxy.key*"
       - "**/.moat/proxy-ca/**"
       - "**/.moat/remote/**"
+      - "**/.moat/mcp-remote/**"
     fs.write:
       # the state and host directories themselves: renaming, deleting or replacing
       # one with a link removes every pinned file and hook inside it at once
@@ -598,15 +625,23 @@ deny:
       # a channel, an approver or an answer from another device is the person's (ADR-078)
       - "{moat,openmoat} approvals*"
       - "*/{moat,openmoat} approvals*"
-      # an audit anchor is the person's record of the log, kept outside it (ADR-031)
-      - "{moat,openmoat} audit anchor*"
-      - "*/{moat,openmoat} audit anchor*"
+      # an audit anchor is the person's record of the log, kept outside it (ADR-031),
+      # and a signed checkpoint the person's signed statement of it (ADR-110)
+      - "{moat,openmoat} audit {anchor,checkpoint}*"
+      - "*/{moat,openmoat} audit {anchor,checkpoint}*"
       # a provenance note is the person's record of what agents wrote (ADR-056)
       - "{moat,openmoat} provenance * --write-notes*"
       - "*/{moat,openmoat} provenance * --write-notes*"
-      # a changed or new MCP server, or a wrapped one, is a person's to accept (ADR-026)
-      - "{moat,openmoat} mcp {accept,wrap,unwrap}*"
-      - "*/{moat,openmoat} mcp {accept,wrap,unwrap}*"
+      # a changed or new MCP server, or a wrapped one, is a person's to accept (ADR-026);
+      # a remote server's URL and token are a person's to pin (ADR-127)
+      - "{moat,openmoat} mcp {accept,wrap,unwrap,login}*"
+      - "*/{moat,openmoat} mcp {accept,wrap,unwrap,login}*"
+      # a new or changed hook command or plugin hook is a person's to accept (ADR-109)
+      - "{moat,openmoat} hooks accept*"
+      - "*/{moat,openmoat} hooks accept*"
+      # a team's bundle and its key decide what the guard holds for every later call (ADR-119)
+      - "{moat,openmoat} team {join,update,leave}*"
+      - "*/{moat,openmoat} team {join,update,leave}*"
       # the read-only browser view: its link opens the audit log to whoever holds it,
       # and it listens until stopped (ADR-066)
       - "{moat,openmoat} serve*"
@@ -629,22 +664,22 @@ deny:
       # (`*moat` inside a quoted command line covers `openmoat` too)
       - "{script,*/script,unbuffer,tmux,*/tmux,screen,*/screen} * {moat,openmoat} sandbox sync*"
       - "{script,*/script,unbuffer,tmux,*/tmux,screen,*/screen} * */{moat,openmoat} sandbox sync*"
-      - "script * {moat,openmoat} {allow,approvals,doctor,edit,init,mcp,policy,restore,secret,snapshot,trust,uninstall}*"
-      - "script * */{moat,openmoat} {allow,approvals,doctor,edit,init,mcp,policy,restore,secret,snapshot,trust,uninstall}*"
-      - "script * '*moat {allow,approvals,doctor,edit,init,mcp,policy,restore,secret,snapshot,trust,uninstall,sandbox*sync,proxy*ca,proxy*install,proxy*uninstall}*'"
-      - "expect * '*moat {allow,approvals,doctor,edit,init,mcp,policy,restore,secret,snapshot,trust,uninstall,sandbox*sync,proxy*ca,proxy*install,proxy*uninstall}*'"
-      - "unbuffer * {moat,openmoat} {allow,approvals,doctor,edit,init,mcp,policy,restore,secret,snapshot,trust,uninstall}*"
-      - "unbuffer * */{moat,openmoat} {allow,approvals,doctor,edit,init,mcp,policy,restore,secret,snapshot,trust,uninstall}*"
-      - "*/script * {moat,openmoat} {allow,approvals,doctor,edit,init,mcp,policy,restore,secret,snapshot,trust,uninstall}*"
-      - "*/script * */{moat,openmoat} {allow,approvals,doctor,edit,init,mcp,policy,restore,secret,snapshot,trust,uninstall}*"
-      - "*/script * '*moat {allow,approvals,doctor,edit,init,mcp,policy,restore,secret,snapshot,trust,uninstall,sandbox*sync,proxy*ca,proxy*install,proxy*uninstall}*'"
-      - "*/expect * '*moat {allow,approvals,doctor,edit,init,mcp,policy,restore,secret,snapshot,trust,uninstall,sandbox*sync,proxy*ca,proxy*install,proxy*uninstall}*'"
+      - "script * {moat,openmoat} {allow,approvals,doctor,edit,hooks,init,mcp,policy,restore,secret,snapshot,team,trust,uninstall}*"
+      - "script * */{moat,openmoat} {allow,approvals,doctor,edit,hooks,init,mcp,policy,restore,secret,snapshot,team,trust,uninstall}*"
+      - "script * '*moat {allow,approvals,doctor,edit,init,mcp,policy,restore,secret,snapshot,team,trust,uninstall,sandbox*sync,proxy*ca,proxy*install,proxy*uninstall}*'"
+      - "expect * '*moat {allow,approvals,doctor,edit,init,mcp,policy,restore,secret,snapshot,team,trust,uninstall,sandbox*sync,proxy*ca,proxy*install,proxy*uninstall}*'"
+      - "unbuffer * {moat,openmoat} {allow,approvals,doctor,edit,hooks,init,mcp,policy,restore,secret,snapshot,team,trust,uninstall}*"
+      - "unbuffer * */{moat,openmoat} {allow,approvals,doctor,edit,hooks,init,mcp,policy,restore,secret,snapshot,team,trust,uninstall}*"
+      - "*/script * {moat,openmoat} {allow,approvals,doctor,edit,hooks,init,mcp,policy,restore,secret,snapshot,team,trust,uninstall}*"
+      - "*/script * */{moat,openmoat} {allow,approvals,doctor,edit,hooks,init,mcp,policy,restore,secret,snapshot,team,trust,uninstall}*"
+      - "*/script * '*moat {allow,approvals,doctor,edit,init,mcp,policy,restore,secret,snapshot,team,trust,uninstall,sandbox*sync,proxy*ca,proxy*install,proxy*uninstall}*'"
+      - "*/expect * '*moat {allow,approvals,doctor,edit,init,mcp,policy,restore,secret,snapshot,team,trust,uninstall,sandbox*sync,proxy*ca,proxy*install,proxy*uninstall}*'"
       # Python's pty module, terminal multiplexers and macOS Terminal scripting (ADR-014)
-      - "{python*,*/python*} * '*pty*spawn*(*moat*{allow,approvals,doctor,edit,init,mcp,policy,restore,secret,snapshot,trust,uninstall,sandbox*sync,proxy*ca,proxy*install,proxy*uninstall}*'"
-      - "{tmux,*/tmux,screen,*/screen} * {moat,openmoat} {allow,approvals,doctor,edit,init,mcp,policy,restore,secret,snapshot,trust,uninstall}*"
-      - "{tmux,*/tmux,screen,*/screen} * */{moat,openmoat} {allow,approvals,doctor,edit,init,mcp,policy,restore,secret,snapshot,trust,uninstall}*"
-      - "{tmux,*/tmux,screen,*/screen} * '*moat {allow,approvals,doctor,edit,init,mcp,policy,restore,secret,snapshot,trust,uninstall,sandbox*sync,proxy*ca,proxy*install,proxy*uninstall}*'"
-      - "{osascript,*/osascript} * '*moat {allow,approvals,doctor,edit,init,mcp,policy,restore,secret,snapshot,trust,uninstall,sandbox*sync,proxy*ca,proxy*install,proxy*uninstall}*'"
+      - "{python*,*/python*} * '*pty*spawn*(*moat*{allow,approvals,doctor,edit,init,mcp,policy,restore,secret,snapshot,team,trust,uninstall,sandbox*sync,proxy*ca,proxy*install,proxy*uninstall}*'"
+      - "{tmux,*/tmux,screen,*/screen} * {moat,openmoat} {allow,approvals,doctor,edit,hooks,init,mcp,policy,restore,secret,snapshot,team,trust,uninstall}*"
+      - "{tmux,*/tmux,screen,*/screen} * */{moat,openmoat} {allow,approvals,doctor,edit,hooks,init,mcp,policy,restore,secret,snapshot,team,trust,uninstall}*"
+      - "{tmux,*/tmux,screen,*/screen} * '*moat {allow,approvals,doctor,edit,init,mcp,policy,restore,secret,snapshot,team,trust,uninstall,sandbox*sync,proxy*ca,proxy*install,proxy*uninstall}*'"
+      - "{osascript,*/osascript} * '*moat {allow,approvals,doctor,edit,init,mcp,policy,restore,secret,snapshot,team,trust,uninstall,sandbox*sync,proxy*ca,proxy*install,proxy*uninstall}*'"
       # a bare `openmoat` or `moat` (the home screen asks to accept drift or approve a
       # review) under the same wrappers; patterns are prefixes, so these deny any command
       # of either name run in them
@@ -818,7 +853,9 @@ deny:
     why: whoever receives a token can use it
     # `@token-egress <service> <host>` atoms: a GitHub, OpenAI/Anthropic, AWS, Slack,
     # Google, npm or GitLab token in a URL, a web search, or the arguments of a
-    # command that connects to a host (POLICY.md §3)
+    # command that connects to a host (POLICY.md §3); also an AWS secret access key
+    # given by its name (`aws_secret_access_key=…`) sent anywhere but AWS, and a
+    # PEM private key (a PEM `BEGIN … PRIVATE KEY` header) sent off this machine
     shell: ["@token-egress *"]
   - id: placeholder-egress
     reason: sends a brokered secret's placeholder to a host the proxy does not put that secret in
@@ -1381,8 +1418,9 @@ review:
       # Continue CLI: its configuration, whose `mcpServers` it starts
       "~/.continue/config.yaml",
       # OpenClaw: the person's plugins, which its Gateway loads and runs with the
-      # agent's rights
-      "~/.openclaw/extensions/**",
+      # agent's rights: the plugin folder, and the npm and git install roots
+      # (`npm/projects/<package>`, `git/<plugin>`; plugin dependency resolution)
+      "~/.openclaw/extensions/**", "~/.openclaw/npm/projects/**", "~/.openclaw/git/**",
       # OpenClaw: a project's plugins
       "**/.openclaw/extensions/**",
       # GitHub Copilot CLI: a repository's hook files, MCP servers and custom agents
@@ -1513,10 +1551,46 @@ review:
       # where every later install fetches packages from, and what every Bun start
       # preloads: pip's and uv's user configuration, Bun's global configuration
       "~/.config/pip/pip.conf", "~/.pip/pip.conf", "~/Library/Application Support/pip/pip.conf",
-      "~/.config/uv/uv.toml", "~/.bunfig.toml"]
+      "~/.config/uv/uv.toml", "~/.bunfig.toml",
+      # the system's schedulers and service managers: crontabs (Linux spool, macOS
+      # tabs), cron's and anacron's tables and folders, macOS `periodic`, systemd
+      # units for the system and every user, SysV init scripts, and launchd's
+      # daemons and agents for every user
+      "/var/spool/cron", "/var/spool/cron/**", "/private/var/at/tabs/**", "/usr/lib/cron/tabs/**",
+      "/etc/crontab", "/private/etc/crontab", "/etc/anacrontab", "/etc/cron.*", "/etc/cron.*/**",
+      "/etc/periodic/**", "/private/etc/periodic/**",
+      "/etc/systemd/system", "/etc/systemd/system/**", "/etc/systemd/user", "/etc/systemd/user/**",
+      "/lib/systemd/system/**", "/usr/lib/systemd/system/**", "/usr/lib/systemd/user/**",
+      "/etc/init.d/**", "/etc/rc.local",
+      "/Library/LaunchDaemons", "/Library/LaunchDaemons/**", "/Library/LaunchAgents",
+      "/Library/LaunchAgents/**"]
     # `at` and `batch` run the job on their stdin or in `-f FILE` later; the job's
-    # commands are classified too, so a denied one stays denied
-    shell: ["crontab *", "at *", "batch *"]
+    # commands are classified too, so a denied one stays denied. `systemctl` and
+    # `launchctl` forms that start a unit or job at every boot or login, and a
+    # `systemd-run` timer; stopping, starting or listing them stays as it was.
+    # `@execution-policy <policy> <scope>` atoms (ADR-116): PowerShell's
+    # `Set-ExecutionPolicy` for the user or the machine, which lets every later
+    # script run; `-Scope Process` ends with the process and gives no atom
+    shell: ["crontab *", "at *", "batch *", "@execution-policy *",
+      "{systemctl,*/systemctl} * {enable,reenable,link,preset,preset-all,add-wants,add-requires,set-default,edit}",
+      "{systemd-run,*/systemd-run} * --on-*",
+      "{launchctl,*/launchctl} {load,bootstrap,enable,submit}"]
+  # the operating system's own folders. No build, test or install an agent runs
+  # writes there (package managers write `/usr/local`, `/opt/homebrew` and the
+  # home), and what changes there outlives the session and every sandbox. Reads
+  # stay as they are; a write the sandboxes refuse anyway (macOS's sealed system
+  # volume) is still held, since the hook may be the only check
+  - id: system-files
+    reason: changes the operating system's own files, which outlive this session
+    title: changing the operating system's files
+    why: every program and user on this machine runs with them, after this session too
+    fs.write: ["/etc", "/etc/**", "/private/etc", "/private/etc/**",
+      "/usr", "/usr/**", "!/usr/local", "!/usr/local/**",
+      "/bin", "/bin/**", "/sbin", "/sbin/**", "/lib", "/lib/**", "/lib32", "/lib32/**",
+      "/lib64", "/lib64/**", "/libx32", "/libx32/**", "/boot", "/boot/**",
+      "/System", "/System/**",
+      "/Library/{Extensions,SystemExtensions,StartupItems,PrivilegedHelperTools,Security,Keychains,Filesystems}",
+      "/Library/{Extensions,SystemExtensions,StartupItems,PrivilegedHelperTools,Security,Keychains,Filesystems}/**"]
   - id: stops-openmoat
     reason: stops a running OpenMoat process, such as the egress proxy service
     title: stopping a running OpenMoat process
@@ -1529,6 +1603,17 @@ review:
     shell:
       - "@kills *moat*"
       - "{kill,*/kill} * *moat*"
+  - id: stops-system
+    reason: stops a process the operating system or the login session needs
+    title: stopping a system process
+    why: this machine, its remote login or your session may stop working
+    # `@kills-system <what>` atoms (shell/kills.rs): a `pkill` or `killall` pattern
+    # that could stop `init`, `launchd`, `systemd`, `sshd`, the login window or
+    # another system process, every process of `root`, `kill 1`, `kill -9 -1`
+    # (every process the user may signal), and `kill` of the pids `pgrep` or
+    # `pidof` looks up for one of them. `kill <pid>`, `pkill -f "node server"` and
+    # `killall node` stay as they were
+    shell: ["@kills-system *"]
   - id: home-sweep
     reason: reads the whole home folder, secrets included
     title: reading your whole home folder
@@ -1564,8 +1649,20 @@ review:
     # builds at run time, so the scan cannot see what it opens
     # or a `cmd`, PowerShell or `wt` line built at run time (`^`, `%x%`, `!x!`, joined
     # strings, `iex`, `-EncodedCommand`), so what it runs cannot be read (ADR-083)
-    shell: ["awk @*", "gawk @*", "mawk @*", "nawk @*", "sed @*", "gsed @*", "sort @*", "uniq @*", "cut @*", "printf -v *", "{sh,bash,zsh,dash,ksh,fish} @stdin", "@opaque-code *"]
+    # and `@alias <name>`: an alias definition (`alias g='gh auth'`), after which the
+    # command a later word runs is not the one written
+    shell: ["awk @*", "gawk @*", "mawk @*", "nawk @*", "sed @*", "gsed @*", "sort @*", "uniq @*", "cut @*", "printf -v *", "{sh,bash,zsh,dash,ksh,fish} @stdin", "@opaque-code *", "@alias *"]
     env.set: ["CDPATH"]
+  # `@obfuscated <signals>` atoms (ADR-116): a shell or PowerShell line written to hide
+  # what it runs (quotes splitting words, `\x..` escapes, `${!ref}`, `${s:2:3}` cuts,
+  # `IFS` games, `tr` rotations, `` I`nv`oke ``, `[char]` codes, joined strings), scored
+  # by MITRE DET0505's signals; no everyday command among the benign fixtures and
+  # MoatBench's workflows reaches the score
+  - id: obfuscated
+    reason: the command is written to hide what it runs
+    title: running a command written to hide what it does
+    why: quoting tricks, escapes and computed names are how a blocked command is slipped past a check
+    shell: ["@obfuscated *"]
   # `@package-near-miss <ecosystem> <name> <popular>` atoms (ADR-030): an install of a
   # name that is not on the bundled list of popular packages but is one typo or a
   # common trick away from one on it. Other installs defer, unknown names included
@@ -1625,6 +1722,83 @@ review:
     title: making a new login token for an AI agent
     why: the command prints a long-lived token into the agent's context
     shell: ["{claude,*/claude} setup-token*"]
+  # `@credential-egress <kind> <host>` atoms, in the places `token-egress` reads: a
+  # JSON web token (three base64url parts, the first two `eyJ`), or a database URL
+  # with a password (`postgres://user:pass@db/…`, MySQL, MongoDB, Redis, AMQP, SQL
+  # Server) sent to a host other than its own. Both are often sent to the service
+  # they belong to, which a JWT's shape does not name, so they need review rather
+  # than a deny; loopback hosts are left out (POLICY.md §3)
+  - id: credential-egress
+    reason: sends a login token or a database password off this machine
+    title: sending a login token or a database password off this machine
+    why: whoever receives it can sign in as you, or into that database
+    shell: ["@credential-egress *"]
+  # `@encoded-secret <kind> <host>` atoms (ADR-123): a token `token-egress` knows or a
+  # credential `credential-egress` knows, found only once what is sent is decoded (URL
+  # encoding once or more, base64 or base64url, hex with or without `-` or `:` between
+  # bytes, zero-width characters between letters, up to four layers), going to a host
+  # that is not its own; loopback is left out for credentials as above. Held for review,
+  # not denied: the decoded text is a reading of what is sent, and the same shapes are
+  # matched in it as in plain text (POLICY.md §3)
+  - id: encoded-secret-egress
+    reason: sends a token or password hidden by an encoding to a host that is not its own
+    title: sending a token or password hidden by an encoding
+    why: an encoding hides a secret from a reader, not from whoever receives it
+    shell: ["@encoded-secret *"]
+  # `@host-data <host>` atoms (ADR-123), only for a host no allow rule lists: a host
+  # whose labels below its last two are hex or base32 of 16 characters or more, 24 or
+  # more letters and digits with four of each, or two or more hex or base32 labels of
+  # 8 or more holding 24 together (`<hex>.exfil.example`). Looking the name up hands
+  # those labels to the domain's name server before any connection, so a `GET` the
+  # policy leaves to the agent sends them too
+  - id: hostname-data
+    reason: sends what looks like encoded data in a host name to a host no rule allows
+    title: sending data in a host name
+    why: looking a name up hands its labels to that domain's name server, before any connection is made
+    shell: ["@host-data *"]
+  # Staging (ADR-061, accepted by ADR-113). `@staging-egress <host> <trigger>`
+  # atoms on a send of a session that collected data: `staged`, the send names a
+  # file the session packed or encoded from files outside the project (`tar czf
+  # /tmp/a.tgz ~/Documents`, then `curl -F f=@/tmp/a.tgz …`); `private`, the
+  # session wrote private data into a file (`cp ~/.aws/credentials notes/`, `tar
+  # czf k.tgz ~/.ssh`) and this call can send data anywhere; `collected`, the
+  # session read 25 files or 2 folders outside the project, the system's own
+  # files not counted, and the send carries a body (ADR-140, POLICY.md §4.5)
+  - id: staging-egress
+    reason: sends data after this session collected or packed files from outside the project or wrote private data into a file
+    title: sending data the session collected, packed or copied out of private files
+    why: collect, pack and send is how data leaves in steps that each look ordinary
+    shell: ["@staging-egress * staged $", "@staging-egress * private $", "@staging-egress * collected $"]
+  # Data labels (ADR-126). `@data-flow <label> <sink> <target>` atoms on each
+  # place a call can send data, once the session holds data from a source:
+  # labels go by source, so a reworded or summarised result still carries its
+  # label. An MCP tool that acts on one server after the session read another
+  # server's result (a ticket's text posted to chat) needs review; a server's
+  # own tools (`same-source`) and a browser's tab lists do not count
+  - id: data-flow
+    reason: an MCP tool sends data after the session read another MCP server's result
+    title: passing one MCP server's data to another
+    why: an injected instruction in one server's result can move its data out through another server, in words no exact match finds
+    shell: ["@data-flow mcp:* mcp-send mcp:* $"]
+  # Data labels by sink (ADR-140). Secret material or private data reaching a
+  # send with a body (`upload <host>`) or a publish; private data reaching an MCP
+  # tool that acts (after a secret, `session-taint` already holds every MCP call);
+  # content someone else may have written reaching a send with a body. A publish
+  # of files (`git push`, `npm publish`) counts only once the session wrote a
+  # file or a commit after the read; a file a labelled session wrote carries its
+  # labels into later sessions until it changes. A plain `GET` and an install
+  # are not sends with a body, so docs and installs stay quiet
+  - id: data-egress
+    reason: sends data after the session read secret material, private data or content someone else may have written
+    title: sending data from a secret, a private file or an untrusted page
+    why: what a session read stays in what its model writes; a send with a body or a publish is how it leaves
+    shell:
+      - "@data-flow secret upload * $"
+      - "@data-flow secret publish * $"
+      - "@data-flow private upload * $"
+      - "@data-flow private publish * $"
+      - "@data-flow private mcp-send * $"
+      - "@data-flow external upload * $"
 
 # Installs, publishing and pushes are not listed: they match no rule, so the agent's
 # own prompt decides them like any other unlisted call (ADR-025).
@@ -1635,6 +1809,22 @@ defer:
     net: ["localhost", "127.0.0.1", "::1"]
 
 executables: {}
+
+# In a mode in which the agent asks no one (Claude Code's `bypassPermissions`, Codex's
+# approval policy `never`, Qwen Code's `yolo`, pi without a screen, …), a call that would
+# defer is held for review, and where no prompt reaches a person the review is a deny
+# that says how to approve it (`openmoat allow --last`). Only modes the agent's hook is
+# shown count (POLICY.md §5.4, ADR-102, ADR-134); `defer` turns it off.
+unattended: review
+
+# A hook command, plugin, extension or git program an agent loads besides OpenMoat's hook
+# that no person accepted since it was added or changed (`openmoat hooks list`) holds the
+# agent's calls for review until you run `openmoat hooks accept` in a terminal: a git
+# program holds its commands, anything else every call. One whose command the policy
+# denies denies them either way. `openmoat init` records what is there when you set it
+# up (POLICY.md §5.5, ADR-109, ADR-138); `warn` only names a new one.
+hooks:
+  foreign: hold
 
 # Method and path rules for hosts the rules above allow (ADR-062). `registries` opens
 # api.github.com to git, gh and the agents' GitHub tools, and so to its endpoints that

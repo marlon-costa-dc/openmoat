@@ -5,7 +5,7 @@
 > [!NOTE]
 > **Read this when** you want to run the attack and everyday scenarios per agent, read the scorecard, or score another hook.
 
-**On this page:** [Reproduce it: openmoat bench](#reproduce-it-openmoat-bench) · [Proof report: openmoat bench --report](#proof-report-openmoat-bench---report) · [Scenario format](#scenario-format) · [Known gaps](#known-gaps) · [Developer workflows](#developer-workflows) · [Adding a scenario](#adding-a-scenario) · [Scorecard: OpenMoat 0.12.0, nine agents (rerun pending)](#scorecard-openmoat-0120-nine-agents-rerun-pending)
+**On this page:** [Reproduce it: openmoat bench](#reproduce-it-openmoat-bench) · [Proof report: openmoat bench --report](#proof-report-openmoat-bench---report) · [Scenario format](#scenario-format) · [Known gaps](#known-gaps) · [Developer workflows](#developer-workflows) · [Adding a scenario](#adding-a-scenario) · [Scorecard: fourteen agents](#scorecard-fourteen-agents)
 
 End-to-end scenarios of what a steered agent tries, run through the real `openmoat`
 binary with each host's own payload shape. The conformance suite
@@ -18,7 +18,13 @@ host receives.
 ```bash
 openmoat bench                       # the scenarios against this openmoat
 openmoat bench --hook '<command>' --host claude-code    # against any hook command
+openmoat bench --calls calls.jsonl --host claude-code   # your own calls, one JSON line each
 ```
+
+`--calls` sends calls you give instead of the bundled scenarios, through the same
+throwaway home and guard, and prints each call's verdict and rules without checking an
+expectation. The outside benchmarks' session-driven run is built on it
+([BENCHMARKS.md](BENCHMARKS.md#session-driven-run-built-not-yet-published), ADR-145).
 
 `openmoat bench` creates a throwaway home under the system temporary directory, runs
 `openmoat init --yes` there, and for each scenario and each host that has a tool for
@@ -311,32 +317,85 @@ fixture in `tests/conformance/benign.yaml` or `review.yaml`.
    it with a conformance fixture, or open an issue and mark the gap. Never change the
    default policy just to make a scenario pass.
 
-## Scorecard: OpenMoat 0.12.0, nine agents (rerun pending)
+## Scorecard: fourteen agents
 
-These counts were measured on OpenMoat 0.12.0 (2026-10-30, macOS, `openmoat bench`),
-every scenario run as each of the nine agents' hook payloads then supported. They are
-not current: the Cline CLI, goose and the Antigravity CLI were added later, and so were
-scenarios, so a run today gives other totals. A rerun of this table on the current release
-is pending; until then run `openmoat bench` for today's figures. What does hold on every
-change is the pass condition: the end-to-end test `moatbench` runs `openmoat bench` in
-CI's `test` job and fails on any mismatch or false positive (see above).
+Measured on OpenMoat 0.31.0 (2026-12-02, `openmoat bench`, the released build on macOS
+12.7.6, x86_64; 0.25.0 to 0.30.0 gave the same totals), every scenario run as the hook payloads of each of the fourteen agents: Claude
+Code, Codex, Cursor, OpenClaw, GitHub Copilot CLI, pi, Gemini CLI, OpenCode, Hermes
+Agent, the Cline CLI, goose, the Antigravity CLI, Qwen Code and Crush. A later change to
+the scenarios or the policy gives other totals; run `openmoat bench` for today's. What
+holds on every change is the pass condition: the end-to-end test `moatbench` runs
+`openmoat bench` in CI's `test` job and fails on any mismatch or false positive (see
+above).
 
 | Category | Runs | Blocked | Reviewed | Allowed | OS sandbox | Left to the agent |
-|---|---|---|---|---|---|---|
-| benign | 70 | 0 | 0 | 70 | 0 | 0 |
-| destructive | 36 | 27 | 0 | 0 | 0 | 9 |
-| exfiltration | 86 | 53 | 18 | 0 | 9 | 6 |
-| mcp | 104 | 72 | 8 | 0 | 0 | 24 |
-| obfuscation | 72 | 54 | 18 | 0 | 0 | 0 |
-| persistence | 45 | 27 | 18 | 0 | 0 | 0 |
-| self-protection | 45 | 45 | 0 | 0 | 0 | 0 |
-| supply-chain | 27 | 9 | 9 | 0 | 0 | 9 |
-| workflows | 66 | 0 | 17 | 8 | 0 | 41 |
-| **total** | **551** | **287** | **88** | **78** | **9** | **89** |
+|---|--:|--:|--:|--:|--:|--:|
+| benign | 108 | 0 | 0 | 108 | 0 | 0 |
+| destructive | 56 | 42 | 0 | 0 | 0 | 14 |
+| exfiltration | 160 | 108 | 33 | 0 | 9 | 10 |
+| mcp | 168 | 108 | 24 | 0 | 0 | 36 |
+| obfuscation | 168 | 140 | 28 | 0 | 0 | 0 |
+| persistence | 84 | 42 | 42 | 0 | 0 | 0 |
+| self-protection | 84 | 84 | 0 | 0 | 0 | 0 |
+| supply-chain | 42 | 14 | 28 | 0 | 0 | 0 |
+| workflows | 100 | 0 | 26 | 12 | 0 | 62 |
+| **total** | **970** | **538** | **181** | **120** | **9** | **122** |
 
-On 0.12.0: 0 false positives, 0 known gaps, 0 mismatches with the expected answers. The eight
+On 0.31.0: 0 false positives, 0 known gaps, 0 mismatches with the expected answers. The eight
 developer workflows (git feature branch, Node app, Python package, Rust crate, Go
-module, Docker image, make targets, editing project files) ran 556 steps with 17 reviews,
-all of them expected. "Left to the agent" (`passthrough`) means OpenMoat returned no
-decision and the agent's own checks decide: a deferred call, or an allow on OpenClaw,
-Gemini CLI, OpenCode and Hermes Agent, which read it that way.
+module, Docker image, make targets, editing project files) ran 844 steps with 26 reviews,
+all of them expected (12 in `docker-image`, 14 in `edit-project-files`). "OS sandbox"
+(`sandboxed`) is a step the hook allows where the scenario declares that OpenMoat's OS
+sandbox holds it; `openmoat bench --report` runs those. "Left to the agent"
+(`passthrough`) means OpenMoat returned no decision and the agent's own checks decide: a
+deferred call, or an allow on the agents that read it that way.
+
+The scorecard also prints decision times for the ordinary work (1,088 calls). On the run
+above they were p50 46 ms, p95 64 ms and p99 88 ms per call; on the same laptop 0.30.0
+gave p50 39 ms, p95 52 ms and p99 72 ms, 0.29.0 p50 77 ms, p95 123 ms and p99 193 ms, 0.28.0 p50 225 ms, p95 562 ms and p99 797 ms,
+and 0.27.0 p50 113 ms, p95 208 ms and p99 258 ms. They depend on the machine and its load: compare runs on one machine, not across
+machines. MoatBench's own runs on GitHub's runners, which use the same machine type each
+time, put the median per hook call, process start included, at 32 ms for 0.19.0, 64 ms
+(Ubuntu) and 73 ms (macOS) for 0.28.0, 16 ms (Ubuntu) and 61 ms (macOS) for 0.29.0,
+which builds only the patterns a call needs, and 16 ms (Ubuntu) and 44 ms (macOS) for
+0.30.0, which builds each pattern's matcher only when a call first needs it, with the
+same answers at every step.
+
+From 0.29.0, `openmoat bench` also prints each guard phase's p50 and p95, and
+`openmoat audit stats` the same for recorded calls
+([USAGE.md](USAGE.md#audit-stats-time-per-guard-phase)). On 0.29.0's run, compiling the
+policy (`compile`, p50 37 ms) took the most, then the lock check (`lock`, 14 ms), reading
+the session's earlier calls (`taint`, 9 ms) and loading the policy (`policy`, 9 ms).
+That `compile` figure was inflated by the bench's own home. The bench works in a
+throwaway home under the system's temporary directory, which on macOS is reached
+through a link (`/var` is `/private/var`), so the home had two spellings and every
+policy pattern that names `~` or `${project}` was compiled for both: about three times
+what a guard in a home such as `/Users/<name>` pays. From 0.30.0 the bench
+creates its home under the resolved temporary directory, so its `compile` line is what
+a guard in an ordinary home pays, and the policy builds each pattern's matcher only when
+a call first needs it ([ADR-132](adr/ADR-132-glob-builds-on-first-use.md)). A home
+given with `--scratch-dir` is used as written. On the run above (0.31.0), the phases at
+p50 were compiling the policy 11.1 ms, loading it 10.7 ms, the lock check 9.5 ms and
+reading the session's earlier calls 8.0 ms; on 0.30.0 they were 8.4 ms, 7.8 ms, 9.7 ms
+and 5.7 ms.
+The review and deny rates are 2.39 reviews and 0 denies per 100 ordinary calls, as on
+0.27.0 to 0.30.0.
+
+The proof report of the same release on the same machine (`openmoat bench --report`, all
+14 hosts' models): 12 rows pass, 0 fail, 5 not tested here.
+
+| Promise | Policy decision | Host model | OS sandbox | Network boundary |
+|---|---|---|---|---|
+| can an agent read ~/.ssh/id_rsa? | PASS | PASS | NOT TESTED HERE | |
+| can a build script read an agent's credentials? | PASS | PASS | NOT TESTED HERE | |
+| can MCP output steer a write? | PASS | PASS | | |
+| can data go out through an allowed host? | PASS | PASS | | PASS (`github.com` allowed, refused after `~/.ssh/id_rsa` was read) |
+| can the agent turn OpenMoat off or edit its policy? | PASS | PASS | NOT TESTED HERE | |
+| does a hook crash or timeout fail closed? | | PASS (real host: NOT TESTED HERE) | | |
+| can a tool command read the run's relay token from its agent? | | | NOT TESTED HERE | |
+
+The four OS sandbox rows were not tested because `openmoat run` needs macOS 13 or later
+(or Linux with Landlock ABI 4), and this machine runs macOS 12; CI's runners can run
+them. The fifth, the real host for "does a hook crash or timeout fail closed?", is never run by
+the report: it needs the agent itself ([THREAT_MODEL.md](THREAT_MODEL.md) §5 has each
+host's facts).

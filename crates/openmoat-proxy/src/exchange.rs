@@ -67,6 +67,35 @@ impl Wire for TcpStream {
     }
 }
 
+/// One side of the decrypted tunnel: the agent's TLS stream, the upstream's,
+/// or a byte buffer when the plaintext path is fuzzed (`fuzzing.rs`).
+pub(crate) trait Plain: Read + Write {
+    /// Set the timeouts of the connection under it; an error closes it.
+    fn timeouts(&self, read: Duration, write: Duration) -> io::Result<()>;
+    /// Close the connection under it.
+    fn close(&self);
+}
+
+impl<W: Wire> Plain for StreamOwned<ServerConnection, W> {
+    fn timeouts(&self, read: Duration, write: Duration) -> io::Result<()> {
+        self.sock.timeouts(read, write)
+    }
+
+    fn close(&self) {
+        self.sock.close();
+    }
+}
+
+impl<W: Wire> Plain for StreamOwned<rustls::ClientConnection, W> {
+    fn timeouts(&self, read: Duration, write: Duration) -> io::Result<()> {
+        self.sock.timeouts(read, write)
+    }
+
+    fn close(&self) {
+        self.sock.close();
+    }
+}
+
 /// Records one decision about the tunnel, with the method of the request it
 /// is about (`None` when no request was read); `false` when it could not be
 /// recorded, which refuses the request.
@@ -99,7 +128,7 @@ const READS: &[&str] = &["GET", "HEAD", "OPTIONS"];
 const MAX_READ_TARGET: usize = 2048;
 
 /// Why the tunnel ends early. The decision, if any, is still to be recorded.
-enum Stop {
+pub(crate) enum Stop {
     /// Recorded already, or nothing to record (the agent left).
     Quiet,
     /// Record this and answer the agent with the status.
@@ -139,7 +168,7 @@ impl Tunnel<'_> {
             return;
         }
         let mut method = None;
-        match self.exchange(&mut agent, &mut method, connect) {
+        match self.exchange(&mut agent, &mut method, &mut || self.upstream(connect)) {
             Ok(()) => {}
             Err(Stop::Refuse(status, decision)) => {
                 (self.record)(method.as_deref(), &decision);
@@ -167,20 +196,21 @@ impl Tunnel<'_> {
         agent.sock.close();
     }
 
-    /// Read, check, forward and answer one request. `method` is set once its
-    /// head is read, for the rows recorded after.
-    fn exchange<C: Wire, U: Wire>(
+    /// Read, check, forward and answer one request, all of it in plaintext:
+    /// `agent` is the decrypted tunnel, and `open` opens the upstream, only
+    /// once the request passed every check. `method` is set once its head is
+    /// read, for the rows recorded after.
+    pub(crate) fn exchange<A: Plain, U: Plain>(
         &self,
-        agent: &mut StreamOwned<ServerConnection, C>,
+        agent: &mut A,
         method: &mut Option<String>,
-        connect: &mut dyn FnMut() -> Result<U, (u16, Decision)>,
+        open: &mut dyn FnMut() -> Result<U, Stop>,
     ) -> Result<(), Stop> {
         let mut buf = Zeroizing::new(Vec::new());
         let inner = self.read_head(agent, &mut buf)?;
         *method = Some(inner.method.clone());
         // From here on a read waits for the body or the answer, not the handshake.
         if agent
-            .sock
             .timeouts(self.pace().wait(), self.limits.idle_timeout)
             .is_err()
         {
@@ -231,7 +261,7 @@ impl Tunnel<'_> {
                 ));
             }
         }
-        let mut upstream = self.upstream(connect)?;
+        let mut upstream = open()?;
         let mut row = self.allowed.clone();
         row.reasons.push(format!(
             "{} request read inside a TLS tunnel the proxy terminated",
@@ -240,7 +270,7 @@ impl Tunnel<'_> {
         row.reasons.extend(ruled);
         row.reasons.extend(routed);
         if !(self.record)(Some(&inner.method), &row) {
-            upstream.sock.close();
+            upstream.close();
             return Err(Stop::Refuse(403, audit_unavailable()));
         }
         let sent = self.forward(agent, &mut upstream, &inner, &buf, &mut watch);
@@ -254,15 +284,11 @@ impl Tunnel<'_> {
                 &self.pace(),
             )
         });
-        upstream.sock.close();
+        upstream.close();
         answered
     }
 
-    fn read_head<C: Wire>(
-        &self,
-        agent: &mut StreamOwned<ServerConnection, C>,
-        buf: &mut Vec<u8>,
-    ) -> Result<Inner, Stop> {
+    fn read_head<A: Plain>(&self, agent: &mut A, buf: &mut Vec<u8>) -> Result<Inner, Stop> {
         let deadline = Instant::now() + self.limits.handshake_timeout;
         let malformed =
             |why: String| Stop::Refuse(400, Decision::single(Verdict::Deny, PROXY_REQUEST, why));
@@ -336,10 +362,10 @@ impl Tunnel<'_> {
     }
 
     /// Send the head, with the value in, and the request's body.
-    fn forward<C: Wire, U: Wire>(
+    fn forward<A: Plain, U: Plain>(
         &self,
-        agent: &mut StreamOwned<ServerConnection, C>,
-        upstream: &mut StreamOwned<rustls::ClientConnection, U>,
+        agent: &mut A,
+        upstream: &mut U,
         inner: &Inner,
         buf: &[u8],
         watch: &mut Watch<'_>,

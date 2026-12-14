@@ -19,7 +19,16 @@
 
 pub mod backend;
 // Its tests walk real Unix paths, so they run on macOS too, not on Windows.
-#[cfg(any(target_os = "linux", all(test, unix)))]
+// macOS builds it for the VM boundary's covers inside the shares (ADR-146).
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
+#[cfg_attr(
+    all(target_os = "macos", not(test)),
+    expect(
+        dead_code,
+        reason = "macOS uses the mount list only; the bubblewrap arguments, masks and the \
+                  shared placeholders' lock are Linux's"
+    )
+)]
 pub mod bwrap;
 // The host sandbox backends, one per format a host's spec names: with
 // `backend_of` below, the one place that lists them.
@@ -36,15 +45,22 @@ pub mod install;
 pub mod kerberos;
 pub mod landlock;
 mod links;
+pub mod linux_needs;
 pub mod own_login;
 mod patterns;
+#[cfg(test)]
+mod tests;
 pub(crate) use patterns::RUNS_LATER;
 mod plan;
 pub use plan::Plan;
+pub mod run_reads;
 pub mod seatbelt;
 #[cfg(any(target_os = "linux", test))]
 pub mod seccomp;
 pub mod shared_temp;
+/// The Windows tier's write-restricted token plan (ADR-115).
+#[cfg(any(windows, test))]
+pub mod write_token;
 
 /// The backend that writes `format`: the one list of host sandbox backends,
 /// with their module declarations above. The match is exhaustive, so a format
@@ -133,14 +149,25 @@ pub struct Grants {
     pub terminals: Vec<String>,
     /// The directory of the run's CA files (ADR-043), resolved, inside the
     /// temp directory, which commands may read already. Under `--isolate`,
-    /// whose temp directory starts empty, it is bound in read-only.
+    /// whose temp directory starts empty, it is bound in read-only (shared
+    /// read-only into macOS's guest, ADR-146).
     #[cfg_attr(
-        not(target_os = "linux"),
-        expect(dead_code, reason = "only the Linux `--isolate` tier binds it in")
+        not(any(target_os = "linux", target_os = "macos")),
+        expect(dead_code, reason = "only the `--isolate` tiers bind it in")
     )]
     pub trust: Option<String>,
     /// The tool-shell wrapper of this run (ADR-075), read-only for commands.
     pub tool_shell: Option<ToolShellGrant>,
+    /// The directory of the run's credential helper files (ADR-118),
+    /// resolved. Like [`Grants::trust`], bound in read-only under `--isolate`.
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        expect(dead_code, reason = "only the `--isolate` tiers bind it in")
+    )]
+    pub helpers: Option<String>,
+    /// `moat run --listen`: the one TCP port commands may bind and accept
+    /// connections on, on loopback only (ADR-108 §7).
+    pub listen: Option<u16>,
 }
 
 /// The paths the tool-shell wrapper needs (`commands/run/tool_shell.rs`).
@@ -185,6 +212,33 @@ pub fn seatbelt_profile(
     Ok(seatbelt::generate(&ir, &grants))
 }
 
+/// What the write-restricted token of `openmoat run` on Windows may write
+/// (ADR-115); `exists` says whether a place is there now.
+#[cfg(windows)]
+pub fn write_token_plan(
+    policy: &Policy,
+    ctx: &EvalContext,
+    grants: Grants,
+    exists: &dyn Fn(&str) -> bool,
+) -> anyhow::Result<write_token::Generated> {
+    let (ir, grants) = lower_for_session(policy, ctx, grants)?;
+    write_token::generate(&ir, &grants, exists)
+}
+
+/// What a run as the agent account sets on Windows (ADR-129): the write
+/// plan for the account, and the read denies in `profile` and the roots.
+#[cfg(windows)]
+pub fn account_plan(
+    policy: &Policy,
+    ctx: &EvalContext,
+    grants: Grants,
+    exists: &dyn Fn(&str) -> bool,
+    profile: &str,
+) -> anyhow::Result<write_token::account::AccountPlan> {
+    let (ir, grants) = lower_for_session(policy, ctx, grants)?;
+    write_token::account::generate(&ir, &grants, exists, profile)
+}
+
 /// The Landlock rules `moat run` applies on Linux.
 pub fn landlock_rules(
     policy: &Policy,
@@ -221,8 +275,9 @@ pub fn landlock_entries(
 }
 
 /// The bubblewrap mounts and Landlock rules `moat run --isolate` applies on
-/// Linux, for the project's spellings in `ctx` (the resolved one first).
-#[cfg(target_os = "linux")]
+/// Linux, for the project's spellings in `ctx` (the resolved one first); on
+/// macOS the covers the VM guest applies come from the same (ADR-146).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn bwrap_mounts(
     policy: &Policy,
     ctx: &EvalContext,
@@ -342,7 +397,7 @@ pub fn kernel_self_in_writes(
 }
 
 /// The project's spellings in `ctx`, the resolved one first.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn project_spellings(ctx: &EvalContext) -> Vec<String> {
     ctx.real_project
         .iter()

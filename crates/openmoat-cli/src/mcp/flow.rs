@@ -112,7 +112,25 @@ pub fn checked(sink: &Sink<'_>, decision: Decision) -> Result<Decision> {
         return Ok(decision);
     }
     let trusted = sink.policy.mcp_flow_trusted();
-    if trusted.iter().any(|t| super::tool_of(sink.host, name, t)) {
+    // The one server the tool belongs to, among every server known here: with
+    // `github` trusted, `mcp__github__mirror__send` is a tool of a server
+    // `github__mirror` when one is pinned or wrapped, which is not trusted.
+    let mut known = super::pinned_names(sink.home, sink.host);
+    known.extend(
+        tools::all(sink.home)?
+            .into_iter()
+            .map(|(_, pins)| pins.server),
+    );
+    known.extend(trusted.iter().cloned());
+    let owner = |extra: &[String]| -> Option<String> {
+        super::owner(
+            sink.host,
+            name,
+            known.iter().chain(extra).map(String::as_str),
+        )
+        .map(str::to_owned)
+    };
+    if owner(&[]).is_some_and(|server| trusted.contains(&server)) {
         return Ok(decision);
     }
     let arguments: Value =
@@ -121,12 +139,16 @@ pub fn checked(sink: &Sink<'_>, decision: Decision) -> Result<Decision> {
     if pieces.is_empty() {
         return Ok(decision);
     }
-    let sources: Vec<String> = sink
+    let returned = sink
         .store
         .mcp_flow_sources(sink.host.id(), sink.session, &pieces)
-        .context("reading this session's MCP tool results from the audit log")?
+        .context("reading this session's MCP tool results from the audit log")?;
+    // Results of the tool's own server stay quiet; those of a server whose
+    // name only starts the tool's (`a` for a tool of `a__b`) do not.
+    let own = owner(&returned);
+    let sources: Vec<String> = returned
         .into_iter()
-        .filter(|server| !super::tool_of(sink.host, name, server) && !trusted.contains(server))
+        .filter(|server| own.as_ref() != Some(server) && !trusted.contains(server))
         .collect();
     if sources.is_empty() {
         return Ok(decision);
@@ -151,9 +173,16 @@ struct Pinned {
 /// `openmoat mcp proxy` pinned; a server whose pins do not hold the tool
 /// gives no hints. `None` for a server never wrapped.
 fn pinned_tool(home: &Home, host: Host, name: &str) -> Result<Option<Pinned>> {
+    let wrapped = tools::all(home)?;
+    // the one wrapped server the tool belongs to ([`super::owner`])
+    let Some(server) =
+        super::owner(host, name, wrapped.iter().map(|(_, p)| p.server.as_str())).map(str::to_owned)
+    else {
+        return Ok(None);
+    };
     let mut server_only = None;
-    for (_, pins) in tools::all(home)? {
-        if !super::tool_of(host, name, &pins.server) {
+    for (_, pins) in wrapped {
+        if pins.server != server {
             continue;
         }
         let tool = pins

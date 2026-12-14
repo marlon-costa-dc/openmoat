@@ -53,6 +53,54 @@ pub struct Reviews {
     /// [`HookEvent::PreToolUseNoPrompt`]. `None` for a host whose payload says
     /// it, or whose reviews always reach a person.
     pub unseen: Option<Unseen>,
+    /// What the host's documentation says of its modes in which no person is
+    /// asked, for the "When no one is asked" tables (ADR-134).
+    pub modes: Modes,
+}
+
+/// A host's modes in which a call runs, or a `review` is approved, with no
+/// person asked, as its documentation states them (ADR-134). What the hook is
+/// shown of them is in [`Reviews::prompt_free_modes`],
+/// [`Reviews::unattended_modes`], [`Reviews::edit_modes`] and
+/// [`Reviews::unseen`]; this names the rest and the sources.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Modes {
+    /// What else the payload says that tells the hook no person is asked,
+    /// besides a permission mode (pi's `hasUI`); `None` when nothing else.
+    pub payload: Option<&'static str>,
+    /// The modes, flags and settings the hook is not shown: a call OpenMoat
+    /// defers runs there with no one asked, and where the host approves
+    /// reviews itself, so does a `review`. Empty when there is none.
+    pub not_shown: &'static str,
+    /// The host's documentation or source the facts come from.
+    pub sources: &'static [&'static str],
+    /// A setting of the hook file that makes the host refuse such a mode,
+    /// which `openmoat doctor` recommends while it is not set; `None` when
+    /// the host has none.
+    pub refusal: Option<Refusal>,
+}
+
+/// A setting that refuses a mode the hook is not shown ([`Modes::refusal`]).
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Refusal {
+    /// The setting as a person writes it (`security.disableYoloMode: true`).
+    pub setting: &'static str,
+    /// What it refuses, for the recommendation.
+    pub refuses: &'static str,
+    /// Whether the parsed hook file sets it.
+    pub set: fn(&serde_json::Value) -> bool,
+}
+
+impl Modes {
+    /// No mode known, no source.
+    pub const NONE: Modes = Modes {
+        payload: None,
+        not_shown: "",
+        sources: &[],
+        refusal: None,
+    };
 }
 
 /// What the hook's process can see that makes a host approve a `review` unseen
@@ -63,14 +111,17 @@ pub struct Unseen {
     /// Variables of the hook's environment that do it when set to `1`,
     /// `true`, `yes` or `on`, in any case.
     pub env: &'static [&'static str],
+    /// Variables of the hook's environment that do it when set to the value
+    /// beside them, in any case (goose's `GOOSE_MODE=auto`).
+    pub env_values: &'static [(&'static str, &'static str)],
     /// A file of the configuration directory to read for [`Self::config`] in
     /// place of the hook file (Antigravity CLI's `settings.json`, beside no
     /// hook); `None` reads the hook file. A file that is not there holds no
     /// such setting.
     pub file: Option<&'static str>,
-    /// The setting of that file, parsed, that does it; `None`
-    /// when no setting there does.
-    pub config: fn(&serde_json::Value) -> Option<&'static str>,
+    /// The setting of that file, parsed, that does it, which returns `None`
+    /// when no setting there does; `None` when no file is read at all.
+    pub config: Option<fn(&serde_json::Value) -> Option<&'static str>>,
 }
 
 impl Unseen {
@@ -80,6 +131,18 @@ impl Unseen {
         ["1", "true", "yes", "on"]
             .iter()
             .any(|t| value.trim().eq_ignore_ascii_case(t))
+    }
+
+    /// Whether the variables `get` reads hold one of [`Self::env`] or
+    /// [`Self::env_values`].
+    #[must_use]
+    pub fn env_holds(&self, get: &dyn Fn(&str) -> Option<String>) -> bool {
+        self.env
+            .iter()
+            .any(|name| get(name).is_some_and(|value| Self::truthy(&value)))
+            || self.env_values.iter().any(|(name, wanted)| {
+                get(name).is_some_and(|value| value.trim().eq_ignore_ascii_case(wanted))
+            })
     }
 }
 
@@ -99,6 +162,7 @@ impl Reviews {
         edit_modes: &[],
         edit_mode_commands: &[],
         unseen: None,
+        modes: Modes::NONE,
     };
 }
 
@@ -122,9 +186,13 @@ pub(crate) fn decided(spec: &HostSpec, event: &HookEvent, mut decision: Decision
 pub(crate) fn answer(spec: &HostSpec, event: &HookEvent, decision: &Decision) -> Decision {
     let why = match event {
         HookEvent::PreToolUse => spec.reviews.on_pre_tool_use,
-        HookEvent::PreToolUseNoPrompt => spec.reviews.on_no_prompt,
+        // A host that cannot prompt on its tool hook cannot in a mode that
+        // asks no one either (goose and GitHub Copilot CLI read from
+        // `Reviews::unseen`).
+        HookEvent::PreToolUseNoPrompt => spec.reviews.on_no_prompt.or(spec.reviews.on_pre_tool_use),
         HookEvent::ConfigChange { .. }
         | HookEvent::SessionStart { .. }
+        | HookEvent::SessionEnd { .. }
         | HookEvent::PostToolUse { .. } => None,
     };
     let mut answer = decision.clone();

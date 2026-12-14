@@ -5,31 +5,41 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use openmoat_hosts::Host;
 
+mod agent_account;
 mod approvals;
 mod audit;
+mod credential;
 mod mcp;
 mod policy;
 mod provenance;
 mod serve;
 mod snapshot;
+mod team;
 
 mod timeline;
 
+pub use agent_account::AgentAccountCommand;
 pub use approvals::{
     ApprovalsCommand, ApprovalsStatusArgs, ApproverArgs, ConnectArgs, ListenArgs, WaitArgs,
 };
 pub use audit::{
-    AnchorArgs, AuditCommand, DeliverCommand, DeliverFlushArgs, DeliverStatusArgs, DeliverTestArgs,
-    EvidenceArgs, ExportArgs, StatsArgs, TeamReportArgs, VerifyArgs,
+    AnchorArgs, AuditCommand, CheckpointArgs, DeliverCommand, DeliverFlushArgs, DeliverStatusArgs,
+    DeliverTestArgs, EvidenceArgs, ExportArgs, StatsArgs, TeamReportArgs, VerifyArgs,
+    WitnessAddArgs, WitnessCommand, WitnessListArgs, WitnessRemoveArgs,
 };
-pub use mcp::{McpAcceptArgs, McpCommand, McpProxyArgs, McpUnwrapArgs, McpWrapArgs};
+pub use credential::CredentialCommand;
+pub use mcp::{
+    McpAcceptArgs, McpCommand, McpLoginArgs, McpProxyArgs, McpRemoteArgs, McpUnwrapArgs,
+    McpWrapArgs,
+};
 pub use policy::{
-    ActionKind, CheckArgs, CheckDiffArgs, CompileArgs, DiffFormat, InstallArgs, LintArgs,
+    ActionKind, CheckArgs, CheckDiffArgs, CompileArgs, DiffArgs, DiffFormat, InstallArgs, LintArgs,
     MigrateArgs, PolicyCommand, RemoveArgs, TrustKeyArgs, UpgradeArgs,
 };
 pub use provenance::{DiffProvenanceArgs, ProvenanceArgs, ProvenanceLevel};
 pub use serve::ServeArgs;
 pub use snapshot::{RestoreArgs, SnapshotArgs};
+pub use team::{InventoryArgs, InventoryFormat, TeamCommand, TeamJoinArgs, TeamUpdateArgs};
 
 pub use timeline::{Only, WatchArgs, WhyArgs};
 
@@ -43,7 +53,8 @@ pub use timeline::{Only, WatchArgs, WhyArgs};
                   The hook decides each call; the operating system also bounds commands inside the\n\
                   agents' sandboxes `openmoat init` configures and under `openmoat run`. Outside them an\n\
                   allowed command runs with your permissions (`openmoat status` shows each agent's level).\n\
-                  Exit codes: 0 allow/ok, 1 the agent `run` started failed, 2 deny, 3 review (unresolved),\n\
+                  Exit codes: 0 allow/ok, 1 the agent `run` started failed (or `inventory --check` found\n\
+                  drift), 2 deny, 3 review (unresolved),\n\
                   64 usage or configuration error\n\
                   (`guard` exits 2 instead, so a broken hook blocks rather than fails open).\n\n\
                   Run `openmoat` alone to see what is protected and answer anything that needs you:\n\
@@ -63,6 +74,18 @@ pub enum Command {
     /// Remove OpenMoat's hooks and sandbox settings from the agents, restoring the
     /// backups `openmoat init` took. Refused unless run from an interactive terminal.
     Uninstall(UninstallArgs),
+    /// Make typing a hook-only agent's name start it in `openmoat run`'s sandbox, or
+    /// with `--off` start it as before (ADR-108). Refused unless run by a person at a
+    /// terminal.
+    #[command(after_help = "\
+Examples:
+  openmoat confine <agent-id>          typing the agent's name now starts it under `openmoat run`
+  openmoat confine --all               every hook-only agent `openmoat run` can start here
+  openmoat confine --off <agent-id>    start it as before again
+Agent ids are the ones `openmoat init --hosts` takes; `openmoat status` lists them.
+`openmoat status` shows each agent's protection score. An agent `openmoat run` cannot
+start on this machine is named with why. Guide: docs/USAGE.md, \"How each agent is protected\".")]
+    Confine(ConfineArgs),
     /// Decide one hook request from stdin (invoked by host hooks, not by people).
     Guard(GuardArgs),
     /// Show one audit event, a session, or the most recent events.
@@ -84,9 +107,6 @@ pub enum Command {
     /// List what you allowed: permanent rules from `openmoat allow`, active session
     /// grants, and trusted repositories, each with how to take it back.
     Allowed(AllowedArgs),
-    /// Edit ~/.moat/policy.yaml in $VISUAL or $EDITOR; lint it, show the diff and ask
-    /// before applying and re-pinning. Refused unless run from an interactive terminal.
-    Edit,
     /// Keep a secret from the agent: OpenMoat adds it to the policy, shows the diff and
     /// asks, then syncs the sandbox. Refused unless run from an interactive terminal.
     Secret {
@@ -143,6 +163,17 @@ pub enum Command {
     /// What `openmoat run` starts inside bubblewrap on Linux (not for people).
     #[command(hide = true)]
     Isolated(IsolatedArgs),
+    /// The first process of the guest `openmoat run --isolate` starts on macOS
+    /// (ADR-146), in OpenMoat's Linux build (not for people).
+    #[command(hide = true, name = "vm-init")]
+    VmInit,
+    /// The local credential helper `openmoat run` sets up for git and the AWS tools
+    /// (ADR-118): asks the run's proxy for a minted secret (not for people).
+    #[command(hide = true)]
+    Credential {
+        #[command(subcommand)]
+        command: CredentialCommand,
+    },
     /// Inspect and test policy files.
     Policy {
         #[command(subcommand)]
@@ -166,6 +197,81 @@ pub enum Command {
         #[command(subcommand)]
         command: McpCommand,
     },
+    /// The hook commands, plugin hooks and git programs the agents load besides
+    /// OpenMoat's hook (ADR-109): list them, and accept a new or changed one.
+    Hooks {
+        #[command(subcommand)]
+        command: HooksCommand,
+    },
+    /// A team's signed policy bundle as a managed layer over your policy (ADR-119):
+    /// join it, update it, leave it. Nothing is sent anywhere.
+    Team {
+        #[command(subcommand)]
+        command: TeamCommand,
+    },
+    /// This machine's state for a team: agents and versions, hooks and whether they
+    /// run, protection levels, MCP servers and their pins, policy and lock, latest
+    /// checkpoint. Redacted; reads files only, sends nothing unless `--deliver`.
+    #[command(after_help = "\
+Examples:
+  openmoat inventory                          JSON (openmoat-inventory-v1)
+  openmoat inventory --format ocsf            OCSF 1.3.0 events, for a SIEM
+  openmoat inventory --check ~/src/acme-openmoat; echo $?
+                                              0: this machine has what the team's bundle requires; 1: it differs
+Guide: docs/TEAM.md")]
+    Inventory(InventoryArgs),
+    /// A second factor on every command that loosens the protection (ADR-117): once
+    /// set up, `allow`, `trust`, `policy edit`, `doctor --accept` and the other commands that
+    /// widen or re-pin ask for a code from your authenticator app as well.
+    #[command(after_help = "\
+Try it, with an authenticator app (any that shows time-based codes, on your phone or another device):
+  openmoat gate setup                       scan the link or type the key, then type the app's code
+  openmoat allow --site example.com         now asks for a code first
+  openmoat show --session policy-changes    every change, with whether a code was given
+  openmoat gate remove                      asks for a code, then turns it off
+No code any more (the app's OpenMoat entry is gone): delete ~/.moat/audit.key.gate and
+~/.moat/gate.json in your own terminal; the gate is then off.
+Guide: docs/USAGE.md, \"Ask for a code before anything is loosened\".")]
+    Gate {
+        #[command(subcommand)]
+        command: GateCommand,
+    },
+    /// Windows: a local account of its own that `openmoat run` starts the agent as, so
+    /// Windows refuses its reads of the places the policy denies, its writes outside the
+    /// project and every connection but the one to its proxy (name lookups still leave
+    /// through Windows' DNS Client service) (ADR-129, a preview). Set up once from an
+    /// administrator terminal.
+    #[command(after_help = agent_account::HELP)]
+    AgentAccount {
+        #[command(subcommand)]
+        command: AgentAccountCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GateCommand {
+    /// Make a new secret, show it once for your authenticator app, and turn the gate on
+    /// once you type a code the app gives. Refused unless run by a person at an
+    /// interactive terminal.
+    Setup,
+    /// Whether the gate is on, and how many wrong codes count against its limit now.
+    Status,
+    /// Turn the gate off: asks for a code first. Refused unless run by a person at an
+    /// interactive terminal.
+    Remove,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HooksCommand {
+    /// List every hook command, plugin hook, program-running setting and git program
+    /// the set-up agents load besides OpenMoat's hook, with the shell classifier's
+    /// verdict on each new or changed one. Reads files only.
+    List,
+    /// Show each new or changed one with its verdict and ask before recording it.
+    /// Until then the calls of the agent that loads it are held for review (denied
+    /// when its command is one the policy denies). Refused unless run from an
+    /// interactive terminal, by a person, and over a drifted lock.
+    Accept,
 }
 
 #[derive(Debug, Subcommand)]
@@ -199,6 +305,10 @@ pub struct StatusArgs {
 }
 
 #[derive(Debug, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "five command-line flags, each of its own: clap reads them as bools"
+)]
 pub struct InitArgs {
     /// Hosts to install hooks for, without asking. Defaults to every supported host
     /// that is present, each confirmed at the terminal.
@@ -220,7 +330,16 @@ pub struct InitArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Output format.
+    /// Install and pin the agents' hooks only: no agent sandbox, no MCP step
+    /// (pinning or wrapping), no opt-in questions. Over a readable lock the
+    /// other agents' pins stay as they are; without one, every installed hook
+    /// is pinned, as a plain `init` does.
+    #[arg(long, conflicts_with_all = ["mcp_proxy", "mcp_no_sandbox"])]
+    pub hooks_only: bool,
+
+    /// Output format: `text` (the default), or `json`: one document on stdout
+    /// for scripts. `json` asks no question, so it needs `--hosts`, `--yes` or
+    /// `--dry-run`.
     #[arg(long, value_enum, default_value_t = Format::Text)]
     pub format: Format,
 
@@ -229,6 +348,12 @@ pub struct InitArgs {
     #[arg(long)]
     pub verbose: bool,
 
+    /// Over drift: also accept a policy change that loosens the policy (each
+    /// loosening is listed first), or one whose previous version is unknown.
+    /// Still asked about, and still only from a terminal.
+    #[arg(long)]
+    pub accept_widening: bool,
+
     #[command(flatten)]
     pub managed: InitManagedArgs,
 
@@ -236,7 +361,7 @@ pub struct InitArgs {
     pub mcp: InitMcpArgs,
 }
 
-/// `init`'s managed hook flag (ADR-098) and hooks-only cohort flag.
+/// `init`'s managed hook flag (ADR-098).
 #[derive(Debug, Args)]
 pub struct InitManagedArgs {
     /// Also write OpenMoat's hook where an administrator's hooks live, for each
@@ -246,11 +371,6 @@ pub struct InitManagedArgs {
     /// the command that installs it instead.
     #[arg(long)]
     pub managed: bool,
-
-    /// Install and pin hooks only: skip agent sandboxes, MCP proxy wrapping,
-    /// and repinning hosts or sandboxes outside `--hosts`.
-    #[arg(long, conflicts_with_all = ["mcp_proxy", "mcp_no_sandbox"])]
-    pub hooks_only: bool,
 }
 
 /// `init`'s MCP proxy flags.
@@ -280,6 +400,19 @@ impl InitMcpArgs {
     pub fn sandbox(&self) -> Option<bool> {
         self.mcp_no_sandbox.then_some(false)
     }
+}
+
+#[derive(Debug, Args)]
+pub struct ConfineArgs {
+    /// The agents, by id (`gemini-cli`, `openclaw`, …).
+    #[arg(value_parser = parse_host(), required_unless_present = "all", conflicts_with = "all")]
+    pub agents: Vec<Host>,
+    /// Every agent set up here that `openmoat run` can start.
+    #[arg(long)]
+    pub all: bool,
+    /// Remove the agents' shims instead, so typing their names starts them as before.
+    #[arg(long)]
+    pub off: bool,
 }
 
 #[derive(Debug, Args)]
@@ -370,7 +503,9 @@ pub struct SecretAddArgs {
     #[arg(long, value_name = "PATH")]
     pub file: Option<String>,
     /// Inside `openmoat run`, decrypt HTTPS to the host to put the value in
-    /// (`tls: terminate`, ADR-043). Needs the proxy CA, which this offers to make.
+    /// (`tls: terminate`, ADR-043); `openmoat proxy` too, for Claude Code
+    /// sessions, with `sandbox.proxy_tls_sessions: true`. Needs the proxy CA,
+    /// which this offers to make.
     #[arg(long)]
     pub tls_terminate: bool,
     /// Only the requests this rule names get the value: `METHOD /path`, where `*` is one
@@ -446,9 +581,16 @@ pub struct TrustArgs {
 #[derive(Debug, Args)]
 pub struct DoctorArgs {
     /// Accept the current policy and hook files as trusted and re-pin the lock.
-    /// Refused unless run from an interactive terminal.
+    /// Refused unless run from an interactive terminal. A changed policy is
+    /// shown against the version last accepted, and asked about, first.
     #[arg(long)]
     pub accept: bool,
+
+    /// With `--accept`: also accept a policy change that loosens the policy
+    /// (each loosening is listed first), or one whose previous version is
+    /// unknown. Still asked about, and still only from a terminal.
+    #[arg(long, requires = "accept")]
+    pub accept_widening: bool,
 
     /// Also print every check with its paths, each agent's known gaps, and every
     /// place each host sandbox is stricter or wider than the policy.
@@ -528,6 +670,15 @@ pub struct RunArgs {
     #[arg(long = "write", value_name = "PATH")]
     pub writes: Vec<PathBuf>,
 
+    /// The one TCP port the agent may listen on, on loopback only: a local
+    /// service the agent serves, such as OpenClaw's Gateway. It may bind no other
+    /// port and no other address. On Linux the port is forwarded from this
+    /// machine's loopback into the sandbox's network; refused where the sandbox
+    /// has no network of its own (bubblewrap), on macOS (its sandbox would let a
+    /// bind to every address through) and on Windows.
+    #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1024..))]
+    pub listen: Option<u16>,
+
     /// Print every place the sandbox is stricter or wider than the policy.
     #[arg(long)]
     pub verbose: bool,
@@ -541,11 +692,9 @@ pub struct RunArgs {
     #[arg(long, value_enum, default_value_t = Netns::Auto, value_name = "MODE")]
     pub netns: Netns,
 
-    /// A variable of this environment to pass on for this run under
-    /// `require.run: full-boundary`. A name, never `NAME=value` or a pattern.
-    /// Repeatable.
-    #[arg(long = "env", value_name = "NAME", value_parser = parse_env_name)]
-    pub envs: Vec<String>,
+    // `--env NAME`… and `--scrub-env`.
+    #[command(flatten)]
+    pub environment: RunEnvArgs,
 
     /// Take no snapshot of the project before the agent starts and after it exits
     /// (recorded in the audit log).
@@ -566,14 +715,30 @@ pub struct RunArgs {
     pub command: Vec<std::ffi::OsString>,
 }
 
+/// What `openmoat run` passes on of the environment it starts from (ADR-077, ADR-105).
+#[derive(Debug, Args)]
+pub struct RunEnvArgs {
+    /// A variable of this environment to pass on for this run when the environment is
+    /// scrubbed. A name, never `NAME=value` or a pattern. Repeatable.
+    #[arg(long = "env", value_name = "NAME", value_parser = parse_env_name)]
+    pub envs: Vec<String>,
+
+    /// Pass on only the allowlist of this environment for this run (ADR-105): what every
+    /// program needs, the agent's own variables, `sandbox.env_allow` and `--env` names.
+    /// What `sandbox.env: scrubbed` in your policy does on every run.
+    #[arg(long)]
+    pub scrub_env: bool,
+}
+
 /// Which tier `openmoat run` starts, when the person names one.
 #[derive(Debug, Args)]
 pub struct TierArgs {
-    /// The Isolated tier (Linux, bubblewrap), or nothing: the agent sees only the project
-    /// without its denied paths, the policy's read roots and `--write` paths, and reaches
-    /// only OpenMoat's proxy. Refused where bubblewrap cannot run. Without this flag or
-    /// `--no-isolate`, Linux starts this tier where bubblewrap works and otherwise says
-    /// why and starts the Lightweight tier.
+    /// The Isolated tier, or nothing: the agent sees only the project without its denied
+    /// paths, the `--write` paths (and on Linux the policy's read roots), and reaches only
+    /// OpenMoat's proxy. Linux: bubblewrap; refused where it cannot run. Without this flag
+    /// or `--no-isolate`, Linux starts this tier where bubblewrap works and otherwise says
+    /// why and starts the Lightweight tier. macOS (preview): a Linux guest of the
+    /// Virtualization framework booted from the image `sandbox.vm` pins (ADR-146).
     #[arg(long)]
     pub isolate: bool,
 
@@ -581,9 +746,16 @@ pub struct TierArgs {
     /// the rest of the machine the policy's read roots allow, and inside the project
     /// `openmoat run` says on start what stays open (ADR-090). Recorded in the
     /// audit log; refused when a policy has `require.run: full-boundary`. Changes
-    /// nothing on macOS, which has no Isolated tier yet.
+    /// nothing on macOS, whose Isolated tier never starts by default.
     #[arg(long, conflicts_with = "isolate")]
     pub no_isolate: bool,
+
+    /// The VM boundary (ADR-128, ADR-146): the agent on a kernel of its own in a VM,
+    /// seeing only the project, with network only through OpenMoat's proxy. On macOS the
+    /// same as `--isolate` (preview); elsewhere refused with what this system would use,
+    /// for example `openmoat run --vm -- claude`. Docs: docs/SANDBOX.md "The VM boundary".
+    #[arg(long, conflicts_with_all = ["isolate", "no_isolate", "listen"])]
+    pub vm: bool,
 }
 
 /// `--env`: the one form the policy's `sandbox.env_allow` takes too.
@@ -641,6 +813,12 @@ pub struct BenchArgs {
     /// sandbox lets commands read.
     #[arg(long, value_name = "DIR")]
     pub scratch_dir: Option<PathBuf>,
+
+    /// Instead of the bundled scenarios, read tool calls as JSON lines from FILE
+    /// (`-`: stdin), send each to OpenMoat as --host's hook payload in its session,
+    /// and print one JSON line per call with the verdict and rules (ADR-145).
+    #[arg(long, value_name = "FILE", requires = "host", conflicts_with_all = ["hook", "report"])]
+    pub calls: Option<PathBuf>,
 
     /// Output format; markdown only with --report.
     #[arg(long, value_enum, default_value_t = BenchFormat::Text)]

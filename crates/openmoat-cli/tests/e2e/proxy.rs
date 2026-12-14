@@ -130,7 +130,7 @@ pub(crate) fn brokered() -> Sandbox {
          source: { env: MOAT_E2E_FAKE }\n",
     );
     std::fs::write(&policy, text).unwrap();
-    let out = sb.moat_as_person(&["doctor", "--accept"]);
+    let out = sb.accept_policy();
     assert_eq!(out.status.code(), Some(OK), "{}", stderr(&out));
     sb
 }

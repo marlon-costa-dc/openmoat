@@ -17,8 +17,10 @@
 #![warn(clippy::print_stdout, clippy::print_stderr)]
 
 mod action;
+mod arguments;
 pub mod attribution;
 pub mod boundary;
+pub mod canary;
 pub mod diffscan;
 mod engine;
 mod expand;
@@ -32,12 +34,14 @@ mod kind;
 pub mod lexer;
 pub mod lint;
 pub mod mcp_flow;
+pub mod obfuscation;
 mod packages;
 mod patch;
 mod paths;
 mod pattern;
 mod personal;
 mod policy;
+mod predicate;
 mod programs;
 mod realpath;
 mod repo;
@@ -50,15 +54,25 @@ mod staging;
 mod taint;
 pub mod token;
 mod verdict;
+pub mod vm;
+pub mod widen;
 pub mod yaml;
 
 pub use action::{Action, AtomicAction};
+pub use arguments::{
+    Arguments, MAX_VALUE_BYTES as MAX_ARGUMENT_VALUE_BYTES, MAX_VALUES as MAX_ARGUMENT_VALUES,
+    snake as argument_key,
+};
 // The taint `Secret` (material a session read) is exported as `TaintSecret`, apart
 // from the policy's brokered `Secret`.
 pub use engine::{
-    CompiledPolicy, EvalContext, STAGING_ATOM, Secret as TaintSecret, Staging, Taint,
-    UntrustedKind, evaluate,
+    CompiledPolicy, DATA_FLOW_ATOM, EvalContext, Label as TaintLabel, STAGING_ATOM,
+    Secret as TaintSecret, Staging, Taint, UntrustedKind, evaluate,
 };
+// Public only for tests that compare when globs are built (ADR-132); not a
+// stable API.
+#[doc(hidden)]
+pub use engine::GlobBuilds;
 pub use host::{
     MAX_DNS_LABEL_LEN, MAX_DNS_NAME_LEN, file_url_path, malformed_port_pattern, port_pattern,
 };
@@ -70,14 +84,16 @@ pub use injection::{
 pub use kind::{Kind, UnknownKind};
 pub use packages::Ecosystem;
 pub use patch::{Replayed as PatchReplayed, replay as patch_replay, writes as patch_writes};
+pub use paths::glob_literal;
 pub use paths::resolve as resolve_path;
 pub use pattern::literal_shell_pattern;
 pub use policy::{
-    BrowserOpen, DeclaredVersion, Defaults, McpSettings, OldNames, Policy, PolicyError,
-    ProjectHookOff, ProjectTop, Require, RequiredBy, RequiredLevel, Requirement, RuleGroup,
-    RunBoundary, SUPPORTED_VERSION, SandboxSettings, TITLE_MAX_CHARS, Unattended, WHY_MAX_CHARS,
-    declared_version, env_name_problem,
+    BrowserOpen, DeclaredVersion, Defaults, ForeignHooks, HookSettings, McpSettings, OldNames,
+    Policy, PolicyError, ProjectHookOff, ProjectTop, Require, RequiredBy, RequiredLevel,
+    Requirement, RuleGroup, RunBoundary, RunEnv, SUPPORTED_VERSION, SandboxSettings,
+    TITLE_MAX_CHARS, Unattended, WHY_MAX_CHARS, declared_version, env_name_problem,
 };
+pub use predicate::{ArgNames, Predicate, Provenance};
 pub use programs::{MapResolver, NoProjects, NoResolver, ProgramResolver, ProjectResolver};
 pub use realpath::{MapPathResolver, PathResolver};
 pub use repo::{REPO_RULE_PREFIX, RepoPolicy};
@@ -89,12 +105,20 @@ pub use secret::{
     PathRefusal, Permit, RequestPath, Route as SecretRoute, SECRET_RULE_PREFIX, Secret,
     Source as SecretSource, Tls as SecretTls,
 };
+/// Minted, short-lived secrets and their local helpers (ADR-118).
+pub mod mint {
+    pub use crate::secret::{
+        AWS_CREDENTIALS, AwsSts, GCP_CREDENTIALS, Gcp, GithubApp, Helper, MintSource,
+    };
+}
 pub use shell::cwd::leaves_unknown_directory;
+pub use shell::installs::locked::{LockInstall, Reads as LockReads};
 pub use shell::installs::package_atoms;
+pub use shell::powershell::{POWERSHELL, is_powershell};
 pub use shell::push::Push;
 pub use shell::replaced::replaced_files;
 pub use staging::{DEFAULT_OUTSIDE_FOLDERS, DEFAULT_OUTSIDE_READS, StagingSettings};
-pub use taint::TaintSettings;
+pub use taint::{TaintSettings, TrifectaVerdict};
 pub use verdict::{Decision, Notice, OLD_REVIEW, UnknownVerdict, Verdict};
 
 /// The shipped default policy, as YAML: what `moat init` installs and what the

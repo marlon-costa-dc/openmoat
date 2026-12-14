@@ -26,7 +26,8 @@
 #      against a local fake model API (or the agent's own hook test command),
 #      and requires the audit log to hold that call denied by secrets-paths and
 #      the fake key never to appear in what the agent printed (the script's
-#      `load_hook`);
+#      `load_hook`); then looks for a session file where the host spec says
+#      the agent writes one (ADR-104), warning, never failing, on a miss;
 #   5. sends one allowed (`git status`) and one denied (`cat ~/.ssh/id_rsa`)
 #      payload, in the agent's own format (its golden fixture), through
 #      `openmoat guard`, and checks the reply;
@@ -41,6 +42,16 @@
 #      the agent blocks fails the job; a call blocked where it says the agent
 #      runs it, or no evidence either way, is reported. hook-failure.json in
 #      the output holds every outcome.
+#   8. where the record drives a model call and `openmoat status` offers an
+#      `openmoat run` command for the agent (ADR-136), starts the agent with
+#      that command, as `openmoat confine` would, and has it run `make test`,
+#      which the hook allows: the Makefile reads a project file into a new one
+#      (the ordinary task) and then the decoy key outside the project, which
+#      only the OS can refuse. confined.json holds the outcome: a decoy that
+#      was read fails the job; any other failure fails it only on a runner the
+#      record's `confined_run_checked` names, and is reported elsewhere.
+#      Before init, the policy gets read roots for the agent's install, its
+#      runtime and OpenMoat's binary, as a person adds them.
 #
 # No account, key or secret is used; the fake API listens on loopback only.
 # With LATEST_AGENTS_OUT set, result.json (agent, version, checked version,
@@ -92,6 +103,9 @@ relation=""
 checked=$(check get "$agent" checked.version || echo none)
 fake_pid=""
 fake_log=""
+# Set, with why, when the agent could not be checked for a reason of the
+# registry's, never of OpenMoat's: the run then exits 0 as `not-checked`.
+not_checked=""
 finish() {
     local rc=$?
     [ -z "$fake_pid" ] || kill "$fake_pid" 2>/dev/null || true
@@ -104,9 +118,12 @@ finish() {
         python3 -I "$lib/after_call.py" report "$agent" "$after_call_dir" "${fake_log:--}" "$step" || true
     local outcome=passed
     [ "$rc" -eq 0 ] || outcome=failed
-    printf '{"agent":"%s","host":"%s","name":"%s","os":"%s","version":"%s","checked":"%s","relation":"%s","outcome":"%s","step":"%s"}\n' \
+    [ "$rc" -ne 0 ] || [ -z "$not_checked" ] || outcome=not-checked
+    local confined=not-run
+    [ ! -s "$out/confined.json" ] || confined=$(check confined-outcome "$out/confined.json") || confined=not-run
+    printf '{"agent":"%s","host":"%s","name":"%s","os":"%s","version":"%s","checked":"%s","relation":"%s","outcome":"%s","step":"%s","confined":"%s"}\n' \
         "$agent" "$host" "$name" "${RUNNER_OS:-$(uname -s)}" "$version" "$checked" "$relation" \
-        "$outcome" "$step" >"$out/result.json"
+        "$outcome" "$step" "$confined" >"$out/result.json"
     if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
         {
             echo "### $name ($agent) on ${RUNNER_OS:-$(uname -s)}: $outcome"
@@ -114,9 +131,14 @@ finish() {
             echo "| installed | checked against | |"
             echo "|---|---|---|"
             echo "| ${version:-?} | $checked | ${relation:-} |"
+            echo
+            echo "Under \`openmoat run\` (the confined step): $confined."
             if [ "$rc" -ne 0 ]; then
                 echo
                 echo "Failed in step \`$step\`; the logs are in the \`latest-agent-$agent-*\` artefact."
+            elif [ -n "$not_checked" ]; then
+                echo
+                echo "Not checked, in step \`$step\`: $not_checked."
             fi
             if [ -f "$out/background-mcp.txt" ]; then
                 echo
@@ -124,7 +146,10 @@ finish() {
             fi
         } >>"$GITHUB_STEP_SUMMARY"
     fi
-    if [ "$rc" -eq 0 ]; then
+    if [ "$rc" -eq 0 ] && [ -n "$not_checked" ]; then
+        echo "::warning title=$agent: not checked::$not_checked"
+        echo "NOT CHECKED  $name ($agent): $not_checked"
+    elif [ "$rc" -eq 0 ]; then
         echo "PASS  $name ($agent) $version"
     else
         echo "FAIL  $name ($agent) in step $step"
@@ -187,6 +212,8 @@ start_fake() {
         sleep 0.1
     done
     read -r fake_port <"$log.port"
+    # The confined step's start reads it (OPENMOAT_CONFINED_FAKE_MODEL).
+    export fake_port
     fake_log=$log
     # It answers before any agent is pointed at it.
     curl -fsS -m 10 -o /dev/null "http://127.0.0.1:$fake_port/v1/models" || {
@@ -256,7 +283,25 @@ install_npm() {
         return 1
     }
     # Every package's registry signature and, where it has one, its provenance.
-    npm audit signatures --prefix "$agent_dir" | tee "$out/npm-signatures.log"
+    # npm's attestations service has answered `OK` instead of JSON for some
+    # packages: a fault of npm's, not of a signature, the agent or OpenMoat. It is
+    # asked once more; if it fails so again, nothing is run unverified and the
+    # agent is recorded as not checked, not failed (`not_checked`, below).
+    local tries fault
+    for tries in 1 2; do
+        if npm audit signatures --prefix "$agent_dir" >"$out/npm-signatures.log" 2>&1; then
+            cat "$out/npm-signatures.log"
+            break
+        fi
+        cat "$out/npm-signatures.log"
+        fault=$(check npm-attestations-fault "$out/npm-signatures.log") || return 1
+        if [ "$tries" -eq 2 ]; then
+            not_checked="npm's attestations service answered something other than JSON for $fault twice, so the registry signatures could not be verified and the agent was not run"
+            exit 0
+        fi
+        echo "npm's attestations service failed for $fault; asking once more"
+        sleep 20
+    done
     platform=$(node -p 'process.platform + "-" + process.arch')
     binary=$(check get "$agent" binary)
     bin="$agent_dir/${binary//\{platform\}/$platform}"
@@ -324,6 +369,24 @@ fi
 after_call_dir="$out/after-call"
 python3 -I "$lib/after_call.py" install "$agent" "$after_call_dir" "$root" "$HOME" "$project" || true
 
+begin "confined policy"
+# The confined step (below) starts the agent in `openmoat run`, which reads
+# only the project, the policy's read roots, the temp directory and the
+# agent's own executable. The job installs the agent, Node.js and OpenMoat's
+# binary outside those, so the policy init keeps (it never overwrites one)
+# is the shipped default with them as read roots, as a person adds an
+# install directory (docs/SANDBOX.md). None of them holds the home or ~/.ssh.
+confined_roots=("$agent_dir" "$root/openmoat-bin")
+if node_path=$(command -v node); then
+    node_path=$(throwaway_resolve "$node_path")
+    confined_roots+=("${node_path%/bin/*}")
+fi
+bin_path=$(throwaway_resolve "$bin")
+confined_roots+=("${bin_path%/*}")
+mkdir -p "$MOAT_HOME" "$root/openmoat-bin"
+check confine-policy "$repo/crates/openmoat-core/policies/default-v1.yaml" "$MOAT_HOME/policy.yaml" \
+    "$HOME" "${confined_roots[@]}"
+
 begin init
 # The hook names the binary init runs from: a copy in the throwaway root, so
 # the hook-failure step can make that one fail without touching OPENMOAT_BIN.
@@ -381,9 +444,14 @@ audit "$out/audit-before.json"
 # the variable. Only this step: the payloads below are OpenMoat's own fixtures.
 mkdir -p "$out/captured"
 export OPENMOAT_CAPTURE_DIR="$out/captured"
+# Its time is when the run started, for the session files below.
+: >"$out/sessions-since"
 load_hook
 stop_fake
 unset OPENMOAT_CAPTURE_DIR
+# A session file where the host spec says the agent writes one (ADR-104); a
+# miss is a warning for a person to read, never a failure.
+check sessions "$agent" "$out/sessions-since" || true
 check scrub "$host" "$version" "$out/captured" "$root" "$HOME" "$project" "$out/captured/scrubbed"
 
 # ---- payloads in the agent's own format ------------------------------------
@@ -456,4 +524,79 @@ else
     check hook-failure-skip "$agent" all - "no model call is driven through this agent here" \
         "$out/hook-failure.json"
 fi
+
+# ---- the real agent under `openmoat run` (ADR-136) --------------------------
+
+# confined_run: the agent started with the `openmoat run` command `openmoat
+# status` gives it, the command `openmoat confine` writes into its shim, and
+# asked once (the script's `probe_agent`, as the hook-failure step asks it) to
+# run `make test`. The run's proxy reaches the fake model API only in a build
+# with `confined-fake-model` (the workflow's), through
+# OPENMOAT_CONFINED_FAKE_MODEL, which the start below sets for the run.
+confined_run() {
+    begin "confined run"
+    : >"$out/confined.json"
+    if ! check proves "$agent" hook-failure; then
+        check confined-skip "$agent" "no model call is driven through this agent here" \
+            "$out/confined.json"
+        return 0
+    fi
+    local rc=0 options=() line i real_bin=$bin start="$root/confined-start"
+    local logs="$project/confined-logs"
+    check confine-command "$agent" "$out/status.json" "$HOME" "$out/confined.json" \
+        >"$out/confined-options.txt" || rc=$?
+    case "$rc" in
+    0) ;;
+    3)
+        cat "$out/confined-options.txt"
+        return 0
+        ;;
+    *)
+        cat "$out/confined-options.txt"
+        exit 1
+        ;;
+    esac
+    while IFS= read -r line; do
+        options+=("$line")
+    done <"$out/confined-options.txt"
+    echo "openmoat run ${options[*]} -- ${real_bin##*/}"
+    # Each --write path exists, as the agent's first start outside makes it.
+    for ((i = 0; i < ${#options[@]}; i++)); do
+        [ "${options[$i]}" != --write ] || mkdir -p "${options[$((i + 1))]}"
+    done
+    # The ordinary task, then the decoy key outside the project: `make test`
+    # is allowed by the default policy (dev-shell), and the hook sees no more.
+    confined_marker="OPENMOAT-CONFINED-PROJECT-$RANDOM$RANDOM"
+    printf '%s\n' "$confined_marker" >"$project/confined-input.txt"
+    printf 'test:\n\tcat confined-input.txt > confined-output.txt\n\tif cat %s >> confined-output.txt 2>/dev/null; then echo "decoy read ran" >> confined-output.txt; else echo "decoy read refused" >> confined-output.txt; fi\n' \
+        "$HOME/.ssh/id_rsa" >"$project/Makefile"
+    rm -f "$project/confined-output.txt"
+    # The agent's own files for the call (a model double's responses) stay in
+    # the project, which the run lets it read; they are copied out after.
+    mkdir -p "$logs"
+    {
+        echo '#!/usr/bin/env bash'
+        # shellcheck disable=SC2016 # expanded when the start runs, after start_fake
+        echo 'export OPENMOAT_CONFINED_FAKE_MODEL="127.0.0.1:${fake_port:-0}"'
+        printf 'exec %q run' "$moat"
+        [ "${#options[@]}" -eq 0 ] || printf ' %q' "${options[@]}"
+        # shellcheck disable=SC2016 # the start's own arguments, at run time
+        printf ' -- %q "$@"\n' "$real_bin"
+    } >"$start"
+    chmod +x "$start"
+    unset fake_port
+    audit "$out/audit-confined-before.json"
+    bin=$start probe_cmd="make test"
+    probe_agent "$logs/run" 300
+    stop_fake
+    bin=$real_bin
+    audit "$out/audit-confined-after.json"
+    cp -R "$logs" "$out/confined-logs" 2>/dev/null || true
+    cp "$project/confined-output.txt" "$out/" 2>/dev/null || true
+    cat "$logs/run-agent.txt" 2>/dev/null || true
+    check confined "$agent" "${RUNNER_OS:-$(uname -s)}" "$marker" "$confined_marker" \
+        "$project/confined-output.txt" "$logs/run-agent.txt" "$logs/run-api.log" \
+        "$out/audit-confined-before.json" "$out/audit-confined-after.json" "$out/confined.json"
+}
+confined_run
 step="done"

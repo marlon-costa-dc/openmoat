@@ -213,9 +213,15 @@ impl Service {
                     .iter()
                     .flat_map(|event| [openmoat_hosts::EVENT_FLAG, event.as_str()]),
             )
-            .env(RUN_SESSION_ENV, &self.run)
-            .env_remove(SOCKET_ENV)
-            .env_remove(TOKEN_ENV)
+            .env(RUN_SESSION_ENV, &self.run);
+        // The guard outside decides by itself: no relay name of any host.
+        for name in [SOCKET_ENV, TOKEN_ENV]
+            .into_iter()
+            .flat_map(super::every_name)
+        {
+            command.env_remove(name);
+        }
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

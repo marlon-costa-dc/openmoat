@@ -43,6 +43,48 @@ fn init_preview_validates_declared_policy_without_installing_it() {
     assert!(!sb.home.join(".moat/policy.lock").exists());
 }
 
+/// The sandbox line of a `--policy` preview: what the policy `init` will write
+/// grants each agent, not what the installed one does.
+#[test]
+fn init_preview_shows_the_sandboxes_of_the_declared_policy() {
+    let preview = |installed: Option<&str>, declared: &str| {
+        let sb = Sandbox::bare(&[&dir_of(Host::ClaudeCode)]);
+        let policy = sb.home.join("declared.yaml");
+        std::fs::write(&policy, declared).unwrap();
+        let moat = sb.home.join(".moat");
+        if let Some(installed) = installed {
+            std::fs::create_dir_all(&moat).unwrap();
+            std::fs::write(moat.join("policy.yaml"), installed).unwrap();
+        }
+        let out = sb.moat(&[
+            "init",
+            "--policy",
+            policy.to_str().unwrap(),
+            "--dry-run",
+            "--yes",
+            "--verbose",
+        ]);
+        assert_eq!(out.status.code(), Some(OK), "{}", stderr(&out));
+        let shown = stdout(&out);
+        assert!(!moat.join("policy.lock").exists(), "nothing written");
+        assert_eq!(
+            std::fs::read_to_string(moat.join("policy.yaml"))
+                .ok()
+                .as_deref(),
+            installed,
+            "installed policy untouched"
+        );
+        let line = shown.lines().find(|l| l.contains("(sandbox ")).unwrap();
+        line[line.find("(sandbox ").unwrap()..].to_string()
+    };
+    let declared = "version: 1\nallow:\n  - id: w\n    fs.write: [\"/zz-declared/**\"]\n";
+    let installed = std::fs::read_to_string(default_policy()).unwrap();
+    let from_declared = preview(Some(declared), declared);
+    assert_eq!(preview(Some(&installed), declared), from_declared);
+    assert_eq!(preview(None, declared), from_declared);
+    assert_ne!(preview(Some(&installed), &installed), from_declared);
+}
+
 fn check(sb: &Sandbox, action: &str, extra: &[&str]) -> Output {
     let policy = default_policy();
     let project = repo_root();
@@ -463,4 +505,46 @@ fn demo_denies_a_key_read_under_a_home_spelled_with_a_double_slash() {
         key_read.contains("deny") && key_read.contains("secrets-paths"),
         "{text}"
     );
+}
+
+/// `policy diff --widen` (ADR-111): a change that lets a held call run exits 2
+/// and names the case and both rules; the reverse only narrows and exits 0.
+#[test]
+fn policy_diff_widen_names_what_moves_toward_allow() {
+    let sb = Sandbox::bare(&[]);
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.yaml");
+    let new = dir.path().join("new.yaml");
+    let base = "version: 1\ndefaults: { '*': review, net: deny }\n\
+        deny:\n  - id: keys\n    fs.read: ['~/.ssh/**']\n\
+        allow:\n  - id: dev\n    shell: ['git status']\n";
+    std::fs::write(&old, base).unwrap();
+    std::fs::write(&new, base.replace("'~/.ssh/**'", "'~/.ssh/id_*'")).unwrap();
+    let (old, new) = (old.to_str().unwrap(), new.to_str().unwrap());
+
+    let out = sb.moat(&["policy", "diff", old, new]);
+    assert_eq!(out.status.code(), Some(OK), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("rule keys (deny): changed"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = sb.moat(&["policy", "diff", old, new, "--widen"]);
+    assert_eq!(out.status.code(), Some(DENY), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("move toward allow") || text.contains("moves toward allow"),
+        "{text}"
+    );
+    assert!(
+        text.contains("read /Users/me/.ssh/") && text.contains("deny (keys) → review"),
+        "{text}"
+    );
+    assert!(text.contains("proven over every subject for:"), "{text}");
+
+    let out = sb.moat(&["policy", "diff", new, old, "--widen", "--format", "json"]);
+    assert_eq!(out.status.code(), Some(OK), "{}", stderr(&out));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(report["widenings"], serde_json::json!([]));
 }

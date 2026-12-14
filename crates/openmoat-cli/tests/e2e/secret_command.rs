@@ -2,12 +2,13 @@
 //! the agent could change, and none from a folder any user can write.
 
 use std::fs;
+use std::path::Path;
 
 use crate::common::{OK, Sandbox, USAGE, stderr, text};
 
 /// An installed home outside `/tmp` (no command source may be there).
 fn home() -> Sandbox {
-    Sandbox::installed_in(&Sandbox::worktree_temp_root(), &[])
+    Sandbox::installed_in(Path::new(env!("CARGO_TARGET_TMPDIR")), &[])
 }
 
 /// `sb`'s policy with secret `cloud` from `run`.
@@ -48,7 +49,7 @@ fn a_program_the_agent_could_change_is_never_run() {
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
     }
     broker_from(&sb, &format!("'{}', token", program.display()));
-    let out = sb.moat_as_person(&["doctor", "--accept"]);
+    let out = sb.accept_policy();
     assert_eq!(out.status.code(), Some(OK), "{}", stderr(&out));
 
     let out = sb.moat(&["proxy", "--listen", "127.0.0.1:0"]);

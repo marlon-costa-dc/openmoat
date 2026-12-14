@@ -10,8 +10,9 @@
 
 use openmoat_core::Kind;
 
+use super::runtime::is_glob as has_glob;
 use super::{Filesystem, Report};
-use crate::sandbox::patterns::{has_glob, push_unique};
+use crate::sandbox::patterns::push_unique;
 
 /// The audit log's glob in a `kernel-self` read deny: the database and the
 /// files beside it (`-wal`, `-shm`, `-journal`).

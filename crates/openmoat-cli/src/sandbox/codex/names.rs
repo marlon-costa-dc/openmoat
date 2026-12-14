@@ -27,7 +27,7 @@ pub(super) fn denied_dirs(ir: &Enforcement) -> Vec<String> {
             if let Spot::Anywhere(rest) = spot(pattern)
                 && let Some(name) = literal_tree(rest).filter(|n| !n.contains('/'))
             {
-                push_unique(&mut names, name.to_owned());
+                push_unique(&mut names, name.into_owned());
             }
         }
     }

@@ -67,18 +67,45 @@ pub(crate) static SPEC: HostSpec = HostSpec {
     display_name: "GitHub Copilot CLI",
     reviews: Reviews {
         on_pre_tool_use: None,
-        on_no_prompt: None,
+        on_no_prompt: Some(
+            "GitHub Copilot CLI runs with every permission allowed (`COPILOT_ALLOW_ALL`)",
+        ),
         defer_is_review_on_no_prompt: false,
+        // `COPILOT_ALLOW_ALL=true` gives the run every permission, as
+        // `--allow-all` does (programmatic reference); the hook's process
+        // inherits it from the CLI. The payload names no mode.
+        unseen: Some(crate::Unseen {
+            env: &["COPILOT_ALLOW_ALL"],
+            env_values: &[],
+            file: None,
+            config: None,
+        }),
+        modes: crate::Modes {
+            payload: None,
+            not_shown: "`--allow-all-tools`, `--allow-all` (`--yolo`) and the in-session \
+                        `/allow-all` (`/yolo`, `/permissions allow-all`): a call OpenMoat \
+                        defers runs unasked, and whether Copilot still asks about a review \
+                        there is not documented; autopilot denies a review itself",
+            sources: &[
+                "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-hooks-reference",
+                "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-programmatic-reference",
+                "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference",
+            ],
+            refusal: None,
+        },
         ..Reviews::BASE
     },
     on_hook_failure: "blocks the call when the hook cannot start, crashes or exits non-zero; \
-         runs it when the hook times out (`timeoutSec`, 600 s as `openmoat init` writes it) \
-         or its file is gone",
+         a slow hook is denied by the guard itself after 30 s, before the `timeoutSec` of \
+         600 s `openmoat init` writes (ADR-120); runs the call when the guard cannot answer \
+         at all before that limit (stopped, or killed with the hook command) or the hook's \
+         file is gone",
     // "a crash or non-zero exit (including exit 2) denies the tool call";
-    // "Command hook timeouts are always fail-open, even for preToolUse".
+    // "Command hook timeouts are always fail-open, even for preToolUse". The
+    // guard's own deny at its deadline comes first (ADR-120).
     hook_failure: crate::HookFailure {
         fails: crate::FailureOutcome::Blocks,
-        times_out: crate::FailureOutcome::Runs,
+        times_out: crate::FailureOutcome::GuardDenies(crate::Unanswered::Runs),
         timeout_s: Some(600),
         turned_off_by: "`disableAllHooks: true` in a hook file or in a repository's \
                         `settings.json`, or deleting the hook file",
@@ -86,7 +113,8 @@ pub(crate) static SPEC: HostSpec = HostSpec {
             "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-hooks-reference",
         ],
     },
-    gaps: "a hook that times out lets the call run; `disableAllHooks` in Copilot's user or a \
+    gaps: "a hook that cannot answer at all before its time limit (its process stopped) lets \
+         the call run; `disableAllHooks` in Copilot's user or a \
          repository's `settings.json` turns the hook off (`openmoat status` and `doctor` \
          report it); MCP tools are told apart from built-in ones only by name, so a changed \
          server is traced by its `<server>-` prefix; reviews become denies in autopilot; no OS \
@@ -97,6 +125,19 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         config_file: "hooks/openmoat.json",
         hooks: HOOKS,
         hook_file: HookLayout::Entries(&hook_file::Copilot),
+        // Each session's events are `session-state/<session id>/events.jsonl`,
+        // which `copilot --resume` reads back. Source: `session-state/` in
+        // https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference
+        // (under `COPILOT_HOME` when it is set).
+        liveness: Some(crate::Liveness {
+            settings: &[],
+            sessions: crate::Sessions::Known(&[crate::Activity::new(&[
+                "session-state",
+                crate::Activity::ANY,
+            ])
+            .ending("events.jsonl")]),
+            started: None,
+        }),
         ..InstallSpec::BASE
     }),
     // `mcp-config.json` in the configuration directory, and a project's
@@ -111,7 +152,22 @@ pub(crate) static SPEC: HostSpec = HostSpec {
             (".github/mcp.json", &mcp::JsonOrBare),
         ],
         tool_names: &mcp::Dashed,
+        call_ids: None,
         auto_start: None,
+        // `type: http` (or the older `sse`) with a `url` and `headers`; a
+        // local server is `type: local`.
+        remote: Some(crate::contract::McpRemoteForm {
+            url_keys: &[("url", crate::contract::McpTransport::Either)],
+            kind_key: "type",
+            kinds: &[
+                ("http", crate::contract::McpTransport::StreamableHttp),
+                ("sse", crate::contract::McpTransport::Sse),
+            ],
+            kind_required: true,
+            remote_keys: &["headers"],
+            stdio_kind: Some("local"),
+            source: "https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers",
+        }),
     }),
     // A repository's settings are merged over the user's, and
     // `disableAllHooks: true` there skips the user hook files too. Its
@@ -144,16 +200,39 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         why: "whether `--secret-env-vars` also takes the token from hooks is not documented",
     },
     // The configuration directory and the cache directory of the CLI's
-    // configuration directory reference (ADR-076).
+    // configuration directory reference (ADR-076), which `COPILOT_CACHE_HOME`
+    // moves ("To override the cache directory separately, set
+    // `COPILOT_CACHE_HOME`", <https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference>);
+    // the CLI extracts its bundled package there on every start (ADR-147).
     run: crate::RunFacts::Known {
         program: "copilot",
         args: &[],
-        writes: &[crate::RunWrite::ConfigDir, crate::RunWrite::Cache("copilot")],
+        writes: &[
+            crate::RunWrite::ConfigDir,
+            crate::RunWrite::Variable {
+                variable: "COPILOT_CACHE_HOME",
+                otherwise: &crate::RunWrite::Cache("copilot"),
+            },
+        ],
     },
     run_env: &["COPILOT_GITHUB_TOKEN"],
     weekly: weekly::WEEKLY,
     hook_off: hook_off::HOOK_OFF,
     plugin: crate::contract::Plugin::Package(&plugin::SPEC),
+    // Installed plugins are `installed-plugins/MARKETPLACE/PLUGIN-NAME` and
+    // `installed-plugins/_direct/SOURCE-ID/`, each with hooks (`hooks.json`,
+    // `hooks/hooks.json`, `com.github.copilot/hooks/hooks.json`) and MCP
+    // servers (`.mcp.json`, `mcp.json`) Copilot CLI starts (CLI plugin
+    // reference). OpenMoat's own package is `openmoat` (ADR-138).
+    ledger: crate::Ledger {
+        code_dirs: &[crate::CodeDir::new(
+            &["installed-plugins", crate::Activity::ANY],
+            "plugin (hooks and MCP servers it starts)",
+            "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-plugin-reference",
+        )
+        .except(&["openmoat"])],
+        ..crate::Ledger::BASE
+    },
     ..HostSpec::BASE
 };
 

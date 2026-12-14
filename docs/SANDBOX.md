@@ -170,6 +170,92 @@ OpenMoat's read denies hold only through the hook there (ADR-083). `openmoat sta
 `hook only`, and a sandbox that is missing, weakened or out of date the same way, with
 the reason ([USAGE.md](USAGE.md#how-each-agent-is-protected)).
 
+### Directory names with glob characters
+
+A home, project or moved directory whose name holds `*`, `?`, `[`, `]`, `{`, `}` or `,`
+reaches the compiled policy as one-character classes (`/w/a*b` is `/w/a[*]b`, [POLICY.md
+§3.2](POLICY.md#32-path-host-and-name-globs)), and a `\` in it as `/`. `openmoat policy
+compile` shows that text. Each sandbox then gets a rule for exactly that directory, or
+gets less:
+
+| Sandbox | How it reads a path | What such a name gets |
+|---|---|---|
+| Seatbelt (`openmoat run`, macOS) | `literal` and `subpath` compare the string; `regex` filters | the name as written (`(subpath "/w/a*b")`); in a regex each character escaped (`a\*b`) |
+| Landlock and bubblewrap (`openmoat run`, Linux) | open or mount a path; no pattern syntax | the directory's own path |
+| Windows token and agent account (`openmoat run`) | access-list entries on a path | the directory's own path (a Windows name cannot hold `*`, `?` or `\`) |
+| Claude Code (`denyRead`, `allowRead`, `denyWrite`, `allowWrite`, `Read(//…)`, `Edit(//…)`) | its sandbox runtime reads `*`, `?` and `[…]` sets, no escape; `{`, `}`, `,` and a `]` that closes no set are text | `[*]`, `[?]` and `[[]` stay sets; `]`, `{`, `}` and `,` are written as themselves. A grant whose path holds `*`, `?`, `[` or `]` is not made: those paths stay closed to sandboxed commands, reported. On Linux the runtime hides such a read deny only for the files that exist when a command starts (`claude-code.linux-glob-names`) and drops such a write deny (`claude-code.linux-write-globs`); the hook still decides those calls |
+| Codex (`[permissions.moat]`) | a key with `*`, `?`, `[` or `]` is a globset glob, any other a path | a path where the name holds only `{`, `}` or `,`; otherwise a deny glob with the classes, which globset reads as the directory, and no read or write grant: those paths stay closed, reported |
+| Cursor (`sandbox.json`) | "paths and globs", with no documented syntax or escape | no grant for a path in such a directory: it stays closed to sandboxed commands, reported |
+
+`openmoat sandbox show` lists each of these losses and allowances for the agents' own
+sandboxes, and `openmoat run` for its backends; `openmoat policy compile` shows the
+compiled text they start from. A name without these characters gives the same settings
+and profiles as before.
+
+### What each agent's sandbox needs on Linux
+
+What each agent's documentation says its own Linux sandbox needs. The programs and user
+namespaces are in each host's spec (`SandboxSpec::linux_needs`), and `openmoat doctor`
+checks them ([USAGE.md](USAGE.md#can-the-agents-own-sandbox-start-commands-here-linux));
+the Landlock ABI has its own `landlock` row there:
+
+| Agent | Needs | Where it is missing | Source |
+|---|---|---|---|
+| Claude Code | `bwrap` (package `bubblewrap`) and `socat` on `PATH`; user namespaces as the user | with `failIfUnavailable` and no unsandboxed commands, its Bash commands fail | [Sandboxing](https://code.claude.com/docs/en/sandboxing), "Set up Linux and WSL2" |
+| Codex | user namespaces as the user; the first `bwrap` on `PATH`, else a bundled helper that needs them too | Codex warns when it starts, and its sandboxed commands cannot start | [Sandboxing](https://developers.openai.com/codex/sandboxing) |
+| Cursor | Linux 6.2 with Landlock v3, and unprivileged user namespaces | Cursor asks before running each command instead | [Run Modes](https://cursor.com/docs/agent/security/run-modes) |
+
+User namespaces are refused to a user where `user.max_user_namespaces` is `0`, where
+Debian's `kernel.unprivileged_userns_clone` is `0`, on Ubuntu 23.10 and later where
+`kernel.apparmor_restrict_unprivileged_userns` is `1` (the default) and the program has
+no AppArmor profile that allows them, and in containers and virtual machines that do not
+allow them. Each agent's documentation gives its own fix for Ubuntu, and they differ
+(each host's spec names it, `LinuxSandboxNeeds::apparmor`):
+
+- **Claude Code** ("Add an AppArmor profile for bubblewrap"): where it runs
+  `/usr/bin/bwrap`, write the profile its page gives to `/etc/apparmor.d/bwrap`
+  (`profile bwrap /usr/bin/bwrap flags=(unconfined) { userns, … }`), run `sudo systemctl
+  reload apparmor` and restart Claude Code; for any other `bwrap`, `sudo sysctl -w
+  kernel.apparmor_restrict_unprivileged_userns=0`.
+- **Codex**: load Ubuntu's `bwrap-userns-restrict` profile (on Ubuntu 24.04 from the
+  `apparmor-profiles` package, `/usr/share/apparmor/extra-profiles/bwrap-userns-restrict`;
+  Ubuntu 25.04's `apparmor` package ships it in `/etc/apparmor.d/`), and the `sysctl` as a
+  last resort.
+- **Cursor**: its desktop app needs no setup; remote environments and the standalone CLI
+  install Cursor's `cursor-sandbox-apparmor` package.
+
+`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` lifts the restriction for
+every program until the next reboot; the same line in a file under `/etc/sysctl.d/` keeps
+it.
+
+**`bwrap-userns-restrict` breaks Claude Code's sandbox (#784).** The profile attaches
+`bwrap` to `/usr/bin/bwrap` and stacks everything bubblewrap starts into `unpriv_bwrap`,
+which denies every capability (its own comment: so that "its children do not have
+capabilities"). bubblewrap still creates its namespaces, but Claude Code's seccomp step
+then makes a user namespace inside bubblewrap's and fails with `apply-seccomp: write
+/proc/self/setgroups (nested userns is capability-restricted; caller must provide
+CAP_SYS_ADMIN)`. The `sysctl` does not help: the profile applies whatever it says. This
+is what GitHub's `ubuntu-latest` runner loads. The fix is Claude Code's own profile in its
+place; both name their profile `bwrap`, so only one can apply. Disable Ubuntu's the way
+Ubuntu's AppArmor documentation disables a profile (`sudo ln -s
+/etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/`, then `sudo
+apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict`), write Claude Code's, reload
+AppArmor and restart Claude Code. Claude Code's profile lets `/usr/bin/bwrap` create user
+namespaces for Codex too.
+
+`openmoat doctor` reads which profile applies to `/usr/bin/bwrap`: from the kernel's
+list (`/sys/kernel/security/apparmor/profiles`) where the user may read it, which is
+usually root only, else from the files in `/etc/apparmor.d/` (less those linked in its
+`disable/`), which AppArmor loads at boot. With `bwrap-userns-restrict` there and the
+first `bwrap` on `PATH` being `/usr/bin/bwrap`, it warns for Claude Code even though
+bubblewrap creates its namespaces, and names the replacement above as the only fix; it
+also prints `kernel.apparmor_restrict_unprivileged_unconfined` when that is `1`. Where
+neither can be read, it says nothing about the profile.
+
+No policy setting leaves one agent's sandbox off: where an agent's sandbox cannot start,
+its hook still decides each call, and the fix is the machine's
+([LIMITS.md](LIMITS.md)).
+
 Network has two modes:
 
 - **Default:** each agent's own proxy enforces the allowlist.
@@ -274,7 +360,12 @@ the documentation, and the generated file has not yet been run under a Cursor bu
 
 `sandbox.json` has no key that denies a path. A read root with a denied path below it
 (`~/.cargo` holds `~/.cargo/credentials.toml`) is therefore left out, which is stricter
-and is listed as such, and what the policy denies by name inside the workspace
+and is listed as such; a system folder, outside your home directory with every denied
+path in it outside it too (`/etc` holds `/etc/shadow`), is granted whole, since nearly
+every command reads it, and its denied paths are listed as wider
+(`cursor.system-folder`): there the system's own file permissions keep them from you,
+and the hook still denies every call that names them. What the policy denies by name
+inside the workspace
 (`**/.env`, `.moat`, `.git`) stays readable and writable to sandboxed commands, listed
 as wider. Cursor itself keeps `.cursor/*.json`, `.claude/**/*.json`, `.vscode`,
 `.git/hooks`, `.git/config` and `.git/info/attributes` unwritable. With the
@@ -303,6 +394,10 @@ leaves `sandbox.json` alone and `openmoat status` reports Cursor as `hook only`.
 
 On Linux `openmoat run` starts the Isolated tier (below) by default where bubblewrap
 works, and the Lightweight tier otherwise (ADR-080). macOS has the Lightweight tier only.
+Windows has a preview tier that holds writes and the process tree only
+([below](#openmoat-run-on-windows-preview), ADR-115), and reads and the
+network too once `openmoat agent-account setup` made the agent an account of its own
+(ADR-129).
 
 | Linux, `openmoat run` … | bubblewrap works | bubblewrap missing or blocked |
 |---|---|---|
@@ -320,6 +415,10 @@ openmoat run --no-isolate --write ~/.claude --write ~/.claude.json -- claude
 The rows are in the audit log under the run's own session (`openmoat show`, host
 `moat-run`, tool `isolation`). On macOS `--no-isolate` changes nothing and writes nothing.
 
+On macOS `--isolate` and `--vm` start the same thing, a Linux guest of Apple's
+Virtualization framework (a preview, [below](#the-vm-boundary)); elsewhere `--vm`
+refuses.
+
 ## The run's boundary record
 
 Every `openmoat run` that starts an agent writes one more row to its audit session:
@@ -327,8 +426,11 @@ tool `boundary`, rule `run-boundary`, its reason the whole record as JSON (ADR-0
 It names the tier asked for and the tier that started, every downgrade (the tier, the
 network, and the project's top when `sandbox.project_top: writable` opened it) with why
 and whether the person chose it, how the network is held
-(`namespace`, `port_only`, or Seatbelt's `profile`), the Landlock ABI, whether tool
-commands get the hook relay token, and for each restriction whether the system has it
+(`namespace`, `port_only`, Seatbelt's `profile`, or on Windows `proxy_variables`, which
+the operating system does not hold), the Landlock ABI, whether tool
+commands get the hook relay token, the environment (`environment`: whether it is
+scrubbed and what chose that, the inherited names that pass, the names withheld and the
+names that hold a brokered placeholder, names only, ADR-105), and for each restriction whether the system has it
 (`available`), the run asks for it (`configured`), it is in force (`applied`) and a
 check after the agent started confirmed it (`tested`).
 
@@ -366,6 +468,78 @@ suite's.
 **On macOS** the row names the Seatbelt profile, configured; `sandbox-exec` reports
 nothing back and macOS has no `/proc`, so it is neither `applied` nor `tested`, and the
 row has no `launch` part. The profile is the one `openmoat sandbox show` prints.
+
+### The protection score and strict mode
+
+Each record carries a protection score (`score`, ADR-108): every kernel feature
+`openmoat run` can use on the platform has a weight, the weights add up to 100, and the
+score is the sum of those in force, with each missing one named and what brings it.
+Planned, a feature counts when the system has it and the run asks for it; after the
+start, only when the launch confirmed it.
+
+| Linux feature | Weight | | Linux feature | Weight |
+|---|---|---|---|---|
+| `landlock_filesystem` (ABI 4) | 25 | | `landlock_resolve_unix` (ABI 9) | 5 |
+| `landlock_tcp_port` (ABI 4) | 10 | | `landlock_udp` (ABI 10) | 5 |
+| `seccomp` | 15 | | `network_namespace` (bubblewrap) | 15 |
+| `no_new_privs` | 5 | | `isolated_view` (the Isolated tier) | 15 |
+| `landlock_scopes` (ABI 6) | 5 | | | |
+
+On macOS the Seatbelt profile is the whole 100: it holds files, the network (the
+proxy's address alone) and Mach services in one. On Windows (ADR-115) the weights are
+`restricted_token` 45, `job_object` 10, `wfp_network` 25, `windows_dns` 5 and
+`windows_read_deny` 15. A run under the token scores at most 55. A run as the agent account
+(ADR-129) counts `agent_account` in the token's place and `windows_read_deny` once its
+launch check confirmed the account, and `wfp_network` once its network filters were read
+back as setup recorded them: 95. The last 5 are the name lookups (`windows_dns`, ADR-135):
+Windows' DNS Client service sends them under its own account, which no filter of the
+agent account matches, so a lookup the agent asks for leaves the machine, and a lookup is
+all a name that carries data (`hostname-data`) needs. Nothing in OpenMoat holds them on
+Windows yet, so no Windows run is whole: `sandbox.strict: true` and `require.run:
+full-boundary` refuse every one there, and say so. The way out is to start the agent
+without them, or to run it in WSL2, under Linux's tier. Linux and macOS lose nothing for
+lookups: the seccomp filter refuses UDP and Unix sockets and Landlock lets TCP reach the
+proxy's port alone, and the Seatbelt profile allows the proxy's address and no resolver,
+so a lookup there fails (`run/bypass` tests it). Without the filters (an earlier setup, or
+a terminal that cannot read them back) a run as the account scores 70. A score compares runs on one system,
+not systems. The hook alone scores 0: an allowed call runs with your permissions. The
+VM boundary (ADR-128, ADR-146) has a table of its own: `vm_hypervisor` 35,
+`vm_proxy_network` 25, `vm_project_only` 20, `vm_guard_relay` 10 and `vm_image_pinned`
+10. On macOS a run in the guest scores what its record shows (each digest matched, no
+network device, only the run's folders shared, the guard's port served and the seccomp
+filter on the agent); elsewhere `openmoat run --vm` shows 0/100 with each named.
+
+```bash
+openmoat doctor                    # on Linux 7.1 with bubblewrap:
+                                   # protection  isolated    95/100; missing: landlock_udp (not on this system: needs Landlock ABI 10, Linux 7.2; …)
+                                   # protection  lightweight 80/100; missing: landlock_udp (…); isolated_view (…)
+                                   # protection  hook-only   0/100: no kernel feature is in force; …
+openmoat run --print-boundary -- gemini | tail -1      # protection score: 95/100; missing: …
+openmoat run --print-boundary --format json -- gemini | jq .score
+```
+
+`sandbox.strict: true` in your own policy (POLICY.md §9.7) makes `openmoat run` start
+only with the whole score: it refuses before anything starts when the plan lacks a
+feature (exit 64, naming each), `--print-boundary` prints the plan and then refuses the
+same way, and after the start a feature the launch did not confirm stops the agent and
+its processes, with a `deny` boundary row. On Linux that means the Isolated tier on
+Landlock ABI 10 (Linux 7.2) or later; on a kernel or system without it, strict mode
+refuses every run, which is what it is for. On Windows it refuses every run, since nothing
+holds name lookups there yet (`windows_dns`, ADR-135). A repository policy or a pack cannot
+set it. `require.run: full-boundary` (ADR-077) stays the lighter requirement: a sandbox and
+a network of the agent's own, whatever the kernel's newer steps, whose name lookups do not
+leave the machine; on Windows it too refuses every run, naming the same way out.
+
+```text
+$ openmoat run -- claude          # Windows, as the agent account, sandbox.strict: true
+openmoat: `sandbox.strict: true` in your policy: `openmoat run` starts only with every kernel feature of its protection score in force, and this run has 95/100; missing: windows_dns (name lookups leave the machine: …); nothing starts
+Windows: name lookups go through Windows' DNS Client service, … Start it without them, or run the agent in WSL2, where Linux's tier lets no lookup leave but through the proxy
+```
+
+An empty network allowlist is no network: the proxy refuses every host and every
+address no rule allows, the Landlock and Seatbelt rules reach only the proxy's port,
+and Claude Code's settings get an empty `allowedDomains` with `strictAllowlist`, never
+a missing list.
 
 ## `openmoat run` (Lightweight tier)
 
@@ -408,7 +582,7 @@ bubblewrap.
   C library falls back to `clone`) and joining an existing one (`setns`, so `nsenter`
   and a container runtime's `exec` fail), and refuses `pidfd_getfd` (copying an open
   file of another process; `pidfd_open` stays). Containers, bubblewrap and Chromium's own
-  sandbox cannot start inside. Windows refuses.
+  sandbox cannot start inside. Windows has its own preview tier (below).
 - **Newer Linux kernels (the Landlock ABI ladder, ADR-082).** `openmoat run` needs
   Landlock ABI 4 and adds what a newer kernel has beside the seccomp filter, never in
   its place, so an older kernel keeps exactly the protection above:
@@ -421,7 +595,7 @@ bubblewrap.
   | 7 | 6.15 | not used (kernel audit logging): OpenMoat's audit log records its own decisions |
   | 8 | 7.0 | not used (one ruleset for all threads): OpenMoat's proxy thread must stay outside |
   | 9 | 7.1 | used: a pathname Unix socket made outside the sandbox cannot be connected or sent to |
-  | 10 | 7.2 | not used yet (UDP): the `landlock` crate cannot ask for it; seccomp refuses UDP |
+  | 10 | 7.2 | used: every UDP bind, connect and send refused (ADR-108); no rule grants UDP, so no datagram (DNS to any resolver) leaves, beside seccomp's refusal of UDP sockets |
   | 11 | 7.3 | nothing to add (`no_new_privs` is set already) |
   | 12 | 7.4 | not used yet (capabilities, namespaces): seccomp refuses new namespaces |
 
@@ -449,6 +623,20 @@ bubblewrap.
   start there instead (exit 64); the default, `--netns=auto`, is the behaviour above.
   A policy with `require.run: full-boundary` ([POLICY.md §9.3](POLICY.md#93-requiring-openmoat-runs-full-boundary-requirerun))
   refuses there too, whatever `--netns` says.
+- **The environment.** With `sandbox.env: scrubbed`, `--scrub-env` or `require.run:
+  full-boundary`, the agent and everything it starts get only an allowlist of the
+  environment `openmoat run` was started from: what programs and builds need, the
+  agent's own variables from its spec, and the names you add
+  ([POLICY.md §9.6](POLICY.md#96-the-environment-openmoat-run-passes-on-sandboxenv),
+  ADR-105). The variables are gone from the process, so no spelling reads them, and the
+  environment of `openmoat run` itself, which still has them, is out of reach: the macOS
+  profile denies `kern.procargs*` and on Linux no grant covers `/proc` (the Isolated tier
+  also has its own process namespace). A brokered secret's variable holds its placeholder
+  in every mode. Off by default for now; `openmoat run --print-boundary` names what would
+  pass. The agents' own sandboxes are not scrubbed: Claude Code's settings can set a
+  variable but not remove one, and its `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` and Codex's
+  `shell_environment_policy` are documented but not yet tried against OpenMoat's hook,
+  so `openmoat init` writes neither (ADR-105 lists what they do).
 - **Files the launcher left open.** Landlock and Seatbelt check a path when it is
   opened, not a descriptor opened before, so a file, socket or directory that the
   shell, IDE or CI runner starting `openmoat run` left open (`exec 3<~/.ssh/id_rsa`)
@@ -675,10 +863,11 @@ bubblewrap.
   the temp directory for the session and names the files in the run's environment
   (`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `PIP_CERT`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`,
   `CARGO_HTTP_CAINFO`; `NODE_EXTRA_CA_CERTS` gets the certificate alone). Nothing is
-  added to the system's or the person's trust store, and the standalone `openmoat proxy`
-  of the Standard tier never terminates for a secret; it terminates only the hosts of
-  `requests:` entries it holds, for a Claude Code session whose `SessionStart` hook wrote
-  the same files to `$TMPDIR/moat-session-<id>-ca/` (POLICY.md §2.3, ADR-062). `~/.moat/proxy-ca/` itself stays out of reach
+  added to the system's or the person's trust store. The standalone `openmoat proxy`
+  of the Standard tier terminates the hosts of `requests:` entries it holds, and, with
+  `sandbox.proxy_tls_sessions: true`, those of `tls: terminate` secrets, only for a
+  Claude Code session whose `SessionStart` hook wrote the same files to
+  `$TMPDIR/moat-session-<id>-ca/` (POLICY.md §2.3 and §9, ADR-062, ADR-141 §4). `~/.moat/proxy-ca/` itself stays out of reach
   of sandboxed commands: `kernel-self` denies reading it, and every sandbox OpenMoat
   writes keeps it out (Seatbelt, Landlock and bubblewrap here, where the state directory
   is in no grant; Claude Code's `denyRead` and `Read(//…)` rules; Codex's and Cursor's
@@ -727,6 +916,267 @@ If the token is wrong, the connection fails or no answer comes within the hook's
 macOS and Linux (reading keys and credentials, writing outside the project, direct
 connections, DNS, symlinks out of the project, editing the policy), as CI asserts it on
 every pull request, with the Linux gaps marked.
+
+## The VM boundary
+
+The agent on a Linux kernel of its own, in a virtual machine (a VM: a whole computer
+the host's hypervisor emulates). It sees the project and the `--write` paths but no home
+folder and no `~/.moat`; it has no network device, so its one way out is a vsock port
+(a socket between the VM and the host) to OpenMoat's proxy; its hook reaches `openmoat
+guard` on the host over a second vsock port; and the guest image is pinned by digest in
+your policy (`sandbox.vm`, POLICY.md §9.8). OpenMoat downloads no image.
+
+| System | `openmoat run --vm` / `--isolate` |
+|---|---|
+| macOS 12 or later | **preview**: both start the guest with Apple's Virtualization framework (ADR-146); `--isolate` is macOS's Isolated tier, `--vm` the same boundary's name across systems |
+| Linux | `--vm` refuses (exit 64) and names what it would use (Firecracker or cloud-hypervisor on KVM, ADR-128, not built); `--isolate` stays bubblewrap |
+| Windows | both refuse |
+
+Neither starts by default and neither falls back to another tier: where the guest cannot
+start, the run refuses (exit 64) and says why.
+
+### On macOS (preview)
+
+`openmoat run --isolate -- <agent>` (or `--vm`):
+
+1. reads each file `sandbox.vm.image` names and compares its SHA-256 with the pinned one;
+   a missing file or a mismatch refuses, and nothing boots;
+2. builds the kernel's command line: OpenMoat's own part (`console=hvc0 root=/dev/vda
+   rootfstype=ext4 ro init=/usr/lib/openmoat/openmoat`), your `cmdline`, then OpenMoat's
+   init arguments; a `cmdline` that sets `init=`, `rdinit=`, `root=`, `rootfstype=`,
+   `rw` or `--` is refused, by `openmoat policy lint` and again by the run;
+3. starts the guest with `sandbox.vm`'s memory and CPUs, the root image attached
+   read-only, the project, each `--write` path and the folders of the proxy CA's files
+   and the credential helpers shared by virtiofs at the same paths, and no network
+   device;
+4. inside, OpenMoat's Linux build is the first process (`openmoat vm-init`): it reads
+   the run's settings from a read-only share and unmounts it, mounts the shares, hides
+   the paths the policy denies inside them as the Isolated tier on Linux does (a denied
+   file or folder under a blank no one may open, a denied write bound read-only, a
+   placeholder for a denied name that does not exist yet, removed after the run while
+   still as made), serves the proxy's port on the guest's loopback, and starts the
+   agent as your user id with the Linux tier's Landlock rules and seccomp filter;
+5. the agent's hook runs the guest's `openmoat guard`, which sends each call over the
+   guard's vsock port to this run, with the run's token; a guard that cannot reach it
+   denies the call;
+6. the guest's console is your terminal; when the agent exits, the guest reports the
+   exit code and powers off, and `openmoat run` exits with it.
+
+The image is yours to build: a Linux 6.7 or later kernel with virtio block, console,
+vsock and virtiofs built in, Landlock and seccomp; an ext4 root image with
+OpenMoat's Linux build of the same release at `/usr/lib/openmoat/openmoat`, `/bin/sh`,
+`/run` and `/tmp`, and the agent with what it needs to run (the agent is looked up by
+name on the guest's `PATH`, and OpenMoat should be there as `openmoat` too). In the
+guest `PATH`, `TMPDIR` and `SHELL` are the guest's own; the agent's other variables are
+what any run passes on. Your home folder's path exists in the guest, empty and in
+memory, with only the `--write` paths below it shared (`--write ~/.claude` brings the
+agent's settings and its OpenMoat hook, kept read-only as on Linux); where your hook
+settings name the host's `openmoat` by its path, that path leads to the guest's build.
+The macOS binary must carry the `com.apple.security.virtualization` entitlement. The
+release binaries do not carry it yet, so sign the binary you run yourself:
+`codesign --force --sign - --entitlements
+crates/openmoat-cli/macos/openmoat.entitlements <binary>` (the same step
+`scripts/ci/sign-macos-vm.sh` runs).
+
+Limits of the preview: a resize of your terminal is not passed on; a denied name
+created during the run where no placeholder stood is not hidden (as on Linux); two runs
+in one project at once each make and remove their own placeholders; `--listen` is not
+offered. The guest has booted with the reference image below on an Intel Mac, running a
+test command; a real agent in it and Apple silicon Macs have not been tried yet (ADR-146
+"Evidence").
+
+The boundary record (`openmoat run --verbose`, the audit row) has a `vm` section: the
+monitor, memory, CPUs, each image file with its digest and whether it matched, the
+shared folders, how many denied paths the guest covers, the vsock ports and the time
+from the start to the launch report; the run is scored with the VM table.
+
+### Build a reference image (preview)
+
+The repository has a recipe for an image that meets the list above, for Intel Macs
+(`x86_64`). Like the boundary itself it is a preview; it booted on an Intel Mac on
+2026-11-30 (ADR-146 "Evidence"). Two
+commands, run in your own terminal from the repository (not inside a command sandbox:
+the guest needs the Mac's hypervisor, the part of macOS that runs virtual machines):
+
+```bash
+scripts/vm/build-image.sh ~/openmoat-vm      # add --check to only check the tools
+scripts/vm/boot-test.sh ~/openmoat-vm
+```
+
+`build-image.sh` does, in order:
+
+1. **Checks the tools** and prints the command for each one missing; it installs nothing
+   itself. It needs `zstd` and `e2fsprogs` from Homebrew (`e2fsprogs` makes an ext4
+   image, the Linux file system the guest's root uses, from a folder, without root);
+   `zig`, a C compiler and linker that can build for Linux from a Mac (OpenMoat includes
+   two C libraries, SQLite and ring); `cargo-zigbuild`, which has Rust's build tool use
+   zig; and Rust's `x86_64-unknown-linux-musl` target (musl is a C library that can be
+   linked into the program, so it runs with nothing else installed). Homebrew has no
+   Intel build of `zig` and the newer releases need macOS 13, so the script prints the
+   commands to fetch zig 0.13.0 from ziglang.org and check its digest. `--check` stops
+   after this step and downloads nothing.
+2. **Downloads two files from pinned addresses** and compares each one's SHA-256 (a
+   digest: any changed byte gives another value) with the value written at the top of
+   the script; a mismatch stops it. The kernel comes from Kata Containers' 4.4.0 release
+   (Linux 6.18.62; Kata is a project that runs containers in small VMs, and Apple's own
+   `container` tool uses its kernel). The root folder is Alpine Linux 3.24.4's
+   "minirootfs", a minimal Linux system of about 3.7 MB with `/bin/sh`.
+3. **Checks the kernel's build settings** (`kernel.config` in the output folder): each
+   device and feature of the list above must be built into the kernel, not a loadable
+   module, since the image holds no modules and the init loads none; Landlock must be in
+   the kernel's list of active security modules (`CONFIG_LSM`), so no `lsm=` is needed
+   on the command line; and the kernel must be Linux 6.7 or later. If any is missing it
+   names it and stops: OpenMoat does not boot a guest without Landlock or seccomp.
+4. **Builds OpenMoat for Linux** from the same checkout, so the guest's build and your
+   Mac's are the same release, as one program with no outside libraries.
+5. **Assembles the root folder:** Alpine's files, OpenMoat at
+   `/usr/lib/openmoat/openmoat` (the guest's first process), links to it as `openmoat`
+   and `moat` on the guest's `PATH`, and empty `/run`, `/tmp`, `/proc`, `/sys` and `/dev`
+   folders for the init to mount over.
+6. **Makes `rootfs.ext4`** from that folder, sized to its contents and 64 MiB more, then
+   sets every file's owner to root inside the image (it was made by your user, not root)
+   and adds `/dev/console`, so the kernel's first messages reach the init. `e2fsck`, the
+   ext4 checker, must find it clean.
+7. **Prints the `sandbox.vm` block** for your policy, with the absolute paths and digests
+   of `vmlinuz` and `rootfs.ext4`, 512 MiB of memory and one CPU, and saves it as
+   `sandbox-vm.yaml` in the output folder.
+
+`boot-test.sh` builds OpenMoat for your Mac, signs a copy (`bin/openmoat` in the image
+folder) with the Virtualization entitlement as above, and runs OpenMoat's own boot test
+(`a_named_image_boots_and_the_agent_runs_in_the_guest`) with the image. The test installs
+OpenMoat in a throwaway home, pins the image there, and runs `openmoat run --vm -- sh -c
+…`; it passes when the command ran on Linux, wrote a file in the project, and could not
+read the project's `.env`. The script prints PASS or FAIL and the log's path
+(`boot-test.log` in the image folder); `OPENMOAT_TEST_VM_MEMORY_MIB` changes the guest's
+memory. On a two-core Intel Mac the first build of each takes tens of minutes; the output
+folder needs about 200 MB, and the builds' `target` folders a few GB.
+
+```text
+$ openmoat run --vm -- claude          # on Linux
+openmoat run --vm: the VM boundary is built on macOS only (ADR-146); on this system it cannot start an agent (ADR-128); nothing was started.
+  this system would use: KVM (`/dev/kvm`), for Firecracker or cloud-hypervisor
+  sandbox.vm: not set in your policy (the image to boot)
+  score: 0/100; missing: vm_hypervisor (not built on this system (ADR-128; macOS has it, ADR-146): a VM monitor: …); …
+Use `openmoat run -- <agent>` for the OS sandbox (`openmoat doctor` shows its score). Docs: docs/SANDBOX.md "The VM boundary"
+```
+
+### Try it
+
+Nothing here boots or downloads anything; the files are throwaway and are only hashed:
+
+```bash
+mkdir -p /tmp/om-vm && cd /tmp/om-vm
+printf 'kernel' > vmlinux; printf 'root' > rootfs.ext4
+k=$(shasum -a 256 vmlinux | cut -d' ' -f1); r=$(shasum -a 256 rootfs.ext4 | cut -d' ' -f1)
+printf 'version: 1\nsandbox:\n  vm:\n    image:\n      kernel: { path: /tmp/om-vm/vmlinux, sha256: %s }\n      rootfs: { path: /tmp/om-vm/rootfs.ext4, sha256: %s }\n' "$k" "$r" > vm.yaml
+openmoat policy lint vm.yaml                          # ok
+printf 'version: 1\nsandbox:\n  vm:\n    image:\n      kernel: { path: vmlinux, sha256: %s }\n      rootfs: { path: /tmp/om-vm/rootfs.ext4, sha256: %s }\n' "$k" "$r" > bad.yaml
+openmoat policy lint bad.yaml                         # refused: sandbox.vm.image.kernel.path
+printf 'version: 1\nsandbox:\n  vm:\n    image:\n      kernel: { path: /tmp/om-vm/vmlinux, sha256: %s }\n      rootfs: { path: /tmp/om-vm/rootfs.ext4, sha256: %s }\n      cmdline: "init=/bin/sh"\n' "$k" "$r" > init.yaml
+openmoat policy lint init.yaml                        # refused: sandbox.vm.image.cmdline
+cd / && rm -rf /tmp/om-vm                             # undo
+```
+
+## `openmoat run` on Windows (preview)
+
+> [!WARNING]
+> **Both Windows ways are previews, and two things are missing today:**
+> - **No real agent has run under them yet** (#135). The tests start `cmd.exe`, not a
+>   real Claude Code, Codex or other agent, and the weekly run of the real agents under
+>   `openmoat run` covers Linux and macOS only, so `init`'s sandboxed-start question
+>   defaults to no on Windows.
+> - **Name lookups leave the machine,** even as the agent account: Windows' DNS Client
+>   service makes them under its own account. A run scores at most 95/100
+>   (`windows_dns` missing), and `sandbox.strict: true` and `require.run: full-boundary`
+>   refuse every Windows run (ADR-135).
+>
+> Claude Code's and Cursor's own sandboxes do not run on native Windows at all
+> ([Host sandboxes](#host-sandboxes-standard-tier)). For full OS confinement, run the
+> agent and `openmoat` inside WSL2.
+
+On native Windows `openmoat run` starts the program in one of two ways, both previews.
+Until `openmoat agent-account setup` has run, it starts it under a **write-restricted
+token**, in a **job object**, with the proxy variables pointing at the run's proxy
+(ADR-115): that holds writes and the process tree, and nothing else, as this section
+describes. After the setup it starts it as the agent's own account, which holds reads and
+the network too ([As the agent account](#as-the-agent-account-reads-and-the-network-held-too-preview-adr-129), ADR-129).
+
+```powershell
+openmoat run --write $HOME\.claude -- claude          # the agent's .exe, not an npm .cmd shim
+openmoat run --print-boundary -- claude               # the plan: score 55/100, what is missing
+openmoat doctor                                       # protection  lightweight 55/100; missing: wfp_network (…); windows_dns (…); windows_read_deny (…)
+```
+
+| What | On Windows |
+|---|---|
+| Writes outside the project, the run's temp directory and `--write` paths | refused by the token. Windows checks a write against the person's SIDs and again against the token's restricting SIDs (`Everyone`, the logon session's, one for the agent's own objects, one per write root); only the roots grant their SID |
+| `.git`, `.moat`, the editors' and CI folders at the project's top | refused: a deny entry for the root's SID on each one that exists when the run starts, and `DELETE` denied on the folders above it |
+| The same names deeper in the project, globs (`*.code-workspace`), places made later | **the hook's alone**; the run's report (`--verbose`) names them |
+| Anything whose access list grants `Everyone` write | writable, as in Codex's Windows sandbox |
+| Reads | **not restricted**: a write-restricted token is checked on writes only. Secrets, other agents' logins and OpenMoat's state are readable to commands; every read deny rule is the hook's alone |
+| Network | **not held by the operating system**: `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` send programs that honour them through the run's proxy; one that ignores them connects directly. The record says `proxy_variables`; `--netns=require` and `require.run: full-boundary` refuse |
+| Processes | the agent starts suspended and inherits only its three standard handles; it is put in a job that no process may leave and that ends every process in it when the run ends; its token and job are read back before it runs (the boundary row's `launch`) |
+| Batch files | refused: `cmd.exe` reads a `.bat`/`.cmd` file's arguments by its own rules. Start the agent's `.exe`, or `node` with the package's script |
+| Tool-shell wrapper (ADR-075) | none: tool commands keep the hook relay token, and the record says so |
+| `--isolate` | refused: there is no Isolated tier on Windows |
+
+**The access-list entries are kept.** The first run in a folder adds one inherited entry
+for that folder's own SID (`S-1-5-21-…`, derived from its path), which Windows hands to
+every file below; in a large tree that takes a while once, and the run says so. Later runs
+find it and change nothing. The SIDs belong to no account, so the entries give no one
+else anything; `icacls <folder>` lists them. A write root at or inside OpenMoat's state
+directory is refused, whose list stays exactly the two entries `init` set (ADR-083).
+
+**Hooks inside the run.** A hook the agent starts can read the state directory but not
+write the audit log, so the guard opens the lock for writing and, when that is refused
+and its own token is restricted, has the run decide the call (ADR-028); a variable or a
+setting cannot make a token restricted.
+
+`openmoat mcp wrap` does not put MCP servers under this tier by default (most start
+through `npx`, a batch file); `openmoat mcp wrap --sandbox` asks for it.
+
+**Why the token holds no network and no reads** ([ADR-124](adr/ADR-124-windows-network-and-reads-not-yet.md)).
+Adding a Windows Filtering Platform filter needs administrator rights, which `openmoat
+run` does not have, and no documented filter condition picks out one run's processes
+under a write-restricted token. That token is checked on writes only, so it cannot deny
+a read without denying the person too. Both need the agent to run as an account that is
+not the person's: the agent account below.
+
+### As the agent account: reads and the network held too (preview, ADR-129)
+
+`openmoat agent-account setup`, run once from an administrator terminal, makes a local
+account `openmoat-<you>` for agents. After that every `openmoat run` starts the agent as
+that account instead of under the token, as long as `openmoat agent-account status` finds
+the system as setup left it (otherwise the run warns and uses the token).
+
+```powershell
+openmoat agent-account setup                      # administrator terminal, once
+openmoat run -- claude                            # any terminal: the agent runs as openmoat-<you>
+openmoat run --print-boundary -- claude           # agent_account, wfp_network, windows_read_deny: 95/100 (windows_dns missing), network wfp_account
+openmoat agent-account status                     # exit 1 when the system differs from the record
+openmoat agent-account remove                     # administrator terminal: undoes all of it
+```
+
+| What | As the agent account |
+|---|---|
+| The account | a standard user taken out of every local group, so it holds only what `Authenticated Users`, `Everyone` and entries naming it grant; interactive logon only (network, remote desktop, service and batch logon denied); hidden from the sign-in screen; its random password is shown to no one and kept encrypted for you with DPAPI in `~/.moat/agent-account/` |
+| Your profile | one inherited entry lets the account read and run in it; Windows hands it to every file below once, which takes a while in a large profile. `~/.moat` keeps its own list of you and `SYSTEM` (ADR-083), so the account cannot read it |
+| Writes | the account gets one inherited write entry on the project, the run's temp directory and `--write` paths, and deny entries on the places the token holds (`.git`, `.moat`, …); everything else in your profile is read-only to it. Outside the profile the system's own lists apply, as for any standard user |
+| Reads | each read deny of the policy that names one place in your profile or a write root that exists when the run starts (`~/.ssh`, `~/.aws`, other agents' logins) gets a deny entry for the account, so Windows refuses the read. The running agent's own login is left out. Globs, places made later and places outside your profile stay the hook's; the run's report names them. Each run takes out the denies the last one set that it does not need |
+| Network | **held by Windows Filtering Platform filters** that setup installs for the account: a persistent OpenMoat provider and sublayer, and at the connect, listen and receive-accept layers (IPv4 and IPv6) a block whose user condition names the account, so every connection and listen of its processes is refused, whether or not a program honours `HTTP_PROXY`. A permit of higher weight lets it reach `127.0.0.1` and `::1` on a range of eight ports setup chooses and records; the run's proxy listens on the first free one and checks it holds that port itself. The record says `wfp_account`. `openmoat run --listen` stays refused |
+| Name lookups | **not held**: they go through Windows' DNS Client service, which resolves under its own account, so a lookup the agent asks for leaves the machine. The record names it as a `dns` downgrade, the score lacks `windows_dns`'s 5 points (95/100), and `sandbox.strict: true` and `require.run: full-boundary` refuse the run (ADR-135). Without strict mode the run starts |
+| An earlier setup without filters | `openmoat agent-account status` says so; `openmoat agent-account setup` again, from an administrator terminal, adds them. Until then the network is held as under the token (`proxy_variables`) and the run scores 70 |
+| Git | the project's files are yours, so the run adds `safe.directory` for the project through `GIT_CONFIG_*` |
+| Hooks | a hook the agent starts runs as the account and cannot open the lock for writing; the guard relays its call to the run when its token's user is a SID setup registered under `HKLM\SOFTWARE\OpenMoat`, where only an administrator can write |
+| Start | `CreateProcessWithLogonW` (the Secondary Logon service) starts the agent suspended with the account's profile; it is put in the run's job, and its token's user and its job are read back before it runs. The command line may be at most 1024 characters |
+
+Files the agent creates are owned by the account; you keep full access through the
+project's own entries. Another local user's programs listening on the permitted ports
+are reachable to the account; the range is outside the ports common servers use.
+`openmoat agent-account remove` deletes the filters, the sublayer and the provider, every
+entry the record names, the sign-in and relay values, the logon rights, the account's
+profile and the account; `netsh wfp show filters` lists the filters while they are there.
+It is a preview: no real agent has run under it yet.
 
 ## `openmoat run --isolate` (Isolated tier, Linux)
 
@@ -780,14 +1230,11 @@ unprivileged user namespaces; on Ubuntu 24.04 AppArmor restricts them unless
 --isolate` refuses (exit 64) and never falls back to the Lightweight tier; a plain
 `openmoat run` says why and starts the Lightweight tier, on record (above).
 
-macOS: tracked in [ADR-023](adr/ADR-023-isolated-tier-macos.md), first stub ships
-here. On macOS `openmoat run --isolate` refuses with exit 64 and names what is missing:
-Apple's `container` CLI if the toolchain is not installed (install hint included),
-or "not yet implemented, see ADR-023" when it is. The ADR picks Apple's
-`containerization` toolchain for the implementation (its note of 2026-10-12 corrects
-what it assumed about that toolchain and lists open questions) and lists the follow-up PRs
-under [#175](https://github.com/crocodile-labs/openmoat/issues/175). Never a silent
-fallback to the Lightweight tier.
+macOS: `openmoat run --isolate` starts the agent in a Linux guest of Apple's
+Virtualization framework, a preview ([The VM boundary](#the-vm-boundary),
+[ADR-146](adr/ADR-146-macos-vm-boundary.md), which supersedes ADR-023's choice of
+Apple's `container` CLI). It needs the image your policy pins in `sandbox.vm` and
+refuses (exit 64) without one. Never a silent fallback to the Lightweight tier.
 
 Limits:
 
@@ -817,20 +1264,131 @@ OS sandbox: openmoat run --write ~/.gemini -- gemini (docs/SANDBOX.md)
 
 | Agent | Command (macOS 13 or later; Linux adds `--isolate`) |
 |---|---|
-| GitHub Copilot CLI | `openmoat run --write ~/.copilot --write ~/Library/Caches/copilot -- copilot` (`~/.cache/copilot` on Linux) |
+| GitHub Copilot CLI | `openmoat run --write ~/.copilot --write ~/Library/Caches/copilot -- copilot` (`~/.cache/copilot` on Linux; the directory `COPILOT_CACHE_HOME` names where it is set) |
 | Gemini CLI | `openmoat run --write ~/.gemini -- gemini` |
 | pi | `openmoat run --write ~/.pi/agent -- pi` |
-| OpenCode | `openmoat run --write ~/.local/share/opencode -- opencode` |
 | Hermes Agent | `openmoat run --write ~/.hermes -- hermes` |
-| Cline CLI | `openmoat run --write ~/.cline -- cline` |
-| goose | `openmoat run --write ~/.local/share/goose --write ~/.local/state/goose -- goose` |
-| Antigravity CLI | `openmoat run --write ~/.gemini/antigravity-cli -- agy` |
+| goose | `openmoat run --write ~/.local/share/goose --write ~/.local/state/goose -- goose` (the run also lets it read its configuration directory and `~/.agents/plugins`, [below](#what-the-run-adds-for-the-agent)) |
+| Qwen Code | `openmoat run --write ~/.qwen -- qwen` |
+| Crush | `openmoat run --write ~/.local/share/crush --write ~/.cache/crush -- crush` |
+| OpenClaw | `openmoat run --listen 18789 --write ~/.openclaw -- openclaw gateway` ([below](#openclaw-under-openmoat-run)) |
 
-On macOS before 13, on Windows, and on Linux without a network namespace (where
-`openmoat run` refuses a `--write` path outside the project) those commands name why
-there is none. OpenClaw and the Continue CLI get no command: OpenClaw's Gateway serves a
-local port, which the sandbox does not allow, and which directories `cn` writes was not
-checked.
+On macOS before 13 and on Linux without a network namespace (where `openmoat run`
+refuses a `--write` path outside the project) those commands name why there is none. On
+Windows they start the preview tier, which holds writes, and after `openmoat
+agent-account setup` also denied reads in your profile and the network but name lookups
+([below](#openmoat-run-on-windows-preview)); start the agent's `.exe`,
+not an npm `.cmd` shim. OpenClaw gets no command on Windows, whose tier cannot hold a
+listening port to loopback. The Continue CLI gets none: which directories `cn` writes was
+not checked.
+
+Three agents get no command, and `openmoat status` says why (ADR-147):
+
+- **Antigravity CLI** listens on a loopback port the kernel picks (`127.0.0.1:0`) for
+  itself and stops when that is refused. `openmoat run` refuses every listen but
+  `--listen`'s one fixed port: on macOS no Seatbelt filter keeps such a port to loopback
+  ([ADR-122](adr/ADR-122-macos-listen-stays-refused.md)), and on Linux the agent would also
+  need to connect to any port, which leaves the network namespace as the run's only
+  network rule.
+- **Cline CLI** and **OpenCode** are Bun single-file executables, which stopped at start
+  under `openmoat run` on Linux and macOS in the weekly job. On Linux the likely cause is
+  the read of `/proc/self/maps` that those Bun releases (1.4.2 and 1.4.4) make at start,
+  through glibc, to find the main thread's stack, which the run refuses; granting `/proc` would show the agent's environment and other
+  processes' command lines, so it is not done. The macOS cause is not known.
+
+You can still type a command for them yourself; the hook applies to every call either way.
+
+#### What the run adds for the agent
+
+When it starts an agent OpenMoat knows, `openmoat run` adds to the sandbox's read roots,
+never to what may be written:
+
+- the directories the agent's spec says it reads to start (`run_reads`): goose's
+  configuration directory, which it checks at start, and `~/.agents/plugins`, where
+  OpenMoat's goose hook is. Neither is writable: a command that rewrote them could turn the
+  hook off. goose cannot save a permission you grant it during a confined session;
+- on macOS, the active developer directory (`DEVELOPER_DIR`, else what `xcode-select -s`
+  chose), the whole `.app` for an Xcode: `make`, `git`, `clang` and the other tools in
+  `/usr/bin` load `libxcrun.dylib` from it and fail without it.
+
+A directory that is `/`, holds your home or OpenMoat's state directory, or lies inside the
+state directory is never added; deny rules still win over the added roots.
+
+For a host that strips its hooks' environment (Gemini CLI in a CI job, or with its
+variable redaction on), the run also sets the hook relay's variables under the prefix that
+host always keeps (`GEMINI_CLI_MOAT_GUARD_SOCKET`, `GEMINI_CLI_MOAT_GUARD_TOKEN`), and the
+guard reads them there. The tool-shell wrapper and MCP servers lose those names too.
+
+`openmoat status` lists each agent with a command and no sandboxed-start shim under
+`Needs your attention` (ADR-108): `hook only: no OS boundary`, with that one command as
+the fix. A warning: the status stays healthy. Its `Agents` row carries the protection
+score as the agent starts here (`protection 0/100`, or `N/100 with sandboxed start`).
+`openmoat init` asks per agent, with the score it has and would have, whether typing the
+agent's name should start it confined (ADR-106, ADR-108 §8), and `openmoat confine
+<agent>` or `--off <agent>` turns that on or off later. The answer on Enter is no, unless
+both hold (ADR-136): `openmoat run` scores 100/100 here, and the real agent passed
+OpenMoat's weekly run under `openmoat run` on this system (Linux or macOS), as its host
+spec records (`weekly.confined_run_checked`, with the run). One line before each question
+says which default applies and why:
+
+```text
+                   default no: the real pi has not yet passed OpenMoat's weekly run under `openmoat run` on Linux
+  pi               hook only 0/100 → openmoat run 100/100: typing `pi` starts it confined?  [y/N/d]
+```
+
+goose and GitHub Copilot CLI have that evidence on Linux and macOS, and Gemini CLI on
+Linux, where the weekly job runs it
+([run 46683097482](https://github.com/crocodile-labs/openmoat/actions/runs/46683097482));
+every other agent's default is no. The default is yes only where the score is also 100:
+on GitHub's Ubuntu runner the score was 85, because that kernel lacks the newest Landlock
+features, so there the default stays no. With a default of yes the
+question reads `[Y/n/d]` and Enter is a yes; `--yes`, `--hooks-only`, `--format json`, a dry
+run and a run with no person at a terminal still ask nothing and write no shim. `openmoat
+confine` prints the same evidence on each agent's line, and `openmoat status` in its `hook
+only: no OS boundary` row (`score.confined_run_checked` in `--format json`).
+
+#### The weekly run of the real agents under `openmoat run`
+
+The weekly `latest agents` job (`scripts/ci/latest-agents/README.md`) starts each agent it
+drives a model call through with the command `openmoat status` prints for it, the one
+`openmoat confine` writes into its shim, and asks it for one call, `make test`, which the
+hook allows. The project's Makefile reads a project file into a new one, then reads the
+decoy key `~/.ssh/id_rsa` outside the project, which only the operating system can refuse.
+The step passes when the run's boundary row is there, the new file is written and the read
+was refused; it fails the job whenever the decoy's text gets out. For the job only, its
+policy adds the agent's install, Node.js and OpenMoat's binary as read roots, and its build
+(`confined-fake-model`, in no release) lets the run's proxy reach the job's fake model API
+on loopback. What a pass shows and what it does not is in
+[ADR-136](adr/ADR-136-confined-runs-of-the-real-agents.md).
+
+#### OpenClaw under `openmoat run`
+
+OpenClaw's tools run in its Gateway, a server on one local port (`--port`, then
+`OPENCLAW_GATEWAY_PORT`, then `gateway.port` in `openclaw.json`, then 18789, per
+<https://docs.openclaw.ai/gateway>). `openmoat run --listen PORT` lets the confined
+processes bind and accept on that one port, on loopback only (ADR-108 §7):
+
+| Where | How the port is held |
+|---|---|
+| macOS | refused: Seatbelt's `localhost:PORT` filter lets a bind to every address (`0.0.0.0`) on the port through too, so the port could be reachable from the network; no other filter form excludes that address, and sockets `openmoat run` could hold on it would end with the run while a process the agent left behind keeps its sandbox ([ADR-122](adr/ADR-122-macos-listen-stays-refused.md)); the macOS Isolated tier (a guest, ADR-146) does not offer `--listen` yet |
+| Linux, Isolated tier or Lightweight with bubblewrap | Landlock grants a bind to that port alone, inside the agent's own network namespace whose only interface is loopback; `openmoat run` listens on this machine's `127.0.0.1:PORT` and forwards each connection in through a Unix socket only `moat isolated` can use |
+| Linux without a network namespace | refused: Landlock restricts a bind by port only, on every address, so the port would be open to the network |
+| Windows | refused: under the token the tier holds the network by the proxy variables alone, and the agent account's filters refuse every listen |
+
+`openmoat status` finds the port as OpenClaw does and prints the command; with
+`OPENCLAW_PROFILE` set and no port named, it offers none and says why. Started with no
+`--listen`, `openmoat run -- openclaw` says the Gateway will not be able to listen.
+
+What changes for OpenClaw's clients: the browser Control UI, the apps and an `openclaw
+tui` started outside reach the Gateway as before. Inside a sandbox nothing reaches it:
+the sandbox's only destination is the proxy, which refuses loopback. So a sandboxed-start
+shim confines `openclaw gateway` (with or without options) alone; every other
+`openclaw` command, `openclaw gateway status` included, starts the real program as
+before, under the hook. Not covered: the browser tool's control service, which listens on
+a port of its own (the browser tool does not start inside `openmoat run`), and a Gateway
+installed as a service (`openclaw onboard --install-daemon`), which launchd or systemd
+starts with the hook only. A port already in use stops a Linux run before the Gateway
+starts.
 
 What the command does not do for you:
 
@@ -840,8 +1398,12 @@ What the command does not do for you:
   Antigravity CLI) cannot be read inside; use an API key.
 - These directories come from each agent's documentation. A directory it does not name
   shows up as a refused write when the agent runs; add it with another `--write`.
-- CI starts a stand-in named as each agent with exactly this command; no real agent has
-  been run under it here. The Antigravity CLI has not been run at all.
+- CI's end-to-end tests start a stand-in named as each agent with exactly this command. The
+  weekly job's confined step (above) starts the real agents with it; no run of that step
+  has passed yet, so no agent's spec records one. Its first run found what ADR-147
+  records: a cache directory moved by a variable, directories an agent only reads, the
+  developer directory on macOS, the relay's variables for a host that strips them, and
+  three agents that cannot start under the run.
 - A wrapped MCP server does not start inside `openmoat run` (ADR-049); its calls could not
   be checked there. `openmoat status` says so when the agent has one. An unwrapped server
   runs inside the agent's own sandbox.
@@ -853,7 +1415,7 @@ does not give it:
 
 1. Its installation directory readable: it is a script that starts the Node.js and
    JavaScript files beside it. Add `~/.local/share/cursor-agent` to
-   `sandbox.read_roots` (`openmoat edit`).
+   `sandbox.read_roots` (`openmoat policy edit`).
 2. Its API host allowed: add an allow rule with `net: ["api2.cursor.sh"]`. The
    audit log names any other host the proxy refused.
 3. Its state directory writable, and credentials from `CURSOR_API_KEY`: on macOS

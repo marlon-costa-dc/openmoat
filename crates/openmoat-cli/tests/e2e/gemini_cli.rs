@@ -67,15 +67,16 @@ fn init_adds_one_named_before_tool_entry() {
         "{hook}"
     );
     let before = fs::read_to_string(settings(&sb)).unwrap();
-    let again = sb.moat_as_person(&["init", "--yes"]);
+    let again = sb.moat(&["init", "--yes"]);
     assert_eq!(again.status.code(), Some(OK), "{}", text(&again));
     assert_eq!(fs::read_to_string(settings(&sb)).unwrap(), before);
 }
 
 #[test]
 fn a_secret_upload_is_denied() {
-    // On Windows Gemini CLI runs commands in PowerShell, which OpenMoat leaves
-    // unparsed (`unparseable`, a defer), as for Claude Code's PowerShell tool.
+    // On Windows Gemini CLI runs commands in PowerShell, which OpenMoat reads
+    // with its PowerShell reader (ADR-144); this fixture's POSIX line is checked
+    // on the other systems.
     if cfg!(windows) {
         return;
     }
@@ -136,7 +137,7 @@ fn allow_review_and_no_decision_reach_gemini_as_its_own_shapes() {
     );
     let (code, reply) = guard(&sb, &review);
     assert_eq!(code, Some(OK), "{reply}");
-    // PowerShell on Windows: left to Gemini CLI unparsed, as above
+    // PowerShell on Windows: read by the PowerShell reader, as above
     if !cfg!(windows) {
         assert_eq!(reply["decision"], "ask");
         assert!(reply["systemMessage"].to_string().contains("git-internals"));
@@ -357,4 +358,72 @@ fn a_workspace_search_is_decided_over_the_directories_the_settings_name() {
         &payload(&sb, "grep_search", &json!({ "pattern": "x" })),
     );
     assert_eq!(reply["decision"], "ask", "{reply}");
+}
+
+/// Gemini CLI strips its hooks' environment in a CI job or with redaction on,
+/// and keeps only names that start `GEMINI_CLI_` (ADR-147). Under `openmoat
+/// run`, a hook whose plain relay variables are gone still reaches the run
+/// when the run started Gemini CLI, and is decided there; started as another
+/// program, the same hook cannot reach it and is denied without a decision.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_hook_with_its_relay_variables_stripped_reaches_the_run() {
+    use crate::common::output;
+    use crate::run::LIGHTWEIGHT;
+    use crate::run::confined::ran;
+
+    let parent = if cfg!(target_os = "linux") {
+        std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+    } else {
+        std::env::temp_dir()
+    };
+    let sb = Sandbox::bare_in(&parent, &[&dir_of(Host::GeminiCli)]);
+    let init = sb.moat(&["init", "--yes"]);
+    assert_eq!(init.status.code(), Some(OK), "{}", text(&init));
+    fs::create_dir_all(sb.home.join(".ssh")).unwrap();
+    fs::write(sb.home.join(".ssh/id_rsa"), "FAKE-SSH-KEY").unwrap();
+    let project = sb.project();
+    fs::copy(env!("CARGO_BIN_EXE_openmoat"), project.join("moat-bin")).unwrap();
+    let tmp = sb.home.with_file_name("tmp");
+    let bin = sb.home.with_file_name("agent-bin");
+    fs::create_dir_all(&tmp).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    let openmoat_hosts::RunFacts::Known { program, .. } = Host::GeminiCli.spec().run else {
+        panic!("Gemini CLI has an `openmoat run` command");
+    };
+    let named = bin.join(program);
+    std::os::unix::fs::symlink("/bin/sh", &named).unwrap();
+    let key = json!({ "file_path": sb.home.join(".ssh/id_rsa").to_string_lossy() });
+    let payload = payload(&sb, "read_file", &key);
+    let script = format!(
+        "printf '%s' \"$PAYLOAD\" | env -u MOAT_GUARD_SOCKET -u MOAT_GUARD_TOKEN ./moat-bin \
+         guard --host {} > hook.out; echo \"hook=$?\"; cat hook.out",
+        Host::GeminiCli.id()
+    );
+    let start = |agent: &std::path::Path| {
+        output(
+            sb.command()
+                .current_dir(&project)
+                .env("TMPDIR", &tmp)
+                .env("PAYLOAD", &payload)
+                .args(["run", LIGHTWEIGHT, "--"])
+                .arg(agent)
+                .args(["-c", &script]),
+            None,
+        )
+    };
+    let out = start(&named);
+    if !ran(&out) {
+        return;
+    }
+    let shown = text(&out);
+    assert!(shown.contains("secrets-paths"), "{shown}");
+    assert!(!shown.contains("kernel-error"), "{shown}");
+    assert!(!shown.contains("FAKE-SSH-KEY"), "{shown}");
+    // The control: the run gave no prefixed names to a program it does not
+    // know, so the stripped hook finds no relay and cannot decide by itself.
+    let other = start(std::path::Path::new("/bin/sh"));
+    let shown = text(&other);
+    assert!(shown.contains("kernel-error"), "{shown}");
+    assert!(!shown.contains("FAKE-SSH-KEY"), "{shown}");
 }

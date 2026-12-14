@@ -3,7 +3,9 @@
 //! What a person sees: a line per agent found with what it would get and the
 //! question (`ask.rs`), then the agents protected, the steps left and how to
 //! undo (`summary.rs`). Each file written, the backups and the lock are shown
-//! with `--verbose` (and in a dry run).
+//! with `--verbose` (and in a dry run). With `--format json` the text is
+//! replaced by one document (`json.rs`); `--hooks-only` writes and pins the
+//! hooks and nothing else.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -11,12 +13,11 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use openmoat_core::{DEFAULT_POLICY, Policy};
 use openmoat_hosts::Host;
-use serde::Serialize;
 
-use crate::cli::{Format, InitArgs};
+use crate::cli::InitArgs;
 use crate::exit::Code;
 use crate::home::Home;
-use crate::install::{HookLayout, HostConfig, Outcome, Recorded};
+use crate::install::{HookLayout, HostConfig, Outcome, Recorded, dir_variable, env_config_dir};
 use crate::installer;
 use crate::integrity;
 use crate::render::Deferred;
@@ -24,8 +25,11 @@ use crate::report::Style;
 use crate::sandbox::{self, Plan};
 
 mod ask;
+mod hooks;
+mod json;
 mod managed;
 pub(super) mod mcp;
+mod opt_in;
 mod preview;
 mod refuse;
 mod state;
@@ -38,8 +42,8 @@ use refuse::{refuse_repin, refuse_writable_binary};
 
 pub fn run(args: &InitArgs) -> Result<Code> {
     let dry_run = args.dry_run;
-    let json = args.format == Format::Json;
-    let hooks_only = args.managed.hooks_only;
+    let json = json::requested(args)?;
+    let hooks_only = args.hooks_only;
     // A dry run is a list of what would be written: every line of it shows.
     let verbose = (args.verbose || dry_run) && !json;
     if args.managed.managed {
@@ -47,18 +51,22 @@ pub fn run(args: &InitArgs) -> Result<Code> {
     }
     let home = Home::locate()?;
     let binary = crate::install::hook_binary()?;
-    refuse_writable_binary(&home, &binary)?;
+    // The policy the declared control plane rendered (ADR-104), read and
+    // linted. The re-pin review runs on it before it is written, so a
+    // loosening in it still needs `--accept-widening` and a refusal leaves the
+    // installed policy and its lock as they were; the sandboxes it grants are
+    // the ones the binary is checked against.
+    let control_plane = installer::authorized();
+    let declared = installer::declared_policy(args.policy.as_deref(), dry_run, control_plane)?;
+    refuse_writable_binary(&home, &binary, declared.as_deref())?;
     // Why (operator 2026-11-24): the environment snapshot is part of what the
     // install trusts, so the control plane that renders the PATH records it in
     // this same transaction. A person at a terminal may too; every other
     // unattended run keeps the recorded snapshot (`unattended.rs`).
     let person = crate::terminal::person_for("openmoat init");
-    let control_plane = installer::authorized();
     let trusted = person || control_plane;
     let snapshot = state::search_path(&home)?;
-    let environment_unattended = unattended::applies(home.lock_path().exists(), person);
-    let environment_changed =
-        state::environment_changed(&home, snapshot.as_ref(), environment_unattended, trusted);
+    // In JSON the document is the output: the text is not printed.
     let mut out = if json {
         Deferred::quiet()
     } else {
@@ -89,15 +97,24 @@ pub fn run(args: &InitArgs) -> Result<Code> {
         )?;
     }
     // Whether a lock existed before this run; `repin` below always leaves one.
-    let lock_existed = !dry_run && refuse_repin(&home, &mut out)?;
-    // The declared control plane installs the policy it rendered, in the same
-    // transaction that re-pins the hooks (ADR-104). A person may do the same
-    // at a terminal; every other agent is refused.
-    installer::install_declared_policy(&home, args.policy.as_deref(), dry_run, &mut detail)?;
+    let repin = if dry_run {
+        refuse::Repin::default()
+    } else {
+        refuse_repin(
+            &home,
+            declared.as_deref(),
+            args.accept_widening,
+            json,
+            &mut out,
+        )?
+    };
+    let lock_existed = repin.lock_existed;
     // No person over an existing lock: what the lock trusts stays (`unattended.rs`).
     // A person may run a binary the lock does not record yet: moving the hooks
     // to it is what `init` is for.
     let unattended = unattended::applies(lock_existed, person);
+    let environment_changed =
+        state::environment_changed(&home, snapshot.as_ref(), unattended, trusted);
     // The declared control plane installs an engine release, so moving the
     // hooks to its binary is its job; every other unattended run keeps the
     // recorded binary (ADR-104).
@@ -107,13 +124,16 @@ pub fn run(args: &InitArgs) -> Result<Code> {
     }
     // Asked before anything is written, so declining everything changes nothing
     // but OpenMoat's own state directory.
-    let hosts = ask::choose(&home, args, &binary, &mut out)?;
+    let hosts = choose_hosts(&home, args, &binary, declared.as_deref(), &mut out)?;
 
+    if let Some(text) = declared.as_deref().filter(|_| !dry_run) {
+        installer::install_declared_policy(&home, text, &mut detail)?;
+    }
     let mut steps = summary::Steps {
-        update: state::state(
+        update: state::write(
             &home,
             dry_run,
-            environment_unattended,
+            unattended,
             trusted,
             snapshot.as_ref(),
             &mut detail,
@@ -130,27 +150,27 @@ pub fn run(args: &InitArgs) -> Result<Code> {
         out: &mut out,
         detail: &mut detail,
     };
-    let mut host_reports = Vec::with_capacity(hosts.len());
+    let mut installed = Vec::with_capacity(hosts.len());
     for host in hosts.iter().copied() {
-        host_reports.push(install(
+        installed.push(install(
             &home, &binary, host, unattended, dry_run, &mut steps, &mut files,
         )?);
     }
-    // The plan says changed when the declared PATH differs from the recorded
-    // snapshot, so a deploy installs and records it in the same transaction.
-    if environment_changed {
-        for report in &mut host_reports {
-            report.changed = true;
-        }
-    }
     if !hooks_only {
-        steps.changed |= sandboxes(&home, &binary, &hosts, dry_run, &mut files)?;
+        steps.changed |= sandboxes(
+            &home,
+            &binary,
+            &hosts,
+            declared.as_deref(),
+            dry_run,
+            &mut files,
+        )?;
     }
     if args.managed.managed {
         managed::write(&home, &binary, &hosts, dry_run, files.out)?;
     }
 
-    let mut lock_entries_count = None;
+    let mut lock = None;
     if dry_run {
         let detail = &mut *files.detail;
         writeln!(
@@ -164,22 +184,27 @@ pub fn run(args: &InitArgs) -> Result<Code> {
         }
         writeln!(files.out, "dry run: nothing was written")?;
     } else {
-        let pins = if hooks_only {
-            integrity::HookPins::Selected(&hosts)
-        } else {
-            integrity::HookPins::Adopt
-        };
-        let lock = integrity::repin(&home, &binary, pins)?;
-        lock_entries_count = Some(lock.entries.len());
+        // The changed policy the person accepted, and no later one.
+        if let Some(accepted) = &repin.policy {
+            accepted.still_shown(&home)?;
+        }
+        let pins = integrity::HookPins::for_init(hooks_only, &hosts);
+        let written = integrity::repin(&home, &binary, pins)?;
         writeln!(
             files.detail,
             "✔ lock             {} ({} files pinned)",
             home.lock_path().display(),
-            lock.entries.len()
+            written.entries.len()
         )?;
         if !hooks_only {
             let wrap = mcp::Wrap::of(args, unattended);
             mcp::servers(&home, &binary, wrap, &hosts, unattended, &mut files)?;
+            hooks::record(&home, &binary, unattended, &mut files)?;
+        }
+        // The opt-in choices (ADR-106), last, for a person only; the lock then
+        // pins what they wrote.
+        if opt_in::asked(args, unattended) && opt_in::ask(&home, &binary, &hosts, files.out)? {
+            integrity::repin(&home, &binary, integrity::HookPins::Adopt)?;
         }
         let backups = if hosts.is_empty() {
             0
@@ -187,76 +212,21 @@ pub fn run(args: &InitArgs) -> Result<Code> {
             backups(&home, &hosts, files.detail)?
         };
         summary::write(&home, &binary, &hosts, &steps, backups, verbose, files.out)?;
+        lock = Some(written);
     }
     detail.finish()?;
     out.finish()?;
     if json {
-        let binary_sha256 = std::fs::read(&binary)
-            .ok()
-            .map(|bytes| integrity::sha256_hex(&bytes));
-        let protection = if dry_run {
-            None
-        } else {
-            Some(
-                crate::protection::report(&home, &binary)?
-                    .into_iter()
-                    .filter(|item| hosts.iter().any(|h| h.id() == item.host))
-                    .collect(),
-            )
-        };
-        let report = InitJsonReport {
-            version: crate::VERSION,
+        let run = json::Outcome {
             dry_run,
             hooks_only,
-            home: home.root().display().to_string(),
-            binary: binary.display().to_string(),
-            binary_sha256,
-            lock_path: home.lock_path().display().to_string(),
-            policy_path: home.policy_path().display().to_string(),
-            environment_path: home.environment_path().display().to_string(),
-            changed: steps.changed || environment_changed,
-            lock_entries_count,
-            policy_update: steps.update.clone(),
-            hosts: host_reports,
-            protection,
+            steps: &steps,
+            lock: lock.as_ref(),
+            environment_changed,
         };
-        crate::render::json(&report)?;
+        json::print(&home, &binary, installed, &run)?;
     }
     Ok(Code::Ok)
-}
-
-#[derive(Serialize)]
-struct InitJsonReport {
-    version: &'static str,
-    dry_run: bool,
-    hooks_only: bool,
-    home: String,
-    binary: String,
-    binary_sha256: Option<String>,
-    lock_path: String,
-    policy_path: String,
-    environment_path: String,
-    changed: bool,
-    lock_entries_count: Option<usize>,
-    policy_update: Option<String>,
-    hosts: Vec<InstalledHost>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    protection: Option<Vec<crate::protection::Protection>>,
-}
-
-#[derive(Serialize)]
-struct InstalledHost {
-    host: &'static str,
-    name: &'static str,
-    config_dir: String,
-    settings_path: String,
-    extra_files: Vec<String>,
-    managed_files: Vec<String>,
-    events: Vec<&'static str>,
-    outcome: &'static str,
-    changed: bool,
-    backup_path: Option<String>,
-    trust_note: Option<&'static str>,
 }
 
 /// What `init` prints: what every run shows, and the lines `--verbose` adds.
@@ -274,7 +244,7 @@ fn install(
     dry_run: bool,
     steps: &mut summary::Steps,
     files: &mut Writers<'_>,
-) -> Result<InstalledHost> {
+) -> Result<json::InstalledHost> {
     let prefix = if dry_run { "would" } else { "✔" };
     let config = unattended::config(home, host, unattended)?;
     let replaced = match config.layout {
@@ -303,11 +273,11 @@ fn install(
     let backup_path = replaced
         .filter(|_| outcome != Outcome::Unchanged)
         .map(|backup| backup.display().to_string());
-    if let Some(backup) = backup_path.as_deref() {
-        let move_verb = if dry_run { "would move" } else { "moved" };
+    if let Some(backup) = &backup_path {
+        let verb = if dry_run { "would move" } else { "moved" };
         writeln!(
             files.out,
-            "! {:<16} {move_verb} your own hook {} to {backup}: {} runs one file there, so yours does \
+            "! {:<16} {verb} your own hook {} to {backup}: {} runs one file there, so yours does \
              not run while OpenMoat is installed; `openmoat uninstall` puts it back",
             host.display_name(),
             config.settings_path.display(),
@@ -329,27 +299,13 @@ fn install(
         )?;
         steps.trust.push((host.display_name(), note));
     }
-    let extra_files: Vec<String> = config
-        .extra_files()
-        .into_iter()
-        .map(|p| p.display().to_string())
-        .collect();
-    let mut managed_files = Vec::with_capacity(1 + extra_files.len());
-    managed_files.push(config.settings_path.display().to_string());
-    managed_files.extend(extra_files.iter().cloned());
-    Ok(InstalledHost {
-        host: host.id(),
-        name: host.display_name(),
-        config_dir: config.dir().display().to_string(),
-        settings_path: config.settings_path.display().to_string(),
-        extra_files,
-        managed_files,
-        events,
+    let done = json::Done {
         outcome: verb,
         changed: outcome != Outcome::Unchanged,
         backup_path,
         trust_note: trust,
-    })
+    };
+    Ok(json::InstalledHost::new(&config, done))
 }
 
 /// Which checks guard `init`'s re-pin of an existing lock.
@@ -396,6 +352,89 @@ fn backups(home: &Home, hosts: &[Host], out: &mut Deferred) -> Result<usize> {
     Ok(backups.len())
 }
 
+/// The hosts to set up: `--hosts` as given; else every host found, each confirmed
+/// at the terminal (all of them with `--yes` or `--dry-run`, none without a
+/// terminal, so a script never changes an agent's files unasked).
+fn choose_hosts(
+    home: &Home,
+    args: &InitArgs,
+    binary: &std::path::Path,
+    declared: Option<&str>,
+    out: &mut Deferred,
+) -> Result<Vec<Host>> {
+    if let Some(explicit) = &args.hosts {
+        return supported(explicit.iter().copied(), out);
+    }
+    let mut found = Vec::new();
+    for config in Host::ALL
+        .into_iter()
+        .filter_map(|h| HostConfig::for_init(home, h).ok())
+    {
+        if config.host_present() {
+            found.push(config);
+        } else if env_config_dir(config.host)?.is_some()
+            && crate::install::location::custom(config.host)
+                .is_none_or(openmoat_hosts::Locate::variables_are_the_hosts)
+        {
+            // The agent creates its directory on first start; say so instead of
+            // leaving it out silently. The directory is not created here.
+            let name = config.host.display_name();
+            writeln!(
+                out,
+                "· {name}: {} is {}, which does not exist yet; start {name} once to create \
+                 it, then run openmoat init again",
+                dir_variable(config.host)?.0,
+                config.dir().display()
+            )?;
+        }
+    }
+    let takes_hook = supported(found.iter().map(|c| c.host), out)?;
+    found.retain(|c| takes_hook.contains(&c.host));
+    let names: Vec<&str> = found.iter().map(|c| c.host.display_name()).collect();
+    if found.is_empty() {
+        writeln!(out, "· No agents found; pass --hosts to set one up")?;
+        return Ok(Vec::new());
+    }
+    if args.yes || args.dry_run {
+        return Ok(found.iter().map(|c| c.host).collect());
+    }
+    if !crate::terminal::interactive() {
+        writeln!(
+            out,
+            "! OpenMoat found {}; none changed without a terminal: run `openmoat init` \
+             in a terminal to choose, or `openmoat init --yes` to set up all of them",
+            names.join(", ")
+        )?;
+        return Ok(Vec::new());
+    }
+    // The sandbox settings the policy `init` keeps or installs gives each agent.
+    let plan = sandbox_plan(home, binary, declared).ok();
+    let asking = ask::Asking {
+        plan: plan.as_ref(),
+        verbose: args.verbose,
+        every_agent: args.mcp.mcp_proxy,
+    };
+    let chosen = ask::ask(home, &found, binary, &asking, out)?;
+    if chosen.is_empty() {
+        writeln!(out, "· No agent accepted; no agent's files were changed")?;
+    }
+    Ok(chosen)
+}
+
+/// `hosts` but those whose version on the search path does not take OpenMoat's
+/// hook (OpenCode before 1.3.4), each named with why it is not set up: a hook it does not
+/// load would be pinned and reported as protecting nothing.
+fn supported(hosts: impl Iterator<Item = Host>, out: &mut Deferred) -> Result<Vec<Host>> {
+    let mut kept = Vec::new();
+    for host in hosts {
+        match crate::install::host_version::unsupported(host) {
+            Some(why) => writeln!(out, "· {:<16} not set up: {why}", host.display_name())?,
+            None => kept.push(host),
+        }
+    }
+    Ok(kept)
+}
+
 /// Every file `init` may change for `config`'s host: its hook file, its
 /// sandbox file beside it when that is another file (Codex's `config.toml`,
 /// Cursor's `sandbox.json`), and its other hook files (OpenClaw's plugin).
@@ -423,10 +462,12 @@ fn record(home: &Home, hosts: &[Host], unattended: bool) -> Result<()> {
     recorded.save(home)
 }
 
-/// The sandbox plan for the policy in place, or the default one `init` would
-/// install.
-fn sandbox_plan(home: &Home, binary: &std::path::Path) -> Result<Plan> {
-    let policy = if home.policy_path().exists() {
+/// The sandbox plan for the `declared` policy `init --policy` writes, else the
+/// policy in place, else the default one `init` would install.
+fn sandbox_plan(home: &Home, binary: &std::path::Path, declared: Option<&str>) -> Result<Plan> {
+    let policy = if let Some(text) = declared {
+        Policy::parse(text)?
+    } else if home.policy_path().exists() {
         home.load_policy()?
     } else {
         Policy::parse(DEFAULT_POLICY)?
@@ -442,6 +483,7 @@ fn sandboxes(
     home: &Home,
     binary: &std::path::Path,
     hosts: &[Host],
+    declared: Option<&str>,
     dry_run: bool,
     files: &mut Writers<'_>,
 ) -> Result<bool> {
@@ -452,7 +494,7 @@ fn sandboxes(
     if selected.is_empty() {
         return Ok(false);
     }
-    let plan = match sandbox_plan(home, binary) {
+    let plan = match sandbox_plan(home, binary, declared) {
         Ok(plan) => plan,
         Err(e) => {
             writeln!(files.out, "✗ sandbox          not written: {e:#}")?;

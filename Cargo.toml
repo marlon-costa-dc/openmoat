@@ -13,7 +13,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.24.0-dc5"
+version = "0.32.0-dc1"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
@@ -24,11 +24,11 @@ keywords = ["ai-agents", "security", "policy", "mcp", "guardrails"]
 categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
-openmoat-core = { path = "crates/openmoat-core", version = "0.24.0-dc5" }
-openmoat-hosts = { path = "crates/openmoat-hosts", version = "0.24.0-dc5" }
-openmoat-audit = { path = "crates/openmoat-audit", version = "0.24.0-dc5" }
-openmoat-proxy = { path = "crates/openmoat-proxy", version = "0.24.0-dc5" }
-openmoat-sdk = { path = "crates/openmoat-sdk", version = "0.24.0-dc5" }
+openmoat-core = { path = "crates/openmoat-core", version = "0.32.0-dc1" }
+openmoat-hosts = { path = "crates/openmoat-hosts", version = "0.32.0-dc1" }
+openmoat-audit = { path = "crates/openmoat-audit", version = "0.32.0-dc1" }
+openmoat-proxy = { path = "crates/openmoat-proxy", version = "0.32.0-dc1" }
+openmoat-sdk = { path = "crates/openmoat-sdk", version = "0.32.0-dc1" }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "2.0", default-features = false, features = ["deserialize", "serialize"] }
 # `float_roundtrip`: a number OpenMoat reads from a host's config file and
@@ -38,8 +38,10 @@ globset = "0.4"
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 regex = "1"
+# The parser `regex` itself uses, for the redaction gate's proof (openmoat-audit's tests only).
+regex-syntax = "0.8"
 sha2 = "0.11"
 # Random bytes from the OS on every platform: the proxy session key (ADR-044)
 # is made on Windows too, which has no `/dev/urandom`.
@@ -47,7 +49,7 @@ getrandom = "0.4"
 tempfile = "3"
 httparse = "1.10"
 signal-hook = { version = "0.4", default-features = false }
-landlock = "0.4"
+landlock = "0.4.8"
 seccompiler = "0.5"
 libc = "0.2"
 # `openat`, `renameat`, `unlinkat` and the rest without `unsafe`: a restore
@@ -63,12 +65,23 @@ zeroize = "1"
 # aws-lc-rs (a C and cmake build), and the platform's roots for upstreams.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "zeroize"] }
+# Ed25519 for the audit log's signed checkpoints (ADR-110): the same `ring`
+# rustls and rcgen already build with, so no new crate enters the build.
+ring = { version = "0.17", default-features = false }
 rustls-native-certs = "0.8"
 similar = { version = "3", default-features = false, features = ["text"] }
 # The state directory's access list on Windows (ADR-083): the current
 # account, a folder's owner and DACL, a new DACL. Already in the lock on
 # Windows through rustix, tempfile and errno; the same version.
 windows-sys = { version = "0.61.2", default-features = false }
+# macOS's VM boundary of `openmoat run` (ADR-146): Apple's Virtualization
+# framework through its Objective-C classes. std has no Objective-C bridge;
+# these are the bindings ADR-023 option (a) names, generated from Apple's
+# headers, under MIT, Apache-2.0 or Zlib.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false }
+objc2-virtualization = { version = "0.3", default-features = false }
+block2 = "0.6"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -93,6 +106,30 @@ missing_panics_doc = "allow"
 # The guard hashes its own binary once per change (ADR-071); unoptimised,
 # SHA-256 of a debug binary takes seconds, which every test home would pay.
 [profile.dev.package.sha2]
+opt-level = 3
+
+# Every `openmoat` process parses the policy (serde-saphyr, granit-parser),
+# compiles and matches its globs (globset, regex-*, aho-corasick, memchr) and
+# opens the audit log (SQLite): unoptimised, that is most of each debug call's
+# time, and the end-to-end tests make thousands of calls. Only speed changes:
+# debug assertions and overflow checks stay on.
+[profile.dev.package.serde-saphyr]
+opt-level = 3
+[profile.dev.package.granit-parser]
+opt-level = 3
+[profile.dev.package.globset]
+opt-level = 3
+[profile.dev.package.regex]
+opt-level = 3
+[profile.dev.package.regex-automata]
+opt-level = 3
+[profile.dev.package.regex-syntax]
+opt-level = 3
+[profile.dev.package.aho-corasick]
+opt-level = 3
+[profile.dev.package.memchr]
+opt-level = 3
+[profile.dev.package.libsqlite3-sys]
 opt-level = 3
 
 [profile.release]

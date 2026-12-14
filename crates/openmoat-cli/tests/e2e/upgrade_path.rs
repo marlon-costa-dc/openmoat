@@ -52,7 +52,7 @@ fn older_home(version: i64) -> (Sandbox, i64) {
     assert_ne!(mine, V0_3_0);
     std::fs::write(state(&sb, "policy.yaml"), mine).unwrap();
     std::fs::remove_file(state(&sb, "policy.base.yaml")).unwrap();
-    let out = sb.moat_as_person(&["doctor", "--accept"]);
+    let out = sb.accept_policy();
     assert!(text(&out).contains("re-pinned"), "{}", text(&out));
     let out = sb.moat_as_person(&["sandbox", "sync"]);
     assert_eq!(out.status.code(), Some(OK), "{}", text(&out));
@@ -142,13 +142,15 @@ fn upgrade_from(version: i64) {
     assert_eq!(verified.status.code(), Some(OK), "{}", text(&verified));
 
     // The person brings the policy up to date: their rule stays, and calls
-    // go on being decided and recorded under the key made above.
-    let out = sb.moat_as_person(&["policy", "upgrade", "--yes"]);
+    // go on being decided and recorded under the key made above. An older
+    // default may hold more than this one: the widening is accepted here.
+    let out = sb.moat_as_person(&["policy", "upgrade", "--yes", "--accept-widening"]);
     assert_eq!(out.status.code(), Some(OK), "{}", text(&out));
     let policy = std::fs::read_to_string(state(&sb, "policy.yaml")).unwrap();
     assert!(policy.contains(MY_RULE), "{policy}");
     pre_tool_use(&sb, &proj, "git status");
-    doctor_sees(&sb, old + 3, 3);
+    // The call, and the policy-change ledger's row for the upgrade (ADR-117).
+    doctor_sees(&sb, old + 4, 4);
     assert_eq!(std::fs::read(&key).unwrap(), made);
 }
 

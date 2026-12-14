@@ -174,7 +174,12 @@ fn note(list: &mut Vec<String>, why: String) {
 
 /// `decision` made at least as strict as `verdict` for `rule`. A stricter
 /// verdict replaces the headline and keeps the earlier reasons as context.
-fn tighten(mut decision: Decision, verdict: Verdict, rule: &str, reason: String) -> Decision {
+pub(crate) fn tighten(
+    mut decision: Decision,
+    verdict: Verdict,
+    rule: &str,
+    reason: String,
+) -> Decision {
     if decision.verdict > verdict {
         decision.context.push(reason);
         return decision;
@@ -193,6 +198,6 @@ fn tighten(mut decision: Decision, verdict: Verdict, rule: &str, reason: String)
 }
 
 #[cfg(test)]
-mod testrepo;
+pub(crate) mod testrepo;
 #[cfg(test)]
 mod tests;

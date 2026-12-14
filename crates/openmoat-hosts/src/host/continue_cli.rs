@@ -26,6 +26,13 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         on_pre_tool_use: Some("the Continue CLI runs a call its hook holds for review"),
         on_no_prompt: None,
         defer_is_review_on_no_prompt: false,
+        // `cn` sends Claude Code's payload; its modes were not mapped.
+        modes: crate::Modes {
+            payload: None,
+            not_shown: "`cn`'s own permission settings: a call OpenMoat defers runs as they say",
+            sources: &["https://github.com/continuedev/continue"],
+            refusal: None,
+        },
         ..Reviews::BASE
     },
     on_hook_failure: "runs the call when the hook is missing, cannot start, exits non-zero \

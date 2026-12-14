@@ -112,7 +112,11 @@ pub fn report(home: &Home, binary: &Path, cwd: Option<&Path>) -> Result<Vec<Outs
             };
             match wrap::sandboxed(&server.entry, server.form) {
                 Some(false) => push(Kind::Unsandboxed),
-                None if wrap::starts_process(&server.entry) => {
+                // OpenMoat's gateway for a remote server starts no server
+                // of its own.
+                None if wrap::starts_process(&server.entry)
+                    && wrap::remote::gateway_url(&server.entry, server.form).is_none() =>
+                {
                     push(unwrapped_kind(&server.entry, server.form, in_user));
                 }
                 // Sandboxed, or a remote server, which runs no command here.

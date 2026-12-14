@@ -44,18 +44,55 @@ fn nothing_needs_a_person() {
     assert!(shown.contains("Nothing needs you."), "{shown}");
 }
 
+/// A changed policy is shown as a diff and asked about once, by the re-pin
+/// review: a comment added narrows nothing away, so one `y` re-pins.
 #[test]
 fn drift_accepted_with_y_repins() {
     let sb = Sandbox::installed_with_review(&[&dir_of(Host::ClaudeCode)]);
     edit_policy(&sb);
     let shown = home_as_person(&sb, "y\n");
     assert!(shown.contains("policy.yaml"), "{shown}");
-    assert!(shown.contains("Accept these changes? [y/N]"), "{shown}");
+    assert!(shown.contains("+# edited by hand"), "{shown}");
+    assert!(
+        shown.contains("Accept this policy and re-pin the lock? [y/N]"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("Accept these changes?"),
+        "asked twice: {shown}"
+    );
     assert!(shown.contains("lock re-pinned"), "{shown}");
     assert!(shown.contains("Nothing needs you."), "{shown}");
     let doctor = sb.moat(&["doctor"]);
     assert_eq!(doctor.status.code(), Some(0), "{}", text(&doctor));
     assert!(!text(&doctor).contains("re-installs and re-pins"));
+}
+
+/// A loosening is listed and not accepted on the home screen's `y`: it says
+/// how to accept it on purpose.
+#[test]
+fn a_loosened_policy_is_listed_and_not_accepted_with_y() {
+    let sb = Sandbox::installed_with_review(&[&dir_of(Host::ClaudeCode)]);
+    let path = sb.home.join(".moat/policy.yaml");
+    let policy = fs::read_to_string(&path).unwrap();
+    assert!(
+        policy.contains("unattended: review"),
+        "the default holds it"
+    );
+    fs::write(
+        &path,
+        policy.replacen("unattended: review", "unattended: defer", 1),
+    )
+    .unwrap();
+    let before = lock(&sb);
+    let shown = home_as_person(&sb, "y\n");
+    assert!(shown.contains("This change loosens your policy"), "{shown}");
+    assert!(
+        shown.contains("openmoat doctor --accept --accept-widening"),
+        "{shown}"
+    );
+    assert!(!shown.contains("lock re-pinned"), "{shown}");
+    assert_eq!(lock(&sb), before);
 }
 
 #[test]

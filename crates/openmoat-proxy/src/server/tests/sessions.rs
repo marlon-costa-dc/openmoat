@@ -32,6 +32,7 @@ fn secret_read() -> Taint {
             host: None,
         }],
         untrusted: None,
+        ..Taint::default()
     }
 }
 
@@ -69,6 +70,7 @@ fn exchange_with(
         limits: &limits,
         broker: &Broker::default(),
         loopback_ok: &[upstream.local_addr().unwrap()],
+        plain_tunnel_ok: &[],
         allow_ech: false,
         sessions: Some(sessions),
         local: None,

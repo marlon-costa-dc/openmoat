@@ -291,3 +291,40 @@ fn the_verifier_follows_a_replaced_key() {
         Some(SESSION_B)
     );
 }
+
+/// The proxy's own check of the hook's credentials, with
+/// `sandbox.proxy_tls_sessions` on: only a credential issued with the trust
+/// files (`.t`) may have its tunnels decrypted; one issued without them
+/// (`.n`) never, nor one edited to claim them.
+#[test]
+fn a_session_without_the_trust_files_is_never_decrypted() {
+    use openmoat_proxy::{Sessions, TaintLookup, Trust};
+    struct Clean;
+    impl TaintLookup for Clean {
+        fn taint(&self, _: &str) -> Result<openmoat_core::Taint, String> {
+            Ok(openmoat_core::Taint::default())
+        }
+    }
+    let (_dir, home) = home();
+    let verifier = Verifier::open(&home).unwrap();
+    let key = Key::load(&key_path(&home)).unwrap();
+    let now = now_s();
+    let sessions = Sessions::issued(&verifier, &Clean).terminating_secrets();
+    let header = |user: &str, password: &str| {
+        let pair = format!("{user}:{password}");
+        format!(
+            "Basic {}",
+            crate::secrets::mint::encode::base64(pair.as_bytes())
+        )
+    };
+    let trust_of = |trusted: bool| {
+        let (user, password) =
+            pair(&issue(&key, Host::ClaudeCode, SESSION_A, now, trusted).unwrap());
+        sessions.admit(&[header(&user, &password)]).unwrap().trust
+    };
+    assert_eq!(trust_of(true), Trust::All);
+    assert_eq!(trust_of(false), Trust::None);
+    let (user, password) = pair(&issue(&key, Host::ClaudeCode, SESSION_A, now, false).unwrap());
+    let edited = user.replace(".n", ".t");
+    assert!(sessions.admit(&[header(&edited, &password)]).is_err());
+}

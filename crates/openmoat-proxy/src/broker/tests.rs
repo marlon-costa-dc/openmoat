@@ -104,9 +104,42 @@ fn the_owner_head_gets_the_value_in_place_of_the_placeholder() {
         format!(
             "GET /moat-secret:gh:placeholder HTTP/1.1\r\nHost: api.github.com\r\n\
              authorization: Bearer {VALUE}\r\nX-Other: moat-secret:gh:placeholder\r\n\
-             Connection: close\r\n\r\n"
+             Connection: close\r\nAccept-Encoding: identity\r\n\r\n"
         )
     );
+}
+
+/// The answer is searched for the value on its exact bytes, so a head a
+/// value went into asks for no compression, whatever the client asked.
+#[test]
+fn a_head_a_value_went_into_asks_for_no_compression() {
+    let b = broker_with(VALUE, true).unwrap();
+    for asked in [
+        "Accept-Encoding: gzip, br\r\n",
+        "accept-encoding: *\r\n",
+        "",
+    ] {
+        let head = format!(
+            "GET / HTTP/1.1\r\nHost: api.github.com\r\n{asked}\
+             Authorization: moat-secret:gh:placeholder\r\n\r\n"
+        );
+        let out = b
+            .inject("api.github.com", Channel::Plain(80), head.as_bytes())
+            .unwrap();
+        let out = String::from_utf8(out.to_vec()).unwrap();
+        assert_eq!(
+            out.to_ascii_lowercase().matches("accept-encoding").count(),
+            1,
+            "{asked:?}: {out}"
+        );
+        assert!(
+            out.ends_with("Accept-Encoding: identity\r\n\r\n"),
+            "{asked:?}: {out}"
+        );
+    }
+    // a head no value goes into is left as the client wrote it
+    let head = b"GET / HTTP/1.1\r\nAccept-Encoding: gzip\r\n\r\n";
+    assert!(b.inject("github.com", Channel::Plain(80), head).is_none());
 }
 
 #[test]
@@ -116,7 +149,8 @@ fn a_missing_header_is_added_and_other_hosts_get_nothing() {
     let out = b
         .inject("api.github.com", Channel::Plain(80), head)
         .unwrap();
-    let added = format!("Connection: close\r\nAuthorization: {VALUE}\r\n\r\n");
+    let added =
+        format!("Connection: close\r\nAuthorization: {VALUE}\r\nAccept-Encoding: identity\r\n\r\n");
     assert!(out.ends_with(added.as_bytes()));
     assert!(b.inject("github.com", Channel::Plain(80), head).is_none());
     assert!(
@@ -178,7 +212,10 @@ fn a_secret_header_without_the_placeholder_is_replaced_by_the_secret() {
     .unwrap();
     assert_eq!(
         out,
-        format!("GET / HTTP/1.1\r\nauthorization: Bearer {VALUE}\r\nX-Other: 1\r\n\r\n")
+        format!(
+            "GET / HTTP/1.1\r\nauthorization: Bearer {VALUE}\r\nX-Other: 1\r\n\
+             Accept-Encoding: identity\r\n\r\n"
+        )
     );
     let head = b"GET / HTTP/1.1\r\nAUTHORIZATION: chosen-by-client\r\n\r\n";
     let out = String::from_utf8(
@@ -189,7 +226,7 @@ fn a_secret_header_without_the_placeholder_is_replaced_by_the_secret() {
     .unwrap();
     assert_eq!(
         out,
-        format!("GET / HTTP/1.1\r\nAuthorization: {VALUE}\r\n\r\n")
+        format!("GET / HTTP/1.1\r\nAuthorization: {VALUE}\r\nAccept-Encoding: identity\r\n\r\n")
     );
 }
 
@@ -373,4 +410,42 @@ fn a_plain_answer_is_stopped_before_a_value_it_echoes() {
     let mut sent = echo.pass(benign.as_bytes()).unwrap().to_vec();
     sent.extend_from_slice(&echo.end());
     assert_eq!(sent, benign.as_bytes());
+}
+
+/// A decoy value as `openmoat init` plants one (ADR-106), built at run time.
+fn decoy() -> String {
+    format!("{}_{}{}", "npm", "OpenMoatDecoy", "Hq3Wz8Kp1Lr6Nt9Vb4Xc2Mf")
+}
+
+#[test]
+fn a_decoy_is_refused_towards_every_host_in_any_case_and_split_across_chunks() {
+    let value = decoy();
+    let b = Broker::default().with_decoys([Zeroizing::new(value.clone())]);
+    assert!(!b.is_empty());
+    for host in ["registry.npmjs.org", "evil.example", "api.github.com"] {
+        let body = format!("POST /x HTTP/1.1\r\n\r\nt={value}");
+        let leak = b.leak(host, body.as_bytes()).unwrap();
+        assert_eq!(leak.carried, Carried::Decoy);
+        let decision = leak.decision(host);
+        assert_eq!(decision.verdict, Verdict::Deny);
+        assert_eq!(decision.rules, [openmoat_core::rule_id::CANARY]);
+        assert!(!decision.reasons.join(" ").contains(&value), "{decision:?}");
+    }
+    let lowered = format!(
+        "CONNECT {}.evil.example:443 HTTP/1.1\r\n\r\n",
+        value.to_lowercase()
+    );
+    assert!(b.leak("x", lowered.as_bytes()).is_some());
+    let (first, second) = value.split_at(10);
+    let mut watch = Watch::new(&b, "evil.example");
+    assert!(watch.next(format!("GET /?t={first}").as_bytes()).is_none());
+    assert!(watch.next(second.as_bytes()).is_some());
+    assert!(b.leak("evil.example", b"GET / HTTP/1.1\r\n\r\n").is_none());
+}
+
+#[test]
+fn a_short_decoy_value_is_not_watched_for() {
+    let b = Broker::default().with_decoys([Zeroizing::new("admin".to_owned())]);
+    assert!(b.is_empty());
+    assert!(b.leak("x", b"user=admin").is_none());
 }

@@ -1,7 +1,5 @@
-//! OpenMoat's own state and the search-path snapshot `init` records.
-//!
-//! Why: split from `init.rs` so the file stays inside the crate's size budget.
-//! Only the owning module changed; both steps and their behaviour are intact.
+//! OpenMoat's own state as `init` writes it: the state directory, the default
+//! policy, the audit log and its keys, and the search-path snapshot.
 
 use std::io::Write as _;
 
@@ -13,9 +11,10 @@ use crate::render::Deferred;
 
 /// OpenMoat's own state: the directory, the default policy (kept when there is
 /// one), the audit log and the search-path snapshot `snapshot` (the recorded
-/// one kept when untrusted and `unattended`, or [`search_path`] found nothing); the
+/// one kept when `unattended` and not `trusted`, or when [`search_path`]
+/// found nothing); the
 /// update a kept policy can take from this release's default.
-pub(super) fn state(
+pub(super) fn write(
     home: &Home,
     dry_run: bool,
     unattended: bool,
@@ -70,6 +69,15 @@ pub(super) fn state(
             "  a new audit log starts with a new audit key; the previous key is kept as {} \
              (it still checks a log you moved aside)",
             kept.display()
+        )?;
+    }
+    // The key checkpoints are signed with (ADR-110), kept across new logs:
+    // its public key is what others check them with.
+    if !dry_run && crate::audit_signing::ensure(home)?.1 {
+        writeln!(
+            out,
+            "✔ audit signing    {} (its public key: `openmoat doctor`)",
+            crate::audit_signing::path(home).display()
         )?;
     }
 

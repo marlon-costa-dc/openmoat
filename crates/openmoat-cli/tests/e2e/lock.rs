@@ -9,6 +9,7 @@ use crate::hosts::{dir_of, hook_file, hook_file_name};
 use openmoat_hosts::Host;
 
 mod binary;
+mod review;
 
 fn sandbox() -> Sandbox {
     Sandbox::installed(&[&dir_of(Host::ClaudeCode)])
@@ -40,10 +41,11 @@ fn init_writes_a_lock_covering_policy_and_hooks() {
     let lock: Value =
         serde_json::from_str(&std::fs::read_to_string(lock_path(&sb)).unwrap()).unwrap();
     let entries = lock["entries"].as_object().unwrap();
-    assert_eq!(entries.len(), 8, "{entries:?}");
-    // No `openmoat trust` and no audit delivery yet: their files are pinned
-    // as missing, so one planted there is drift.
-    for missing in ["trust.json", "delivery.yaml"] {
+    assert_eq!(entries.len(), 10, "{entries:?}");
+    // No `openmoat trust`, no audit delivery, no decoy keys and no sandboxed
+    // start yet (ADR-106): their files are pinned as missing, so one planted
+    // there is drift.
+    for missing in ["trust.json", "delivery.yaml", "canaries.json", "start.json"] {
         let pin = entries.iter().find(|(k, _)| k.ends_with(missing));
         assert_eq!(
             pin.map(|(_, v)| v.as_str()),
@@ -105,8 +107,9 @@ fn edited_policy_makes_guard_fail_closed_until_repinned() {
     );
     assert_eq!(guard_read_src(&sb)["permissionDecision"], "deny");
 
+    // At a terminal it shows the change and re-pins on a `y`.
     assert_eq!(
-        sb.moat_as_person(&["init", "--yes"]).status.code(),
+        sb.moat_approving(&["init", "--yes"]).status.code(),
         Some(OK),
         "init re-pins"
     );
@@ -363,7 +366,8 @@ fn repin_from_another_config_dir_keeps_the_pinned_hook_file() {
         cmd.args(args)
             .env("CLAUDE_CONFIG_DIR", dir)
             .env("MOAT_ASSUME_TTY", "1");
-        output(&mut cmd, None)
+        // `y` to the question `doctor --accept` asks after showing the policy's change.
+        output(&mut cmd, Some("y\n"))
     };
     let pinned = |dir: &Path| {
         let lock: Value =

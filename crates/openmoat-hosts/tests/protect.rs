@@ -267,18 +267,19 @@ fn credential_globs_group_by_directory() {
 #[test]
 fn the_default_policy_keeps_each_agents_credentials_from_its_tools() {
     let body = credential_lines();
-    // Every host OpenMoat sets up names where it keeps a login, except
-    // Cursor, whose store is not documented.
+    // Every host OpenMoat sets up names where it keeps a login (Cursor's
+    // from its staff's forum answers, ADR-141: its documentation names none).
     let without: Vec<&str> = Host::ALL
         .into_iter()
         .filter(|h| h.spec().protect.credentials.is_empty())
         .map(Host::display_name)
         .collect();
-    assert_eq!(without, ["Cursor"]);
+    assert_eq!(without, Vec::<&str>::new());
     assert!(
         body.contains("~/.local/share/opencode/{auth.json,"),
         "{body}"
     );
+    assert!(body.contains("~/.cursor/auth.json"), "{body}");
     assert!(body.contains("~/.pi/agent/{auth.json,"), "{body}");
     check(POLICY, CREDENTIALS_BEFORE, CREDENTIALS_AFTER, &body);
 }

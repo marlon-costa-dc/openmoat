@@ -337,86 +337,6 @@ fn is_executable(path: &Path) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn own_binary_preserves_pin_inventory_and_alias_protection() {
-        use openmoat_core::{Action, CompiledPolicy, EvalContext, NoResolver, Policy, Verdict};
-
-        let ctx = EvalContext {
-            home: "/h".into(),
-            project: None,
-            real_home: None,
-            real_project: None,
-            moved_dirs: Vec::new(),
-            cwd: "/p".into(),
-            case_insensitive_paths: false,
-        };
-        let policy = Policy::parse(
-            "version: 1\ndefaults: defer\ndeny:\n  - id: kernel-self\n    shell: ['openmoat allow*']\n",
-        )
-        .unwrap();
-        let compiled = CompiledPolicy::compile(&policy, &ctx).unwrap();
-        let mut snapshot = Snapshot {
-            version: SNAPSHOT_VERSION,
-            captured_at_ms: 0,
-            path: Vec::new(),
-            programs: BTreeMap::new(),
-            pathext: Vec::new(),
-        };
-        let shell = |command: &str| Action::Shell {
-            command: command.to_owned(),
-        };
-        let wrapped = WithOwnBinary {
-            snapshot: &snapshot,
-            binary: "/opt/bin/kernel",
-        };
-        assert!(!wrapped.has_pins());
-        let dynamic = shell("\"$CMD\" --version");
-        assert_eq!(
-            compiled
-                .decide_with(&dynamic, &wrapped, &NoResolver)
-                .verdict,
-            Verdict::Defer
-        );
-        let own = compiled.decide_with(
-            &shell("/opt/bin/kernel allow --last"),
-            &wrapped,
-            &NoResolver,
-        );
-        assert_eq!(own.verdict, Verdict::Deny, "{own:?}");
-        assert!(own.rules.contains(&"kernel-self".to_owned()));
-
-        let pinned =
-            Policy::parse("version: 1\ndefaults: defer\nexecutables:\n  git: ['/usr/bin/git']\n")
-                .unwrap();
-        let pinned = CompiledPolicy::compile(&pinned, &ctx).unwrap();
-        assert_eq!(
-            pinned.decide_with(&dynamic, &wrapped, &NoResolver).verdict,
-            Verdict::Review
-        );
-        for name in ["openmoat", "moat"] {
-            snapshot.programs =
-                BTreeMap::from([(name.to_owned(), PathBuf::from(format!("/safe/{name}")))]);
-            let wrapped = WithOwnBinary {
-                snapshot: &snapshot,
-                binary: "/opt/bin/kernel",
-            };
-            assert!(wrapped.has_pins());
-            assert_eq!(
-                compiled
-                    .decide_with(&dynamic, &wrapped, &NoResolver)
-                    .verdict,
-                Verdict::Review
-            );
-            let changed = compiled.decide_with(
-                &shell(&format!("/tmp/{name} --version")),
-                &wrapped,
-                &NoResolver,
-            );
-            assert_eq!(changed.verdict, Verdict::Deny, "{name}: {changed:?}");
-            assert!(changed.rules.contains(&"executables".to_owned()));
-        }
-    }
-
     #[cfg(unix)]
     fn executable(dir: &Path, name: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -452,6 +372,22 @@ mod tests {
             snap.resolve("git").as_deref(),
             Some(planted.to_str().unwrap())
         );
+    }
+
+    /// The snapshot holds the full pin inventory, so with no executable pins it
+    /// proves none exist; with one, the pins stay active.
+    #[test]
+    fn has_pins_is_true_only_when_the_snapshot_pins_an_executable() {
+        let snap = |programs: BTreeMap<String, PathBuf>| Snapshot {
+            version: SNAPSHOT_VERSION,
+            captured_at_ms: 0,
+            path: Vec::new(),
+            programs,
+            pathext: Vec::new(),
+        };
+        assert!(!snap(BTreeMap::new()).has_pins());
+        let pinned = BTreeMap::from([("git".to_owned(), PathBuf::from("/usr/bin/git"))]);
+        assert!(snap(pinned).has_pins());
     }
 
     /// A program OpenMoat runs itself (`git` for the push check, `ssh-keygen`)

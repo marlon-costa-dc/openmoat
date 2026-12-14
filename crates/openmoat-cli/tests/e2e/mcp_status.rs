@@ -23,7 +23,7 @@ fn require_strict(sb: &Sandbox) {
     let mut policy = std::fs::read_to_string(&path).unwrap();
     policy.push_str("\nrequire:\n  run: full-boundary\n");
     std::fs::write(&path, policy).unwrap();
-    let out = sb.moat_as_person(&["doctor", "--accept"]);
+    let out = sb.accept_policy();
     assert!(text(&out).contains("re-pinned"), "{}", text(&out));
 }
 

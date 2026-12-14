@@ -33,6 +33,8 @@ pub(super) const PROTECT: Protect = Protect {
                 "**/.openclaw/openmoat",
                 "**/.openclaw/openmoat/**",
                 "**/.openclaw/extensions/**",
+                "**/.openclaw/npm/projects/**",
+                "**/.openclaw/git/**",
             ],
         ),
         Paths::new(
@@ -61,8 +63,13 @@ pub(super) const PROTECT: Protect = Protect {
     runs_later: &[
         RunsLater::review(
             "OpenClaw: the person's plugins, which its Gateway loads and runs with the\n\
-             agent's rights",
-            &["~/.openclaw/extensions/**"],
+             agent's rights: the plugin folder, and the npm and git install roots\n\
+             (`npm/projects/<package>`, `git/<plugin>`; plugin dependency resolution)",
+            &[
+                "~/.openclaw/extensions/**",
+                "~/.openclaw/npm/projects/**",
+                "~/.openclaw/git/**",
+            ],
         ),
         RunsLater::agent_config(
             "OpenClaw: a project's plugins",

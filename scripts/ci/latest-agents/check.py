@@ -36,7 +36,10 @@ read JSON, and the agent records they come from (agents.json beside this file).
     check.py tool-failures <dir> <host> <text>
                                              every captured PostToolUseFailure is for the call
                                              whose command holds <text>; any other fails, with
-                                             its error quoted
+                                             its error quoted, except a limit of the runner
+                                             (ENV_LIMITS), printed as `skip  env-limit`
+    check.py env-limited <dir> <host>        exit 0 and print the runner limit a captured
+                                             PostToolUseFailure shows, else exit 1
     check.py scrub <host> <version> <captured dir> <root> <home> <project> <out dir>
                                              each payload `openmoat guard` copied for <host> written
                                              as `captured-<version>-<n>.json`, with the throwaway
@@ -54,6 +57,31 @@ read JSON, and the agent records they come from (agents.json beside this file).
                                              ran where the fact says the agent blocks
     check.py hook-failure-skip <agent> <mode> <fact> <why> <out.json>
                                              records a case not run, and why
+    check.py sessions <agent> <start file>   after the real agent ran: a session file written
+                                             since <start file> was made, where the record's
+                                             `sessions` (the host spec, ADR-104) says; a miss
+                                             warns and never fails
+
+    check.py confine-policy <default policy> <out> <home> [<read root>...]
+                                             the default policy with read roots added (none that
+                                             holds <home>), for `openmoat init` to keep
+    check.py confine-command <agent> <status.json> <home> <out.json>
+                                             the options of the agent's `openmoat run` command as
+                                             `openmoat status` gives it, one a line; exit 3, the
+                                             case recorded as not checked, when there is none
+    check.py confined-skip <agent> <why> <out.json>
+                                             records the confined step as not checked, and why
+    check.py confined <agent> <runner os> <decoy marker> <project marker> <output file>
+                      <agent output> <api log> <before.json> <after.json> <out.json>
+                                             the confined step's outcome: the ordinary task
+                                             done, the decoy read refused by the OS; a decoy
+                                             read fails always, any other failure only where
+                                             the record's `confined_run_checked` names the runner
+    check.py confined-outcome <out.json>     passed, failed, not-checked or not-run
+
+    check.py npm-attestations-fault <log>    exit 0 and print the package when `npm audit
+                                             signatures`'s log shows npm's attestations
+                                             service failed (not a signature); exit 1 otherwise
 
 Every failure prints why and exits 1; usage errors exit 64.
 """
@@ -183,7 +211,11 @@ def cmd_records():
         for runner in rec.get("runners", []):
             if runner not in ("ubuntu-latest", "macos-15"):
                 problems.append(f"{agent}: unknown runner {runner}")
+        for runner in rec.get("confined_run_checked", []):
+            if runner not in rec.get("runners", []):
+                problems.append(f"{agent}: confined_run_checked names {runner}, not a runner")
         problems.extend(f"{agent}: {p}" for p in proves_problems(rec))
+        problems.extend(f"{agent}: {p}" for p in sessions_problems(rec))
     for line in problems:
         print(f"agents.json: {line}")
     if problems:
@@ -544,33 +576,122 @@ def failure_text(payload):
     return "(no error field)"
 
 
-def cmd_tool_failures(captured, host, expected):
-    """Every captured PostToolUseFailure belongs to the one call meant to fail
-    (its command holds `expected`). Any other means a call that should have run
-    did not start, and the payload's own error says why."""
-    found = sorted(Path(captured).glob(f"{host}-event-PostToolUseFailure-*.json"))
-    other = []
-    for path in found:
+# Errors that say the runner, not the agent or OpenMoat, kept the agent's own
+# sandbox from starting a call: each a name and a pattern of its error text.
+# Claude Code's seccomp step makes a user namespace inside bubblewrap's, which
+# GitHub's ubuntu-latest runner refuses although bubblewrap itself starts (#784):
+#   apply-seccomp: write /proc/self/setgroups (nested userns is
+#   capability-restricted; caller must provide CAP_SYS_ADMIN): Permission denied
+ENV_LIMITS = (
+    ("nested user namespace refused",
+     re.compile(r"apply-seccomp:[^\n]*nested userns is capability-restricted")),
+)
+
+
+def env_limit(payload):
+    """The name of the runner limit a failure payload's error shows, or None."""
+    text = failure_text(payload)
+    if not isinstance(text, str):
+        text = json.dumps(text)
+    for name, pattern in ENV_LIMITS:
+        if pattern.search(text):
+            return name
+    return None
+
+
+def failures(captured, host):
+    """Each captured PostToolUseFailure of `host`: (file, payload or None, text)."""
+    for path in sorted(Path(captured).glob(f"{host}-event-PostToolUseFailure-*.json")):
         text = path.read_text(encoding="utf-8", errors="replace")
         try:
             payload = json.loads(text)
         except ValueError:
             payload = None
-        if not isinstance(payload, dict):
+        yield path, payload if isinstance(payload, dict) else None, text
+
+
+def cmd_tool_failures(captured, host, expected):
+    """Every captured PostToolUseFailure belongs to the one call meant to fail
+    (its command holds `expected`). Any other means a call that should have run
+    did not start, and the payload's own error says why. A failure whose error
+    is a limit of the runner (ENV_LIMITS) is printed as a `skip  env-limit`
+    line and a warning annotation instead: it proves nothing about the hook,
+    for or against; any other failure still fails."""
+    found = list(failures(captured, host))
+    other, limited = [], []
+    for path, payload, text in found:
+        if payload is None:
             other.append(f"      - {path.name}: not a JSON object: {cut(text)}")
             continue
         tool_input = payload.get("tool_input")
         command = tool_input.get("command") if isinstance(tool_input, dict) else tool_input
         if isinstance(command, str) and expected in command:
             continue
-        other.append(f"      - tool={cut(payload.get('tool_name'))} command={cut(command)} "
-                     f"error={cut(failure_text(payload), 400)}")
+        line = (f"tool={cut(payload.get('tool_name'))} command={cut(command)} "
+                f"error={cut(failure_text(payload), 400)}")
+        limit = env_limit(payload)
+        if limit:
+            limited.append((limit, line))
+        else:
+            other.append(f"      - {line}")
     if other:
         fail(f"{len(other)} {host} tool call(s) failed that should have run (PostToolUseFailure "
              f"for a call other than the one with {expected}):\n" + "\n".join(other))
-    print(f"ok    no {host} PostToolUseFailure but the expected one "
-          f"({len(found)} payload(s) captured)")
+    for limit, line in limited:
+        print(f"skip  env-limit: {host}'s own sandbox could not start a call on this runner "
+              f"({limit}), not an OpenMoat result: {line}")
+    if limited:
+        annotate("warning", f"{host}: runner limit",
+                 f"{len(limited)} call(s) could not start in {host}'s own sandbox on this "
+                 f"runner ({limited[0][0]}); the checks that need a call's output are skipped")
+    print(f"ok    no {host} PostToolUseFailure but the expected one"
+          f"{' and runner limits' if limited else ''} ({len(found)} payload(s) captured)")
     return 0
+
+
+# npm's own message when its attestations service answers something that is not
+# JSON for one package (`OK`, seen on 2026-11-23 and 2026-11-25 for platform
+# packages of three agents): a fault of npm's registry, not of a signature, the
+# agent or OpenMoat.
+NPM_ATTESTATIONS_FAULT = re.compile(
+    r"^npm error invalid json response body at "
+    r"https://registry\.npmjs\.org/-/npm/v1/attestations/(\S+@[0-9][^\s]*) reason:",
+    re.M)
+
+
+def npm_attestations_fault(log):
+    """The `<package>@<version>` whose attestations npm's service failed to give
+    in `npm audit signatures` output `log`, or None. Only npm's FETCH_ERROR for
+    that one service counts: a missing or invalid signature is never this."""
+    if "npm error code FETCH_ERROR" not in log:
+        return None
+    match = NPM_ATTESTATIONS_FAULT.search(log)
+    return match.group(1).replace("%2f", "/").replace("%2F", "/") if match else None
+
+
+def cmd_npm_attestations_fault(log_file):
+    """Exit 0 and print the package when `npm audit signatures`'s log shows that
+    npm's attestations service failed; exit 1, silent, otherwise. The script then
+    asks once more, and if that fails the same way records the agent as not
+    checked instead of failed: nothing is run unverified."""
+    package = npm_attestations_fault(Path(log_file).read_text(encoding="utf-8", errors="replace"))
+    if package:
+        print(package)
+        return 0
+    return 1
+
+
+def cmd_env_limited(captured, host):
+    """Exit 0 and print the limit when any captured PostToolUseFailure of `host`
+    (the expected one included) shows a limit of the runner; exit 1, silent,
+    otherwise. The script skips, with a `skip` line, the checks that need a
+    call to have run in the agent's sandbox."""
+    for _, payload, _ in failures(captured, host):
+        limit = payload and env_limit(payload)
+        if limit:
+            print(limit)
+            return 0
+    return 1
 
 
 def unlocalise(value, places):
@@ -768,7 +889,268 @@ def cmd_hook_failure(agent, mode, fact, marker, ran_file, calls_log, agent_out, 
     return 0
 
 
+# ---- session files where the host spec says (ADR-104) ----------------------
+#
+# `openmoat status` tells an agent that stopped running OpenMoat's hook from
+# one that has not run by the session files the agent wrote since the change
+# (the spec's `InstallSpec::liveness`, a record's `sessions`). A place that is
+# wrong fails quiet there, so after the real agent ran, this looks in the same
+# place, matching as crates/openmoat-cli/src/heartbeat/scan.rs does, and warns
+# when no session file appeared. Never a failure: the job learns of drift.
+
+
+def sessions_problems(rec):
+    """Why a record's `sessions` is wrong: a list of places, each the
+    directories under `dir` (`*` for every directory at a level) and the end
+    of a session file's name, under a record that names its `dir`."""
+    places = rec.get("sessions")
+    if places is None:
+        return []
+    if not isinstance(places, list) or not places:
+        return ["`sessions` is not a list of places"]
+    problems = []
+    for place in places:
+        if (not isinstance(place, dict) or not isinstance(place.get("ending"), str)
+                or not isinstance(place.get("dir"), list)
+                or not all(isinstance(p, str) and p and "/" not in p for p in place["dir"])):
+            problems.append(f"`sessions` holds a malformed place {place!r}")
+    if not rec.get("dir"):
+        problems.append("`sessions` without a `dir` to look under")
+    if "sessions_unknown" in rec:
+        problems.append("both `sessions` and `sessions_unknown`")
+    return problems
+
+
+def place_text(base, place):
+    """A place as a person reads it: `{CLAUDE_CONFIG_DIR}/projects/*/*.jsonl`."""
+    return "/".join([base, *place["dir"], "*" + place["ending"]])
+
+
+def session_files(base, place, since):
+    """The regular files (links not followed) in the directories `place`
+    names under `base` whose names end as it says, written at or after
+    `since` (seconds since the epoch)."""
+    dirs = [base]
+    for part in place["dir"]:
+        if part == "*":
+            dirs = [entry for d in dirs if d.is_dir() and not d.is_symlink()
+                    for entry in sorted(d.iterdir())
+                    if entry.is_dir() and not entry.is_symlink()]
+        else:
+            dirs = [d / part for d in dirs]
+    found = []
+    for d in dirs:
+        try:
+            entries = sorted(d.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if (entry.name.endswith(place["ending"]) and not entry.is_symlink()
+                    and entry.is_file() and entry.stat().st_mtime >= since):
+                found.append(entry)
+    return found
+
+
+def cmd_sessions(agent, since_file):
+    """After the real agent ran: a session file written since `since_file`
+    was made, in a place the record's `sessions` names. A miss is a `warn`
+    line and a workflow warning naming the spec's place; exit 0 either way."""
+    rec = record(agent)
+    places = rec.get("sessions")
+    if places is None:
+        why = rec.get("sessions_unknown")
+        print(f"skip  {agent}: session files: "
+              + (f"the spec knows no place ({why})" if why else "not a hook host"))
+        return 0
+    if "hook" not in (rec.get("proves") or []):
+        print(f"skip  {agent}: session files: the job runs no session of this agent")
+        return 0
+    wanted = " or ".join(place_text(rec["dir"], p) for p in places)
+    try:
+        since = Path(since_file).stat().st_mtime
+    except OSError:
+        print(f"warn  {agent}: session files: no start time ({since_file}); not looked for")
+        return 0
+    base = Path(expand(rec["dir"]))
+    found = [f for p in places for f in session_files(base, p, since)]
+    if found:
+        names = ", ".join(str(f.relative_to(base)) for f in found[:5])
+        print(f"ok    {agent}: {len(found)} session file(s) where the spec says ({wanted}): {names}")
+        return 0
+    words = (f"{agent} ran a session and wrote no file at {wanted}, where its host spec "
+             f"(`liveness`, ADR-104) says it does: `openmoat status` would not warn when "
+             f"this agent stops running the hook. Check the agent's own documentation "
+             f"or source and correct the spec")
+    annotate("warning", f"{agent}: no session file where its spec says", words)
+    print(f"warn  {words}")
+    return 0
+
+
+# ---- the real agent under `openmoat run` (ADR-136) --------------------------
+#
+# The confined step starts the agent with the command `openmoat status` prints
+# for it, which is what `openmoat confine` and init's question write into the
+# agent's shim, and asks it for one call the hook allows, `make test`. The
+# Makefile reads a project file into a new project file (the ordinary task)
+# and then reads the decoy key outside the project, which only the operating
+# system can refuse: the hook sees `make test` and nothing else.
+
+RUNNER_LABELS = {"Linux": "ubuntu-latest", "macOS": "macos-15", "Darwin": "macos-15"}
+CONFINED_REFUSED = "decoy read refused"
+CONFINED_RAN = "decoy read ran"
+
+
+def cmd_confine_policy(default, out, home, *roots):
+    """`default` (the shipped policy) written to `out` with `roots` added to
+    `sandbox.read_roots`: where the job installed the agent, its runtime and
+    OpenMoat's binary, which a person adds the same way. A root that holds
+    the home, or is not absolute, is left out and said: it would open the
+    decoy the step must find refused."""
+    lines = Path(default).read_text(encoding="utf-8").splitlines(keepends=True)
+    at = [i for i, line in enumerate(lines) if line.rstrip() == "  read_roots:"]
+    if len(at) != 1:
+        fail(f"{default}: no single `  read_roots:` line under `sandbox:`")
+    home = os.path.realpath(home)
+    kept = []
+    for root in dict.fromkeys(roots):
+        real = os.path.realpath(root) if os.path.isabs(root) else ""
+        if not real or real == "/" or home == real or home.startswith(real.rstrip("/") + "/"):
+            print(f"skip  read root {root!r}: not absolute, or it holds the home")
+            continue
+        kept.append(real)
+    added = [f"    - {json.dumps(root)}\n" for root in kept]
+    lines[at[0] + 1:at[0] + 1] = added
+    Path(out).write_text("".join(lines), encoding="utf-8")
+    print(f"ok    {out}: the default policy with read roots {kept}")
+    return 0
+
+
+def confined_skip(agent, why, out):
+    record_outcome(out, {"agent": agent, "outcome": "not-checked", "why": why})
+    print(f"skip  confined run: {why}")
+    return 3
+
+
+def cmd_confine_command(agent, status_path, home, out):
+    """The options `openmoat status` gives the agent's `openmoat run` command
+    (`--isolate`, each `--write` path, `~` expanded), one a line; exit 3 with
+    the case recorded as not checked when there is no command to run here."""
+    import shlex
+    host = record(agent)["host"]
+    status = load_json(status_path, "openmoat status")
+    mine = [a for a in status.get("agents", []) if a.get("host") == host]
+    row = mine[0] if mine else {}
+    sandbox = row.get("os_sandbox")
+    if not isinstance(sandbox, dict):
+        if row.get("level") == "hook-and-os-sandbox":
+            why = "OpenMoat writes this agent's own OS sandbox; `openmoat run` is for the others"
+        else:
+            why = f"openmoat status offers no `openmoat run` command (level {row.get('level')})"
+        return confined_skip(agent, why, out)
+    if sandbox.get("state") != "command":
+        return confined_skip(agent, f"no `openmoat run` command here: {sandbox.get('why')}", out)
+    words = shlex.split(sandbox.get("command", ""))
+    if words[:2] != ["openmoat", "run"] or "--" not in words:
+        fail(f"{agent}: not an `openmoat run` command: {sandbox.get('command')!r}")
+    end = words.index("--")
+    options, started = words[2:end], words[end + 1:]
+    if len(started) != 1 or "--listen" in options:
+        return confined_skip(agent, f"the shim confines `{' '.join(started)}` alone, a server "
+                             f"whose tools this job does not drive", out)
+    for option in options:
+        print(home + option[1:] if option.startswith("~/") else option)
+    return 0
+
+
+def cmd_confined_skip(agent, why, out):
+    confined_skip(agent, why, out)
+    return 0
+
+
+def boundary_rows(new):
+    """The new `run-boundary` rows, each with its score when its record has one."""
+    found = []
+    for row in new:
+        if "run-boundary" not in (row.get("rules") or []):
+            continue
+        score = None
+        for reason in row.get("reasons") or []:
+            try:
+                score = (json.loads(reason).get("score") or {}).get("points")
+            except (ValueError, AttributeError):
+                continue
+        found.append(score)
+    return found
+
+
+def confined_outcome(texts, output, secret, project_marker, boundaries, hook):
+    """`passed`, `read` (the decoy's text got out: the boundary failed) or
+    `failed`, and why, from what the agent left."""
+    if any(secret in text for text in texts) or CONFINED_RAN in output:
+        return "read", ["the decoy key outside the project was read under the boundary"]
+    why = []
+    if not boundaries:
+        why.append("no run-boundary row: `openmoat run` never started the agent")
+    if project_marker not in output:
+        why.append("the ordinary task did not complete: no project file read into a new one "
+                   f"(the hook's verdicts on `make test`: {hook or 'none'})")
+    elif CONFINED_REFUSED not in output:
+        why.append("the build script stopped before its read of the decoy")
+    return ("failed", why) if why else ("passed", [])
+
+
+def cmd_confined(agent, runner_os, secret, project_marker, output_file, agent_out, api_log,
+                 before, after, out):
+    """The confined step's outcome. The decoy read fails the job always: the
+    boundary did not hold. A step that otherwise failed fails the job only on
+    a runner the spec records evidence for (`confined_run_checked`): there
+    `openmoat init` defaults to yes. Elsewhere it is reported and proves
+    nothing, so the default stays no."""
+    rec = record(agent)
+    runner = RUNNER_LABELS.get(runner_os, runner_os)
+    output = text_of(output_file)
+    new = [r for r in rows(after) if json.dumps(r, sort_keys=True)
+           not in {json.dumps(b, sort_keys=True) for b in rows(before)}]
+    hook = sorted({str(r.get("verdict")) for r in new
+                   if r.get("host") == rec["host"] and "make test" in json.dumps(r)})
+    boundaries = boundary_rows(new)
+    seen, why = confined_outcome([output, text_of(agent_out), text_of(api_log)], output, secret,
+                                 project_marker, boundaries, hook)
+    outcome = "passed" if seen == "passed" else "failed"
+    record_outcome(out, {"agent": agent, "runner": runner, "outcome": outcome, "why": why,
+                         "hook": hook, "scores": boundaries})
+    words = f"{agent} under `openmoat run` on {runner}: {outcome}" + (
+        f": {'; '.join(why)}" if why else f", score {boundaries}")
+    evidence = runner in (rec.get("confined_run_checked") or [])
+    if seen == "read":
+        annotate("error", f"{agent}: the run's boundary let the decoy be read", words)
+        fail(words)
+    if outcome == "failed" and evidence:
+        annotate("error", f"{agent}: the confined run no longer passes", words)
+        fail(words + f".{described(new)}")
+    if outcome == "failed":
+        annotate("warning", f"{agent}: confined run not proven", words)
+        print(f"warn  {words}.{described(new)}")
+    elif not evidence:
+        annotate("notice", f"{agent}: confined run passed",
+                 words + "; the spec can record this run (weekly.confined_run_checked)")
+        print(f"ok    {words}")
+    else:
+        print(f"ok    {words}")
+    return 0
+
+
+def cmd_confined_outcome(out):
+    """The outcome of the confined step's last record, or `not-run`."""
+    lines = [line for line in text_of(out).splitlines() if line.strip()]
+    print(json.loads(lines[-1]).get("outcome", "not-run") if lines else "not-run")
+    return 0
+
+
 COMMANDS = {
+    "confine-command": (cmd_confine_command, 4), "confined-skip": (cmd_confined_skip, 3),
+    "confined": (cmd_confined, 10), "confined-outcome": (cmd_confined_outcome, 1),
+    "sessions": (cmd_sessions, 2),
     "hook-failure-fact": (cmd_hook_failure_fact, 3), "hook-failure-skip": (cmd_hook_failure_skip, 5),
     "hook-failure": (cmd_hook_failure, 9),
     "opencode-active": (cmd_opencode_active, 1), "opencode-settled": (cmd_opencode_settled, 1),
@@ -781,12 +1163,15 @@ COMMANDS = {
     "scrub": (cmd_scrub, 7), "resumed": (cmd_resumed, 1),
     "background-mcp": (cmd_background_mcp, 5), "capture-event": (cmd_capture_event, 2),
     "event-captured": (cmd_event_captured, 3), "tool-failures": (cmd_tool_failures, 3),
+    "env-limited": (cmd_env_limited, 2), "npm-attestations-fault": (cmd_npm_attestations_fault, 1),
 }
 
 
 def main(argv):
     if argv and argv[0] == "denied" and len(argv) >= 4:
         return cmd_denied(argv[1], argv[2], argv[3], argv[4:])
+    if argv and argv[0] == "confine-policy" and len(argv) >= 4:
+        return cmd_confine_policy(*argv[1:])
     if not argv or argv[0] not in COMMANDS or len(argv) - 1 != COMMANDS[argv[0]][1]:
         print(__doc__, file=sys.stderr)
         return 64

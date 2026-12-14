@@ -20,7 +20,7 @@ pub(super) fn require(sb: &Sandbox, section: &str) {
     policy.push('\n');
     policy.push_str(section);
     std::fs::write(&path, policy).unwrap();
-    let out = sb.moat_as_person(&["doctor", "--accept"]);
+    let out = sb.accept_policy();
     assert!(text(&out).contains("re-pinned"), "{}", text(&out));
 }
 
@@ -51,7 +51,7 @@ fn allow_env(sb: &Sandbox, name: &str) {
         "the default policy has a `sandbox:` section"
     );
     std::fs::write(&path, edited).unwrap();
-    let out = sb.moat_as_person(&["doctor", "--accept"]);
+    let out = sb.accept_policy();
     assert!(text(&out).contains("re-pinned"), "{}", text(&out));
 }
 

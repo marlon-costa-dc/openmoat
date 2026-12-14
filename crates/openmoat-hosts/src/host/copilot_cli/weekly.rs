@@ -29,4 +29,10 @@ pub(super) const WEEKLY: Weekly = Weekly {
         ..WeeklyRun::BASE
     }]),
     env: &[("COPILOT_CACHE_HOME", "{ROOT}/copilot-cache")],
+    // `latest agents` run 46683097482: the confined step passed on Linux
+    // (score 85) and macOS (score 100).
+    confined_run_checked: crate::contract::ConfinedRunChecked {
+        runners: &[crate::contract::Runner::Linux, crate::contract::Runner::Mac],
+        run: Some("https://github.com/crocodile-labs/openmoat/actions/runs/46683097482"),
+    },
 };

@@ -21,6 +21,8 @@ fn generated(yaml: &str) -> Generated {
         terminals: vec!["/dev/pts/3".into()],
         trust: None,
         tool_shell: None,
+        helpers: None,
+        listen: None,
     };
     let ir = openmoat_core::ir::lower(&policy, &ctx).expect("lowers");
     generate(&ir, &grants).expect("generates")
@@ -129,4 +131,41 @@ fn an_allow_default_grants_the_root() {
     let out = generated("version: 1\ndefaults:\n  fs.read: allow\n");
     assert!(out.rules.read.contains(&"/".to_owned()));
     assert!(!out.rules.write.contains(&"/".to_owned()));
+}
+
+/// An empty network allowlist is no network, never all of it (ADR-108): the
+/// only TCP port is the proxy's, whatever the policy lists, and a policy
+/// whose `net` default is allow gains no other port either; the proxy then
+/// refuses every host the list does not name.
+#[test]
+fn an_empty_allowlist_leaves_only_the_proxy_port() {
+    for yaml in [
+        "version: 1\n",
+        "version: 1\ndefaults: { net: deny }\nallow: []\n",
+        "version: 1\ndefaults: { net: allow }\n",
+    ] {
+        let out = generated(yaml);
+        assert_eq!(out.rules.connect_port, Some(18080), "{yaml:?}");
+    }
+}
+
+/// Landlock grants by folder: no rule the default policy makes reaches the
+/// proxy CA's key and certificate or the key session credentials are signed
+/// with, so `openmoat run`'s commands can open none of them.
+#[test]
+fn no_grant_reaches_the_proxy_keys() {
+    let home = crate::home::Home::at("/home/me/.moat".into());
+    let mut keys = crate::proxy_ca::files(&home);
+    keys.push(crate::proxy_session::key_path(&home));
+    let out = generated(DEFAULT_POLICY);
+    let rules = &out.rules;
+    for key in keys {
+        for granted in rules.read.iter().chain(&rules.write).chain(&rules.list) {
+            assert!(
+                !key.starts_with(granted),
+                "{granted} grants {}",
+                key.display()
+            );
+        }
+    }
 }

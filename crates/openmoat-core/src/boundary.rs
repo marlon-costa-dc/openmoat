@@ -11,6 +11,15 @@
 
 use serde::{Deserialize, Serialize};
 
+mod score;
+mod vm;
+pub use score::{
+    ProtectionScore, ScoreItem, WEIGHTS_LINUX, WEIGHTS_MACOS, WEIGHTS_WINDOWS, weights,
+};
+pub use vm::{
+    CONTROL_VSOCK, GUARD_VSOCK, PROXY_VSOCK, VmBoundary, VmImageFile, VmShare, WEIGHTS_VM, vm_score,
+};
+
 /// The version of the record's JSON form.
 pub const VERSION: u32 = 1;
 
@@ -38,6 +47,39 @@ pub struct EffectiveBoundary {
     /// What the check after the agent started found; `None` before the
     /// agent starts (`--print-boundary`) or where no report came back.
     pub launch: Option<LaunchCheck>,
+    /// Which inherited variables reach the agent (ADR-105), names only;
+    /// absent from records written before it was added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<RunEnvironment>,
+    /// The protection score of this run (ADR-108): which of the platform's
+    /// kernel features are in force, out of 100, with the missing ones named.
+    /// Set by [`Self::rescore`], which [`Self::launched`] calls again; absent
+    /// from records written before it was added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<ProtectionScore>,
+    /// A run in a guest (ADR-146): what the VM had; its score is the VM
+    /// table's. Absent for every other run and from records written before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm: Option<VmBoundary>,
+}
+
+/// What of the environment `openmoat run` was started from reaches the
+/// program it starts (ADR-105). Names only: a value is never in the record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunEnvironment {
+    /// Whether only the allowlist passes, rather than every inherited name.
+    pub scrubbed: bool,
+    /// What chose it, in the words the run notice uses.
+    pub why: String,
+    /// Scrubbed: the inherited names that pass, sorted. Inherited: empty,
+    /// since every name passes, a brokered secret's excepted.
+    pub passed: Vec<String>,
+    /// The inherited names the program does not get, sorted; empty when the
+    /// environment is inherited.
+    pub withheld: Vec<String>,
+    /// The names that hold a brokered secret's placeholder instead of its
+    /// value (ADR-020), sorted.
+    pub brokered: Vec<String>,
 }
 
 /// The tier asked for on the command line.
@@ -59,7 +101,8 @@ pub enum Tier {
     /// The agent's own sandbox and OpenMoat's hooks, without `openmoat run`;
     /// named so a record compares with a hook-only session, never one a run starts.
     Standard,
-    /// Landlock and seccomp, or Seatbelt, over the whole machine.
+    /// Landlock and seccomp, or Seatbelt, over the whole machine; on Windows
+    /// a write-restricted token in a job object, which holds writes only.
     Lightweight,
     /// bubblewrap's own view of the machine around the same rules.
     Isolated,
@@ -89,6 +132,12 @@ pub enum Weaker {
     /// person's own `sandbox.project_top: writable` (ADR-090): `.env`,
     /// `.git/hooks` and `.moat` there are open to commands.
     ProjectTop,
+    /// Name lookups go through the system's resolver, which resolves under
+    /// its own account, so a lookup the agent asks for leaves the machine
+    /// (Windows as the agent account with its network filters, ADR-129).
+    /// The score lacks what would hold them, and `sandbox.strict: true` and
+    /// `require.run: full-boundary` refuse the run (ADR-135).
+    Dns,
 }
 
 /// How the agent's network is held.
@@ -112,6 +161,17 @@ pub enum NetworkMode {
     PortOnly,
     /// The Seatbelt profile allows the proxy's address alone (macOS).
     Profile,
+    /// The proxy variables alone (`HTTP_PROXY`, `HTTPS_PROXY`, …): nothing in
+    /// the operating system holds the network, so a program that ignores them
+    /// connects directly (Windows, ADR-115).
+    ProxyVariables,
+    /// Windows Filtering Platform filters for the agent account refuse every
+    /// connection and listen of its processes but one to loopback on the
+    /// proxy's port range (Windows as the agent account, ADR-129).
+    WfpAccount,
+    /// A guest with no network device: its one way out is a vsock port to
+    /// the proxy (macOS's VM boundary, ADR-146).
+    VmVsock,
 }
 
 /// The Landlock part of the record (Linux).
@@ -168,6 +228,9 @@ pub enum Mechanism {
     /// Pathname Unix sockets made outside the sandbox refused (ABI 9, best
     /// effort).
     LandlockResolveUnix,
+    /// Every UDP bind, connect and send refused (ABI 10, best effort, ADR-108):
+    /// the kernel's own rule beside the seccomp filter's refusal of UDP sockets.
+    LandlockUdp,
     /// The seccomp filters.
     Seccomp,
     /// `PR_SET_NO_NEW_PRIVS`: no set-user-ID gain across `exec`.
@@ -177,6 +240,47 @@ pub enum Mechanism {
     /// bubblewrap's view of the machine: the project without its denied
     /// paths, the read roots and `--write` paths (the Isolated tier).
     IsolatedView,
+    /// Windows: the agent's write-restricted token (ADR-115). A write needs
+    /// the run's own SIDs to be granted it too, and they are granted only on
+    /// the project, the run's temp directory and `--write` paths.
+    RestrictedToken,
+    /// Windows: the job object the agent and every process it starts are in,
+    /// which kills them all when the run ends and lets none break away.
+    JobObject,
+    /// Windows: the agent runs as OpenMoat's dedicated local account
+    /// (ADR-129), set up once by `openmoat agent-account setup`. A write
+    /// needs that account granted, which it is on the write roots and nowhere
+    /// else in the person's profile. Stands in for [`Self::RestrictedToken`]
+    /// in the score of a run that has it.
+    AgentAccount,
+    /// Windows: the Windows Filtering Platform filters that `openmoat
+    /// agent-account setup` installed for the agent account (ADR-129), which
+    /// hold its network to the proxy. Only a run as that account has it, and
+    /// only once the filters were read back as recorded.
+    WfpNetwork,
+    /// Windows: reads the policy denies refused by the operating system: deny
+    /// entries for the agent account (ADR-129). Only a run as that account
+    /// has it; a write-restricted token does not restrict reads.
+    WindowsReadDeny,
+    /// Windows: the agent's name lookups held to the proxy. Nothing holds
+    /// them yet (ADR-135): Windows' DNS Client service sends every lookup
+    /// under its own account, which no filter of the agent account matches,
+    /// so a lookup the agent asks for leaves the machine. Never available,
+    /// so a Windows run scores at most 95 and `sandbox.strict: true` refuses it.
+    WindowsDns,
+    /// The microVM tier (ADR-128, not built): the agent runs on a kernel of
+    /// its own under a VM monitor (KVM, Virtualization.framework).
+    VmHypervisor,
+    /// The microVM tier: the guest sees the project and `--write` paths, no
+    /// home directory.
+    VmProjectOnly,
+    /// The microVM tier: no network device; only a vsock port to the proxy.
+    VmProxyNetwork,
+    /// The microVM tier: the hook reaches `openmoat guard` on the host over
+    /// vsock.
+    VmGuardRelay,
+    /// The microVM tier: the kernel and root image match `sandbox.vm.image`.
+    VmImagePinned,
 }
 
 impl Mechanism {
@@ -189,10 +293,22 @@ impl Mechanism {
             Self::LandlockTcpPort => "landlock_tcp_port",
             Self::LandlockScopes => "landlock_scopes",
             Self::LandlockResolveUnix => "landlock_resolve_unix",
+            Self::LandlockUdp => "landlock_udp",
             Self::Seccomp => "seccomp",
             Self::NoNewPrivs => "no_new_privs",
             Self::NetworkNamespace => "network_namespace",
             Self::IsolatedView => "isolated_view",
+            Self::RestrictedToken => "restricted_token",
+            Self::JobObject => "job_object",
+            Self::AgentAccount => "agent_account",
+            Self::WfpNetwork => "wfp_network",
+            Self::WindowsReadDeny => "windows_read_deny",
+            Self::WindowsDns => "windows_dns",
+            Self::VmHypervisor => "vm_hypervisor",
+            Self::VmProjectOnly => "vm_project_only",
+            Self::VmProxyNetwork => "vm_proxy_network",
+            Self::VmGuardRelay => "vm_guard_relay",
+            Self::VmImagePinned => "vm_image_pinned",
         }
     }
 }
@@ -234,7 +350,9 @@ impl Restriction {
     /// for the seccomp filters and `no_new_privs` (`tested`), and for
     /// Landlock's required rights and bubblewrap's namespace and view
     /// (`applied`). Best-effort steps and Seatbelt, which nothing reports,
-    /// are missing only when reported off.
+    /// are missing only when reported off. On Windows the token, the account,
+    /// the job and the read denies must be confirmed on the agent's own
+    /// process, and the network filters with it (`tested`).
     #[must_use]
     pub fn missing(&self, launched: bool) -> bool {
         if !self.configured || !self.available {
@@ -242,14 +360,29 @@ impl Restriction {
         }
         let reported_off = self.applied == Some(false) || self.tested == Some(false);
         let confirmed = match self.name {
-            Mechanism::Seccomp | Mechanism::NoNewPrivs => self.tested == Some(true),
+            Mechanism::Seccomp
+            | Mechanism::NoNewPrivs
+            | Mechanism::RestrictedToken
+            | Mechanism::AgentAccount
+            | Mechanism::WindowsReadDeny
+            | Mechanism::WfpNetwork
+            | Mechanism::JobObject => self.tested == Some(true),
             Mechanism::LandlockFilesystem
             | Mechanism::LandlockTcpPort
             | Mechanism::NetworkNamespace
             | Mechanism::IsolatedView => self.applied == Some(true),
-            Mechanism::LandlockScopes | Mechanism::LandlockResolveUnix | Mechanism::Seatbelt => {
-                true
-            }
+            Mechanism::LandlockScopes
+            | Mechanism::LandlockResolveUnix
+            | Mechanism::LandlockUdp
+            | Mechanism::Seatbelt => true,
+            // the microVM tier is not built: nothing reports it (ADR-128);
+            // nothing holds Windows' name lookups yet (ADR-135)
+            Mechanism::WindowsDns
+            | Mechanism::VmHypervisor
+            | Mechanism::VmProjectOnly
+            | Mechanism::VmProxyNetwork
+            | Mechanism::VmGuardRelay
+            | Mechanism::VmImagePinned => false,
         };
         reported_off || (launched && !confirmed)
     }
@@ -283,6 +416,42 @@ pub struct LaunchCheck {
     pub proc_seccomp_filter: Option<bool>,
     /// The report came from `openmoat isolated` inside bubblewrap.
     pub in_bubblewrap: bool,
+    /// Windows: the agent's process was created with the write-restricted
+    /// token (`CreateProcessAsUserW` took it); absent from other records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restricted_token: Option<bool>,
+    /// Windows: the agent's own token, read back before it ran, is restricted
+    /// (`IsTokenRestricted`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_token_restricted: Option<bool>,
+    /// Windows: the agent was put in the run's kill-on-close job before it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_object: Option<bool>,
+    /// Windows: the agent's process, checked before it ran, is in that job
+    /// (`IsProcessInJob`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_in_job: Option<bool>,
+    /// Windows: the agent was started as OpenMoat's agent account
+    /// (`CreateProcessWithLogonW`, ADR-129).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_account: Option<bool>,
+    /// Windows: the user of the agent's own token, read back before it ran,
+    /// is the account's SID that `openmoat agent-account setup` recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_token_account: Option<bool>,
+    /// Windows: the deny entries for the account on the places the policy's
+    /// read denies name were set before the agent started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_denies: Option<bool>,
+    /// Windows: the agent account's network filters were read back from the
+    /// system as `openmoat agent-account setup` recorded them, before the
+    /// agent started, and the proxy listens on their permitted range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wfp_filters: Option<bool>,
+    /// macOS's VM boundary (ADR-146): milliseconds from the monitor's start
+    /// to the guest's launch report, set by the run on the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_start_ms: Option<u64>,
     /// Why the launch was stopped, when it was.
     pub failure: Option<String>,
 }
@@ -359,6 +528,7 @@ impl EffectiveBoundary {
                 Mechanism::LandlockFilesystem | Mechanism::LandlockTcpPort => (enforced, None),
                 Mechanism::LandlockScopes => (step(6), None),
                 Mechanism::LandlockResolveUnix => (step(9), None),
+                Mechanism::LandlockUdp => (step(10), None),
                 Mechanism::Seccomp => (
                     check.seccomp_filters.map(|n| n > 0),
                     check.proc_seccomp_filter,
@@ -367,7 +537,28 @@ impl EffectiveBoundary {
                 Mechanism::NetworkNamespace | Mechanism::IsolatedView => {
                     (Some(check.in_bubblewrap), None)
                 }
-                Mechanism::Seatbelt => (None, None),
+                Mechanism::RestrictedToken => {
+                    (check.restricted_token, check.agent_token_restricted)
+                }
+                Mechanism::JobObject => (check.job_object, check.agent_in_job),
+                Mechanism::AgentAccount => (check.agent_account, check.agent_token_account),
+                // The entries name the account: in force once the agent is it.
+                Mechanism::WindowsReadDeny => (check.read_denies, check.agent_token_account),
+                // The filters name the account too: in force once the agent is it.
+                Mechanism::WfpNetwork => (
+                    check.wfp_filters,
+                    check
+                        .wfp_filters
+                        .zip(check.agent_token_account)
+                        .map(|(filters, account)| filters && account),
+                ),
+                Mechanism::Seatbelt
+                | Mechanism::WindowsDns
+                | Mechanism::VmHypervisor
+                | Mechanism::VmProjectOnly
+                | Mechanism::VmProxyNetwork
+                | Mechanism::VmGuardRelay
+                | Mechanism::VmImagePinned => (None, None),
             };
             if restriction.configured {
                 restriction.applied = applied;
@@ -375,6 +566,15 @@ impl EffectiveBoundary {
             }
         }
         self.launch = Some(check);
+        self.rescore();
+    }
+
+    /// Work out [`Self::score`] from the record as it stands.
+    pub fn rescore(&mut self) {
+        self.score = Some(match &self.vm {
+            Some(vm) => vm::of(vm, self.launch.as_ref()),
+            None => score::of(self),
+        });
     }
 
     /// The restrictions the run asked for, the system has, and the launch

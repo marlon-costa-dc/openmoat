@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context as _, Result};
 use openmoat_audit::{FileProvenance, NewProvenance, ProvenanceKind, SessionWrite, Store};
-use openmoat_core::{Action, AtomicAction, CompiledPolicy, TaintSettings};
+use openmoat_core::{Action, AtomicAction, CompiledPolicy, Taint, TaintSettings};
 use openmoat_hosts::Replacement;
 
 use crate::guard_relay::MAX_PAYLOAD_BYTES;
@@ -37,6 +37,9 @@ pub struct Call<'a> {
     pub edits: &'a [Replacement],
     /// The untrusted content the session had read before this call.
     pub untrusted: Option<&'a str>,
+    /// The session's taint before this call, for the labels its writes
+    /// carry (ADR-140, `file_labels.rs`).
+    pub taint: &'a Taint,
 }
 
 /// What [`observe`] found for one call.
@@ -47,6 +50,9 @@ pub struct Seen {
     /// The files the call writes, for the session's own record of what it
     /// wrote (ADR-039), kept whatever the session read.
     pub written: Vec<SessionWrite>,
+    /// The data labels the call takes in from files and leaves in the files
+    /// it writes (ADR-140).
+    pub labels: super::file_labels::Found,
 }
 
 impl Seen {
@@ -62,8 +68,20 @@ impl Seen {
             .add_provenance(event, host, session, &self.rows)
             .context("recording file provenance")?;
         store
+            .add_file_labels(event, host, session, &self.labels.rows)
+            .context("recording the labels of files")?;
+        store
             .add_session_writes(event, host, session, &self.written)
             .context("recording the files this session wrote")
+    }
+
+    /// `taint` with the labels this call takes in from files, which its own
+    /// decision carries (`curl -T notes.txt …` sends what it reads).
+    #[must_use]
+    pub fn labelled(&self, taint: &Taint) -> Taint {
+        let mut out = taint.clone();
+        out.add_file_labels(&self.labels.taken);
+        out
     }
 }
 
@@ -103,6 +121,7 @@ pub fn observe(store: &Store, policy: &CompiledPolicy<'_>, call: &Call<'_>) -> R
             }
         })
         .collect();
+    seen.labels = super::file_labels::observe(store, policy, call, &files, &seen.written)?;
     if !TaintSettings::provenance_on(policy.policy().taint.as_ref())
         || (call.untrusted.is_none() && !store.has_provenance()?)
     {

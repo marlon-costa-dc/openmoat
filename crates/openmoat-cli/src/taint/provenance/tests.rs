@@ -65,6 +65,7 @@ fn call(
             content,
             edits: &[],
             untrusted,
+            taint: &openmoat_core::Taint::default(),
         },
     )
     .unwrap();

@@ -3,7 +3,7 @@ name: pr-standards
 # Run once per PR change. Only same-repository PRs can update labels.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled, ready_for_review]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
@@ -18,7 +18,8 @@ jobs:
     name: labels · size · risk · body
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    if: github.actor != 'dependabot[bot]'
+    # A draft cannot merge: its checks run when it is marked ready for review.
+    if: github.actor != 'dependabot[bot]' && !github.event.pull_request.draft
     env:
       GH_TOKEN: ${{ github.token }}
       PR: ${{ github.event.pull_request.number }}
@@ -81,9 +82,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: apply labels
-        if: >-
-          github.event_name == 'pull_request_target' ||
-          github.event.pull_request.head.repo.full_name == github.repository
+        if: github.event.pull_request.head.repo.full_name == github.repository
         shell: bash
         env:
           TYPE: ${{ steps.derive.outputs.type }}

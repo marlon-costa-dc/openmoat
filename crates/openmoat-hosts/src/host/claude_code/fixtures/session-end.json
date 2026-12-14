@@ -1,0 +1,8 @@
+{
+  "session_id": "7c1e4b2a-55d0-4b8e-9a51-0e3c2f7d9b10",
+  "transcript_path": "/Users/me/.claude/projects/-p/7c1e4b2a-55d0-4b8e-9a51-0e3c2f7d9b10.jsonl",
+  "cwd": "/p",
+  "permission_mode": "default",
+  "hook_event_name": "SessionEnd",
+  "reason": "prompt_input_exit"
+}

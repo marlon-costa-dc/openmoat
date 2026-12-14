@@ -10,6 +10,8 @@ changes every place below at once:
 - Cargo.lock and fuzz/Cargo.lock record it for every `openmoat*` package;
 - sdk/js/package.json, the JavaScript SDK, has it as its `version` (ADR-046);
 - README.md and docs/ROADMAP.md say "The latest release is `<version>`";
+- the sample output and the "what <version> changes" links show it, and those
+  links and docs/INSTALL.md's newest upgrade note name it (`check_current`);
 - CHANGELOG.md starts with `## [Unreleased]`, then `## [<version>] - YYYY-MM-DD`,
   names each release once and repeats no `###` heading inside one section.
 
@@ -23,6 +25,7 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+VERSION = r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-dc\d+)?"
 LATEST = re.compile(r"The latest release is `([^`]+)`")
 RELEASE = re.compile(r"^## \[([^\]]+)\](?: - (\d{4}-\d{2}-\d{2}))?\s*$")
 
@@ -71,6 +74,44 @@ def check_docs(version, problems):
                 problems.append(f"{doc}: says the latest release is {stated}, workspace is {version}")
 
 
+# Places that show the running release: sample output (`openmoat init`'s
+# first line, its `--format json`), the link to "what this release changes"
+# and that link's upgrade note. A release PR that misses one leaves the docs
+# naming an older release as the current one.
+CURRENT = [
+    ("README.md", re.compile(rf"OpenMoat ({VERSION}) · ")),
+    ("docs/INSTALL.md", re.compile(rf"OpenMoat ({VERSION}) · ")),
+    ("docs/USAGE.md", re.compile(rf'"version": "({VERSION})", "dry_run"')),
+    ("README.md", re.compile(rf"what ({VERSION}) changes")),
+    ("docs/README.md", re.compile(rf"what ({VERSION}) changes")),
+    ("docs/USAGE.md", re.compile(rf"\n({VERSION}) changes for you")),
+]
+UPGRADE_NOTE = re.compile(r"INSTALL\.md#from-\d+(?:-dc\d+)?-to-(\d+(?:-dc\d+)?)\)")
+
+
+def check_current(version, problems):
+    for doc, pattern in CURRENT:
+        found = pattern.findall((ROOT / doc).read_text(encoding="utf-8"))
+        if not found:
+            problems.append(f"{doc}: no current-release version matches {pattern.pattern!r}")
+        for stated in found:
+            if stated != version:
+                problems.append(f"{doc}: shows {stated} as the current release, workspace is {version}")
+    digits = version.replace(".", "")
+    for doc in ("README.md", "docs/README.md", "docs/USAGE.md"):
+        found = UPGRADE_NOTE.findall((ROOT / doc).read_text(encoding="utf-8"))
+        if not found:
+            problems.append(f"{doc}: no current-release upgrade note link")
+        for to in found:
+            if to != digits:
+                problems.append(
+                    f"{doc}: links the upgrade note to {to}, workspace is {version} ({digits})"
+                )
+    install = (ROOT / "docs/INSTALL.md").read_text(encoding="utf-8")
+    if not re.search(rf"^### From {VERSION} to {re.escape(version)}$", install, re.M):
+        problems.append(f"docs/INSTALL.md: no '### From … to {version}' upgrade note")
+
+
 def check_changelog(version, problems):
     releases, subsections, current = [], set(), None
     for number, line in enumerate((ROOT / "CHANGELOG.md").read_text(encoding="utf-8").splitlines(), 1):
@@ -97,10 +138,14 @@ def check_changelog(version, problems):
 def main():
     version = toml("Cargo.toml")["workspace"]["package"]["version"]
     problems = []
+    if not isinstance(version, str) or not re.fullmatch(VERSION, version):
+        print(f"Cargo.toml: invalid release version {version!r}; expected X.Y.Z or X.Y.Z-dcN")
+        return 1
     check_manifests(version, problems)
     check_lockfiles(version, problems)
     check_packages(version, problems)
     check_docs(version, problems)
+    check_current(version, problems)
     check_changelog(version, problems)
     for problem in problems:
         print(problem)

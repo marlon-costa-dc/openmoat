@@ -71,4 +71,5 @@ pub(super) const WEEKLY: Weekly = Weekly {
         },
     ]),
     env: &[],
+    confined_run_checked: crate::contract::ConfinedRunChecked::NONE,
 };

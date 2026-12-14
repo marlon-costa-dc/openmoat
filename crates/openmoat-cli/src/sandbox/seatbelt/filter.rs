@@ -6,8 +6,14 @@
 //! `.mcp.json`, while every later open of `.mcp.json` reaches it. Deny filters
 //! are therefore written case-folded there ([`Case::Folded`]): each ASCII
 //! letter matches in either case.
+//!
+//! A home, project or moved directory whose name holds a glob character comes
+//! in the IR as one-character classes (`/w/a[*]b`). A `literal` or `subpath`
+//! filter compares the string as written, so such a path is written with the
+//! character itself (`(subpath "/w/a*b")`), and in a regex the character is
+//! escaped (`a\*b`), as every other literal character is.
 
-use super::super::patterns::literal_tree;
+use super::super::patterns::{literal_tree, spliced_class};
 
 /// How a filter compares letters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,8 +28,8 @@ pub(super) enum Case {
 pub(super) fn filter(pattern: &str, case: Case) -> String {
     match literal_tree(pattern) {
         _ if case == Case::Folded => format!("(regex {})", quote(&regex(pattern, case))),
-        Some(dir) if pattern.ends_with("/**") => format!("(subpath {})", quote(dir)),
-        Some(path) => format!("(literal {})", quote(path)),
+        Some(dir) if pattern.ends_with("/**") => format!("(subpath {})", quote(&dir)),
+        Some(path) => format!("(literal {})", quote(&path)),
         None => format!("(regex {})", quote(&regex(pattern, case))),
     }
 }
@@ -63,7 +69,10 @@ pub(super) fn regex(glob: &str, case: Case) -> String {
                     (")".to_owned(), 1)
                 }
                 ',' if depth > 0 => ("|".to_owned(), 1),
-                '[' => class(rest, case).unwrap_or_else(|| (escape('[', case), 1)),
+                '[' => match spliced_class(rest) {
+                    Some(text) => (escape(text, case), 3),
+                    None => class(rest, case).unwrap_or_else(|| (escape('[', case), 1)),
+                },
                 '\\' => match rest[1..].chars().next() {
                     Some(next) => (escape(next, case), 1 + next.len_utf8()),
                     None => (escape('\\', case), 1),

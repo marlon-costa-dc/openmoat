@@ -44,6 +44,10 @@ use sha2::{Digest as _, Sha256};
 use super::{Store, StoreError};
 use crate::ChainKey;
 
+mod start;
+pub(super) use start::check_key_start;
+use start::key_start;
+
 /// `prev_hash` of the first chained event: 64 zeros.
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -154,6 +158,10 @@ pub enum BreakKind {
     /// An export line claims another audit key than the lines before it, or
     /// does not verify with the key the lines before it verified with.
     KeyMismatch,
+    /// The log's schema version is below the one that keys events while an
+    /// audit key exists: the version was set back by hand, so the MACs would
+    /// go unread.
+    SchemaSetBack,
 }
 
 impl BreakKind {
@@ -186,6 +194,10 @@ impl BreakKind {
             Self::KeyMismatch => {
                 "it claims another audit key than the lines before it, or does not verify with \
                  theirs (a forged line)"
+            }
+            Self::SchemaSetBack => {
+                "the log's schema version was set back below the one that keys events while \
+                 an audit key exists (rewritten)"
             }
         }
     }
@@ -340,6 +352,21 @@ impl Store {
             keyed: 0,
             keyed_after: None,
         };
+        // An audit key exists only for a log at the keyed version: one below it
+        // was set back by hand, and every MAC would go unread (ADR-101).
+        if self.chain_key().is_some() && !self.keyed() {
+            let first: Option<i64> =
+                self.conn
+                    .query_row("SELECT MIN(id) FROM events", [], |r| r.get(0))?;
+            if let Some(first) = first {
+                report.events = 1;
+                report.broken = Some(ChainBreak {
+                    id: super::EventId(first),
+                    kind: BreakKind::SchemaSetBack,
+                });
+            }
+            return Ok(report);
+        }
         if !self.chained() {
             report.events = self.count()?;
             report.unchained = report.events;
@@ -351,15 +378,7 @@ impl Store {
             key: self.chain_key(),
             after: keyed_after.unwrap_or(i64::MAX),
         };
-        let legacy_last_id: i64 = self
-            .conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'legacy_last_id'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
+        let legacy_last_id = self.legacy_last_id()?;
         let mut stmt = self.conn.prepare(&format!("{} ORDER BY id", self.rows()))?;
         let mut rows = stmt.query([])?;
         while let Some(raw) = rows.next()? {
@@ -390,68 +409,6 @@ impl Store {
             });
         }
         Ok(report)
-    }
-}
-
-/// What became of the event an audit key was made after.
-pub(super) enum KeyStart {
-    /// It is there with the hash the key recorded (or the key starts at 0).
-    Holds,
-    /// It is gone: the log ends before it, or it was deleted.
-    Missing,
-    /// It has another hash.
-    Changed,
-}
-
-impl KeyStart {
-    fn break_kind(&self) -> Option<BreakKind> {
-        match self {
-            Self::Holds => None,
-            Self::Missing => Some(BreakKind::Truncated),
-            Self::Changed => Some(BreakKind::KeyStartChanged),
-        }
-    }
-}
-
-/// Look up the event `key` was made after.
-pub(super) fn key_start(
-    conn: &rusqlite::Connection,
-    key: &ChainKey,
-) -> Result<KeyStart, StoreError> {
-    let after = key.after().0;
-    if after == 0 {
-        return Ok(KeyStart::Holds);
-    }
-    let stored: Option<Option<String>> = conn
-        .query_row(
-            "SELECT hash FROM events WHERE id = ?1",
-            params![after],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(match stored {
-        None => KeyStart::Missing,
-        Some(hash) if hash.as_deref() == key.after_hash() => KeyStart::Holds,
-        Some(_) => KeyStart::Changed,
-    })
-}
-
-/// [`key_start`] for a writer: an error unless the start holds.
-pub(super) fn check_key_start(
-    conn: &rusqlite::Connection,
-    key: &ChainKey,
-) -> Result<(), StoreError> {
-    match key_start(conn, key)? {
-        KeyStart::Holds => Ok(()),
-        KeyStart::Missing => {
-            let newest: Option<i64> =
-                conn.query_row("SELECT MAX(id) FROM events", [], |r| r.get(0))?;
-            Err(StoreError::KeyAhead {
-                newest: super::EventId(newest.unwrap_or(0)),
-                after: key.after(),
-            })
-        }
-        KeyStart::Changed => Err(StoreError::KeyStartChanged { after: key.after() }),
     }
 }
 
@@ -611,7 +568,14 @@ pub(crate) fn rehash_from(conn: &rusqlite::Connection, from: i64) -> Result<(), 
 /// The `id` and `prev_hash` the next event gets: one past the newest row, linked
 /// to its hash (or [`GENESIS`] when there is none, or it predates the chain).
 /// Called inside the write transaction, so concurrent writers serialise here.
-pub(crate) fn next_link(conn: &rusqlite::Connection) -> Result<(i64, String), StoreError> {
+///
+/// A newest row after `key`'s start without a hash was keyed once and had its
+/// chain removed: linking to [`GENESIS`] there would start a fresh chain that
+/// verifies on top of the rewritten events, so it is refused.
+pub(crate) fn next_link(
+    conn: &rusqlite::Connection,
+    key: &ChainKey,
+) -> Result<(i64, String), StoreError> {
     let last: Option<(i64, Option<String>)> = conn
         .query_row(
             "SELECT id, hash FROM events ORDER BY id DESC LIMIT 1",
@@ -620,6 +584,11 @@ pub(crate) fn next_link(conn: &rusqlite::Connection) -> Result<(i64, String), St
         )
         .optional()?;
     Ok(match last {
+        Some((id, None)) if id > key.after().0 => {
+            return Err(StoreError::KeyedEventUnhashed {
+                newest: super::EventId(id),
+            });
+        }
         Some((id, hash)) => (
             id.saturating_add(1),
             hash.unwrap_or_else(|| GENESIS.to_owned()),

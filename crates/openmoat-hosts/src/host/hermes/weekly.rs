@@ -33,4 +33,5 @@ pub(super) const WEEKLY: Weekly = Weekly {
         ..WeeklyRun::BASE
     }]),
     env: &[("HERMES_HOME", "{HOME}/.hermes")],
+    confined_run_checked: crate::contract::ConfinedRunChecked::NONE,
 };

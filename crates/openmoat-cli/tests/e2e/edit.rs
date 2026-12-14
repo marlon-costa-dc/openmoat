@@ -1,4 +1,5 @@
-//! `moat edit`, end to end, with a script standing in for the person's editor.
+//! `openmoat policy edit`, end to end, with a script standing in for the
+//! person's editor.
 
 use crate::common::{Sandbox, USAGE, text};
 use crate::hosts::dir_of;
@@ -7,9 +8,23 @@ use openmoat_hosts::Host;
 #[test]
 fn edit_without_a_terminal_is_refused() {
     let sb = Sandbox::installed(&[&dir_of(Host::ClaudeCode)]);
-    let out = sb.moat(&["edit"]);
+    let out = sb.moat(&["policy", "edit"]);
     assert_eq!(out.status.code(), Some(USAGE));
     assert!(text(&out).contains("must be run by a person in a terminal"));
+}
+
+/// The command is `openmoat policy edit`; the old top-level `openmoat edit`
+/// is gone, not an alias.
+#[test]
+fn edit_is_a_policy_subcommand_only() {
+    let sb = Sandbox::installed(&[&dir_of(Host::ClaudeCode)]);
+    let out = sb.moat(&["edit"]);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(
+        text(&out).contains("unrecognized subcommand"),
+        "{}",
+        text(&out)
+    );
 }
 
 #[cfg(unix)]
@@ -19,14 +34,14 @@ mod with_editor {
 
     use crate::common::{OK, Sandbox, USAGE, output, text};
 
-    /// Run `moat edit` as a person whose editor runs `script` on the file and
-    /// who then types `answer`.
+    /// Run `openmoat policy edit` as a person whose editor runs `script` on
+    /// the file and who then types `answer`.
     fn edit(sb: &Sandbox, script: &str, answer: &str) -> Output {
         let editor = sb.home.join("editor.sh");
         std::fs::write(&editor, format!("#!/bin/sh\n{script}\n")).unwrap();
         std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut cmd = sb.command();
-        cmd.arg("edit")
+        cmd.args(["policy", "edit"])
             .env("MOAT_ASSUME_TTY", "1")
             .env("EDITOR", &editor);
         output(&mut cmd, Some(answer))

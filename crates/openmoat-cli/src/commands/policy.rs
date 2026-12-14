@@ -16,11 +16,13 @@ use crate::integrity;
 use crate::realpath::FsPathResolver;
 use crate::render;
 
+mod compare;
 mod diff;
 mod migrate;
 mod pack;
 mod upgrade;
 
+pub use compare::run as diff;
 pub use diff::run as check_diff;
 pub use migrate::run as migrate;
 pub use pack::{install, remove, trust_key};
@@ -32,6 +34,7 @@ pub fn lint(args: &LintArgs) -> Result<Code> {
     // Only here: the commands that write a policy print the other warnings
     // after every change, and a policy from before titles would print this each time.
     warnings.extend(openmoat_core::lint::untitled(&policy));
+    warnings.extend(tls_sessions_without_ca(&policy));
     let mut out = io::stdout().lock();
     for warning in &warnings {
         writeln!(out, "warning: {warning}")?;
@@ -168,6 +171,22 @@ fn report(decision: &Decision, format: Format) -> Result<Code> {
         Format::Json => render::decision_json(decision)?,
     }
     Ok(decision.verdict.into())
+}
+
+/// `sandbox.proxy_tls_sessions` with no pinned proxy CA (ADR-141 §4): the
+/// sessions get no trust files, so `openmoat proxy` decrypts nothing. The
+/// core's lint cannot look for the CA's files; this can.
+fn tls_sessions_without_ca(policy: &Policy) -> Option<openmoat_core::lint::Warning> {
+    let pinned = Home::locate()
+        .ok()
+        .and_then(|home| crate::proxy_ca::pinned_cert(&home));
+    (policy.proxy_tls_sessions() && pinned.is_none()).then(|| openmoat_core::lint::Warning {
+        rule: "sandbox.proxy_tls_sessions".to_owned(),
+        message: "there is no pinned proxy CA, so agent sessions get no trust files and \
+                  `openmoat proxy` decrypts no HTTPS for them; run `openmoat proxy ca init` in \
+                  a terminal"
+            .to_owned(),
+    })
 }
 
 fn load(explicit: Option<PathBuf>) -> Result<(Policy, PathBuf)> {

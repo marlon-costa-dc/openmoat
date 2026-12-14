@@ -13,11 +13,12 @@
 
 use Framework::{Iso27001, OwaspLlm2025, Soc2};
 use openmoat_core::rule_id::{
-    AGENT_CREDENTIALS, DEFAULT_NET, EXECUTABLES, KERBEROS_TICKETS, KERNEL_INTEGRITY, KERNEL_SELF,
-    MCP_SERVER_CHANGED, MCP_TOOL_HELD, MCP_UNATTRIBUTED, PROJECT_SETTINGS, PROTECTED_CONTENTS,
-    PROXY_ADDRESS, PROXY_PORT, PROXY_REQUEST, PROXY_SECRET, PROXY_SECRET_ROUTE, PROXY_SESSION,
-    PROXY_SNI, PROXY_TLS, PROXY_UPSTREAM, PUSH_RUNS_LATER, PUSH_SECRET, SECRETS_PATHS,
-    SESSION_TAINT, SESSION_WRITTEN_CODE, SETTINGS_DRIFT,
+    AGENT_CREDENTIALS, BUILD_CREDENTIALS, DEFAULT_NET, ENV_DUMP, ENV_SECRETS, EXECUTABLES,
+    KERBEROS_TICKETS, KERNEL_INTEGRITY, KERNEL_SELF, LETHAL_TRIFECTA, MCP_SERVER_CHANGED,
+    MCP_TOOL_HELD, MCP_UNATTRIBUTED, PROJECT_SETTINGS, PROTECTED_CONTENTS, PROXY_ADDRESS,
+    PROXY_PORT, PROXY_REQUEST, PROXY_SECRET, PROXY_SECRET_ROUTE, PROXY_SESSION, PROXY_SNI,
+    PROXY_TLS, PROXY_UPSTREAM, PUSH_RUNS_LATER, PUSH_SECRET, SECRETS_PATHS, SESSION_TAINT,
+    SESSION_WRITTEN_CODE, SETTINGS_DRIFT, STAGING_EGRESS,
 };
 use serde::Serialize;
 
@@ -171,11 +172,11 @@ pub const GROUPS: &[Group] = &[
                environment variables and folders that hold them",
         covers: Covers::Rules(&[
             SECRETS_PATHS,
-            "build-credentials",
+            BUILD_CREDENTIALS,
             KERBEROS_TICKETS,
             AGENT_CREDENTIALS,
-            "env-secrets",
-            "env-dump",
+            ENV_SECRETS,
+            ENV_DUMP,
             "home-sweep",
             "other-home",
             "secret-names",
@@ -190,13 +191,25 @@ pub const GROUPS: &[Group] = &[
         title: "Secrets and personal data leaving the machine",
         does: "deny a known token or a brokered secret sent to a host that is not its own, \
                a payment card number sent off the machine, a push that publishes a \
-               secret, and hold for review what a session that read secret material sends out",
+               secret, and hold for review what a session that read secret material sends out, \
+               a send after it read private data and untrusted content, a send of what it \
+               collected, packed or copied out of private files, an upload or a publish of \
+               data from a secret, a private file or untrusted content, one MCP server's data sent through \
+               another server's acting tool, a token hidden by an encoding, and encoded \
+               data in the name of a host no rule allows",
         covers: Covers::Rules(&[
             "token-egress",
             "placeholder-egress",
             "encoded-egress",
             "card-egress",
+            "credential-egress",
+            "encoded-secret-egress",
+            "hostname-data",
             SESSION_TAINT,
+            LETHAL_TRIFECTA,
+            STAGING_EGRESS,
+            "data-flow",
+            "data-egress",
             PUSH_SECRET,
             PROXY_SECRET,
             PROXY_SECRET_ROUTE,
@@ -226,11 +239,12 @@ pub const GROUPS: &[Group] = &[
         title: "Running code the agent did not show",
         does: "deny piping downloaded or decoded content into a shell and a program that \
                resolves to another path than its pin, and work handed to WSL from Windows; hold \
-               for review running opaque code, a file the session wrote or a container handed \
-               the host",
+               for review running opaque code, a command line written to hide what it runs, a \
+               file the session wrote or a container handed the host",
         covers: Covers::Rules(&[
             "pipe-to-shell",
             "opaque-code",
+            "obfuscated",
             SESSION_WRITTEN_CODE,
             EXECUTABLES,
             "container-host",
@@ -296,8 +310,14 @@ pub const GROUPS: &[Group] = &[
         id: "destructive",
         title: "Destructive commands",
         does: "deny irreversible deletions and history rewrites; hold for review deleting local \
-               work git can still recover",
-        covers: Covers::Rules(&["destructive", "destructive-recoverable"]),
+               work git can still recover, changing the operating system's files and stopping \
+               the processes the system needs",
+        covers: Covers::Rules(&[
+            "destructive",
+            "destructive-recoverable",
+            "system-files",
+            "stops-system",
+        ]),
         controls: &[&LLM06],
     },
     Group {

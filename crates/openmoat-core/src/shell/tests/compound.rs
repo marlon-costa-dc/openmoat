@@ -40,6 +40,53 @@ fn the_command_after_a_reserved_word_is_classified() {
 fn a_quoted_reserved_word_is_a_program() {
     let s = shells(&parsed("'do' x"));
     assert_eq!(s, ["do x"]);
+    let s = shells(&parsed("'function' f"));
+    assert_eq!(s, ["function f"]);
+}
+
+/// `function f { cmd; }` and `coproc cmd` run `cmd`: it is the command, not
+/// an argument of `function` or `coproc`.
+#[test]
+fn a_function_body_and_a_coprocess_are_commands() {
+    for (cmd, runs) in [
+        ("function f { gh auth token; }; f", "gh auth token"),
+        ("function f() { gh auth token; }; f", "gh auth token"),
+        ("function f\n{\ngh auth token\n}\nf", "gh auth token"),
+        ("function f g { gh auth token; }", "gh auth token"),
+        ("f() { gh auth token; }; f", "gh auth token"),
+        ("coproc gh auth token", "gh auth token"),
+        ("coproc G { gh auth token; }", "gh auth token"),
+        ("coproc { gh auth token; }", "gh auth token"),
+        ("if true; then function f { cat x; }; fi", "cat x"),
+    ] {
+        let s = shells(&parsed(cmd));
+        assert!(s.contains(&runs.to_owned()), "{cmd}: {s:?}");
+        assert!(
+            !s.iter()
+                .any(|x| x.starts_with("function") || x.starts_with("coproc")),
+            "{cmd}: {s:?}"
+        );
+    }
+    let a = parsed("function f { cat ~/.ssh/id_rsa; }");
+    assert!(has_read(&a, "/Users/me/.ssh/id_rsa"), "{a:?}");
+}
+
+/// An alias definition is `@alias <name>`, and its value is a command of its own.
+#[test]
+fn an_alias_definition_is_tagged_and_its_value_classified() {
+    let s = shells(&parsed(
+        "shopt -s expand_aliases\nalias g=\"gh auth\"\ng token",
+    ));
+    assert!(s.contains(&"@alias g".to_owned()), "{s:?}");
+    assert!(s.contains(&"gh auth".to_owned()), "{s:?}");
+    let a = parsed("alias k='cat ~/.ssh/id_rsa' l='ls -l'; k");
+    assert!(has_read(&a, "/Users/me/.ssh/id_rsa"), "{a:?}");
+    assert!(has_shell(&a, "@alias l"), "{a:?}");
+    // listing aliases, or a word without `=`, defines none
+    for cmd in ["alias", "alias g", "alias -p"] {
+        let s = shells(&parsed(cmd));
+        assert!(!s.iter().any(|x| x.starts_with("@alias")), "{cmd}: {s:?}");
+    }
 }
 
 #[test]

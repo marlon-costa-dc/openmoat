@@ -15,12 +15,14 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use openmoat_hosts::{Host, HostSpec, SessionDir};
+use openmoat_hosts::{FailState, Host, HostSpec, SessionDir};
 
 mod cfg;
 mod features;
+mod ledger;
 mod marks;
 mod matrix;
+mod modes;
 mod protection;
 mod weekly;
 
@@ -107,10 +109,11 @@ fn gaps_list() -> Vec<String> {
 /// turned off, from its [`HostSpec::hook_failure`] (ADR-079), with the sources.
 fn hook_failure_table() -> Vec<String> {
     let mut lines = vec![
-        "| Agent | Hook cannot start, crashes or exits non-zero | Hook times out | Time limit | \
-         Turned off (every call runs unchecked) | Fails open | Source |"
+        "| Agent | Hook cannot start, crashes, is killed or exits non-zero | Hook times out | \
+         Time limit | Turned off (every call runs unchecked) | Fails open | Under \
+         `sandbox.strict: true` | Source |"
             .to_owned(),
-        "|---|---|---|---|---|---|---|".to_owned(),
+        "|---|---|---|---|---|---|---|---|".to_owned(),
     ];
     for host in hosts() {
         let spec = host.spec();
@@ -118,13 +121,24 @@ fn hook_failure_table() -> Vec<String> {
         let limit = facts
             .timeout_s
             .map_or_else(|| "not documented".to_owned(), |s| format!("{s} s"));
-        let (open_now, open_before) = (facts.open_cases(true), facts.open_cases(false));
-        let open = if !open_now.is_empty() {
-            format!("yes: {}", open_now.join("; "))
-        } else if open_before.is_empty() {
-            "no".to_owned()
-        } else {
-            format!("before that version: {}", open_before.join("; "))
+        // Both columns come from the one state, so they cannot disagree.
+        let (open, strict) = match facts.state() {
+            FailState::Closed => ("no".to_owned(), "decided as usual".to_owned()),
+            FailState::Open => (
+                format!("yes: {}", facts.open_cases(true).join("; ")),
+                "every call denied outside `openmoat run` (`hook-fails-open`)".to_owned(),
+            ),
+            FailState::ClosedFrom((major, minor, patch)) => (
+                format!(
+                    "before {major}.{minor}.{patch}: {}",
+                    facts.open_cases(false).join("; ")
+                ),
+                format!(
+                    "every call denied outside `openmoat run` (`hook-fails-open`) unless every \
+                     copy found is {major}.{minor}.{patch} or later and OpenMoat's entry carries \
+                     the flag"
+                ),
+            ),
         };
         let sources = facts
             .sources
@@ -134,10 +148,10 @@ fn hook_failure_table() -> Vec<String> {
             .collect::<Vec<_>>()
             .join(" ");
         lines.push(format!(
-            "| {} | {} | {} | {limit} | {} | {open} | {sources} |",
+            "| {} | {} | {} | {limit} | {} | {open} | {strict} | {sources} |",
             spec.display_name,
             facts.fails.words(),
-            facts.times_out.words(),
+            facts.times_out.words_at(Some(spec.guard_deadline_s())),
             facts.turned_off_by
         ));
     }

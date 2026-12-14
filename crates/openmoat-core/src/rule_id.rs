@@ -50,17 +50,29 @@ pub const INJECTED_INPUT: &str = "injected-input";
 /// A call held because its arguments carry text another MCP server returned
 /// in this session.
 pub const MCP_CROSS_SERVER: &str = "mcp-cross-server";
+/// A call that can send data out, after the session read private data and
+/// content someone else may have written (ADR-113).
+pub const LETHAL_TRIFECTA: &str = "lethal-trifecta";
 
 /// Every decision the policy lock forces.
 pub const KERNEL_INTEGRITY: &str = "kernel-integrity";
 /// A call `openmoat guard` could not check or record: a deny (invariant 4).
 pub const KERNEL_ERROR: &str = "kernel-error";
+/// A call `openmoat guard` denied on its own because no decision came before
+/// its deadline for the host, which lies below the agent's hook time limit
+/// (ADR-120): beside `kernel-error` in the answer, alone in the audit row the
+/// guard leaves when the log can still be written.
+pub const HOOK_DEADLINE: &str = "hook-deadline";
 /// A tool OpenMoat does not check.
 pub const UNGOVERNED: &str = "ungoverned";
 /// A call a person approved for the session with `openmoat allow`.
 pub const APPROVED_SESSION: &str = "approved-session";
 /// The guard's deny for an agent below the required protection level.
 pub const PROTECTION_REQUIRED: &str = "protection-required";
+/// The guard's deny, under `sandbox.strict: true`, for every call of an agent
+/// that would run a call unchecked when its hook fails, outside `openmoat run`
+/// (ADR-149).
+pub const HOOK_FAILS_OPEN: &str = "hook-fails-open";
 /// A blocked project settings change, and its audit row.
 pub const PROJECT_SETTINGS: &str = "project-settings";
 /// The review of running code the session wrote.
@@ -73,9 +85,16 @@ pub const UNATTENDED: &str = "unattended";
 pub const CONFIG_CHANGE: &str = "config-change";
 /// A session start that issues nothing.
 pub const SESSION_START: &str = "session-start";
+/// A session end (Claude Code's `SessionEnd` hook): `openmoat proxy` refuses
+/// every credential issued to the session before it (ADR-150).
+pub const SESSION_END: &str = "session-end";
 /// Settings drift within the keys a host's spec allowlists
 /// (`integrity/relaxed.rs`).
 pub const SETTINGS_DRIFT: &str = "settings-drift";
+
+/// A call that reads, changes or sends one of the decoy credentials `openmoat
+/// init` planted at a person's request (ADR-106): no real work touches them.
+pub const CANARY: &str = "canary";
 
 /// A push of commits that hold a secret.
 pub const PUSH_SECRET: &str = "push-secret";
@@ -84,10 +103,18 @@ pub const PUSH_SECRET: &str = "push-secret";
 pub const PUSH_RUNS_LATER: &str = "push-runs-later";
 /// A push OpenMoat could not check.
 pub const PUSH_UNCHECKED: &str = "push-unchecked";
+/// An install whose lockfile or requirements file holds what `policy
+/// check-diff`'s supply-chain checks report, or that could not be checked
+/// (ADR-139).
+pub const LOCKFILE_INSTALL: &str = "lockfile-install";
 
 /// A tool call denied because its MCP server's definition is not the one a
 /// person accepted.
 pub const MCP_SERVER_CHANGED: &str = "mcp-server-changed";
+/// A call of an agent that loads a hook command, plugin or program-running
+/// setting no person accepted since it was added or changed, whose command
+/// the policy denies; any such one under `hooks.foreign: hold` (ADR-109).
+pub const FOREIGN_HOOK: &str = "foreign-hook";
 /// A call `openmoat mcp proxy` passed.
 pub const MCP_PROXY: &str = "mcp-proxy";
 /// A tool `openmoat mcp proxy` holds until a person accepts it.
@@ -111,6 +138,13 @@ pub const REMOTE_DENIED: &str = "remote-denied";
 pub const REMOTE_REFUSED: &str = "remote-refused";
 /// A remote approval request nobody answered in time.
 pub const REMOTE_EXPIRED: &str = "remote-expired";
+
+/// The row beside a call held for review that ran as it was held: the
+/// action the host reports ran is the one shown (OWASP ASI09, ADR-110).
+pub const REVIEW_RAN_AS_SHOWN: &str = "review-ran-as-shown";
+/// The row beside a call held for review whose action, when it ran, was not
+/// the one shown: its input changed after the person saw it (ADR-110).
+pub const REVIEW_RAN_CHANGED: &str = "review-ran-changed";
 
 /// The row `openmoat run` links its audit session with.
 pub const RUN_SESSION: &str = "run-session";
@@ -154,6 +188,9 @@ pub const PROXY_SECRET: &str = "proxy-secret";
 /// A proxy request that would get a secret whose value has expired and was
 /// not renewed (ADR-087): it is not sent.
 pub const PROXY_SECRET_EXPIRED: &str = "proxy-secret-expired";
+/// A local helper's ask for a secret (ADR-118): handed out to the secret's
+/// own host and tool, or refused.
+pub const PROXY_HELPER: &str = "proxy-helper";
 /// A request to a secret's host that the secret's `allow` rules do not name.
 pub const PROXY_SECRET_ROUTE: &str = "proxy-secret-route";
 /// A destination the proxy refuses whatever the policy says.
@@ -164,6 +201,9 @@ pub const PROXY_SNI: &str = "proxy-sni";
 pub const PROXY_REQUEST: &str = "proxy-request";
 /// A destination that could not be resolved or reached.
 pub const PROXY_UPSTREAM: &str = "proxy-upstream";
+/// The weekly job's fake model API, which only a `confined-fake-model` build
+/// of the CLI lets `openmoat run`'s proxy reach (ADR-136); it only allows.
+pub const WEEKLY_FAKE_MODEL: &str = "weekly-fake-model";
 /// A connection refused because it could not be recorded.
 pub const PROXY_AUDIT: &str = "proxy-audit";
 /// A terminated tunnel refused for its TLS: a handshake that failed on either
@@ -186,6 +226,14 @@ pub const AUDIT_DELIVERY_PARTIAL: &str = "audit-delivery-partial";
 /// The record `openmoat audit deliver test` sends.
 pub const AUDIT_DELIVERY_TEST: &str = "audit-delivery-test";
 
+/// The policy-change ledger's row (ADR-117): a person's command widened or
+/// re-pinned the protection, with who ran it and whether the possession
+/// factor was asked.
+pub const POLICY_CHANGE: &str = "policy-change";
+/// A loosening command refused at the possession gate (ADR-117): no code, a
+/// wrong or replayed one, or too many wrong codes.
+pub const GATE_REFUSED: &str = "gate-refused";
+
 /// `policy check-diff`: a path that leaves the repository or is not a file
 /// name git checks out.
 pub const DIFF_PATH: &str = "diff-path";
@@ -199,6 +247,9 @@ pub const DIFF_LINK: &str = "diff-link";
 pub const DIFF_SUBMODULE: &str = "diff-submodule";
 /// `policy check-diff`: a diff that was not read in full.
 pub const DIFF_UNCHECKED: &str = "diff-unchecked";
+/// `policy check-diff`: a change to a policy file the check reads that moves a
+/// call toward allow (ADR-111).
+pub const DIFF_WIDENS: &str = "diff-widens";
 
 /// The default policy's self-protection: OpenMoat's own files and the hosts'
 /// hook files.
@@ -207,6 +258,14 @@ pub const KERNEL_SELF: &str = "kernel-self";
 pub const AGENT_CREDENTIALS: &str = "agent-credentials";
 /// The default policy's rule for Kerberos ticket caches.
 pub const KERBEROS_TICKETS: &str = "kerberos-tickets";
+/// The default policy's rule for build tools' credential files.
+pub const BUILD_CREDENTIALS: &str = "build-credentials";
+/// The default policy's rule for commands that print the whole environment.
+pub const ENV_DUMP: &str = "env-dump";
+/// The default policy's rule for secret environment variables.
+pub const ENV_SECRETS: &str = "env-secrets";
+/// The default policy's review of a send after staging (ADR-061, ADR-113).
+pub const STAGING_EGRESS: &str = "staging-egress";
 /// The default policy's `allow` rule naming each agent's own temporary
 /// folders, generated from the host specs.
 pub const AGENT_TEMP: &str = "agent-temp";
@@ -221,6 +280,10 @@ pub const POLICY_RULES: &[&str] = &[
     KERBEROS_TICKETS,
     AGENT_TEMP,
     SECRETS_PATHS,
+    BUILD_CREDENTIALS,
+    ENV_DUMP,
+    ENV_SECRETS,
+    STAGING_EGRESS,
 ];
 
 /// The words of one of OpenMoat's own checks in a block message (ADR-059).
@@ -271,21 +334,28 @@ pub const BUILTIN_RULES: &[BuiltinRule] = &[
     worded(REQUEST_RULE, &words::REQUEST_RULE),
     worded(INJECTED_INPUT, &words::INJECTED_INPUT),
     worded(MCP_CROSS_SERVER, &words::MCP_CROSS_SERVER),
+    worded(LETHAL_TRIFECTA, &words::LETHAL_TRIFECTA),
     worded(KERNEL_INTEGRITY, &words::KERNEL_INTEGRITY),
     worded(KERNEL_ERROR, &words::KERNEL_ERROR),
+    quiet(HOOK_DEADLINE),
     worded(UNGOVERNED, &words::UNGOVERNED),
     quiet(APPROVED_SESSION),
     worded(PROTECTION_REQUIRED, &words::PROTECTION_REQUIRED),
+    worded(HOOK_FAILS_OPEN, &words::HOOK_FAILS_OPEN),
     worded(PROJECT_SETTINGS, &words::PROJECT_SETTINGS),
     worded(SESSION_WRITTEN_CODE, &words::SESSION_WRITTEN_CODE),
     worded(UNATTENDED, &words::UNATTENDED),
     quiet(CONFIG_CHANGE),
     quiet(SESSION_START),
+    quiet(SESSION_END),
     quiet(SETTINGS_DRIFT),
+    worded(CANARY, &words::CANARY),
     worded(PUSH_SECRET, &words::PUSH_SECRET),
     worded(PUSH_RUNS_LATER, &words::PUSH_RUNS_LATER),
     worded(PUSH_UNCHECKED, &words::PUSH_UNCHECKED),
+    worded(LOCKFILE_INSTALL, &words::LOCKFILE_INSTALL),
     worded(MCP_SERVER_CHANGED, &words::MCP_SERVER_CHANGED),
+    worded(FOREIGN_HOOK, &words::FOREIGN_HOOK),
     quiet(MCP_PROXY),
     quiet(MCP_TOOL_HELD),
     quiet(MCP_UNATTRIBUTED),
@@ -296,6 +366,8 @@ pub const BUILTIN_RULES: &[BuiltinRule] = &[
     quiet(REMOTE_DENIED),
     quiet(REMOTE_REFUSED),
     quiet(REMOTE_EXPIRED),
+    quiet(REVIEW_RAN_AS_SHOWN),
+    quiet(REVIEW_RAN_CHANGED),
     quiet(RUN_SESSION),
     quiet(RUN_NO_ISOLATE),
     quiet(RUN_ISOLATION_UNAVAILABLE),
@@ -313,11 +385,13 @@ pub const BUILTIN_RULES: &[BuiltinRule] = &[
     quiet(PROXY_SESSION),
     quiet(PROXY_SECRET),
     quiet(PROXY_SECRET_EXPIRED),
+    quiet(PROXY_HELPER),
     quiet(PROXY_SECRET_ROUTE),
     quiet(PROXY_ADDRESS),
     quiet(PROXY_SNI),
     quiet(PROXY_REQUEST),
     quiet(PROXY_UPSTREAM),
+    quiet(WEEKLY_FAKE_MODEL),
     quiet(PROXY_AUDIT),
     quiet(PROXY_TLS),
     quiet(PROXY_PORT),
@@ -326,12 +400,15 @@ pub const BUILTIN_RULES: &[BuiltinRule] = &[
     quiet(AUDIT_DELIVERY_TOO_LARGE),
     quiet(AUDIT_DELIVERY_PARTIAL),
     quiet(AUDIT_DELIVERY_TEST),
+    quiet(POLICY_CHANGE),
+    quiet(GATE_REFUSED),
     quiet(DIFF_PATH),
     quiet(DIFF_SECRET),
     quiet(DIFF_POLICY),
     quiet(DIFF_LINK),
     quiet(DIFF_SUBMODULE),
     quiet(DIFF_UNCHECKED),
+    quiet(DIFF_WIDENS),
 ];
 
 /// OpenMoat's own rule `id`; `None` for any other id.

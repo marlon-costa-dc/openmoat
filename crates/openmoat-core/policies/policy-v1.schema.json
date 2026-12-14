@@ -94,6 +94,17 @@
     "unattended": {
       "description": "Your own policy only: what a `defer` becomes when the agent asks no one (§5.4, ADR-102). Default `defer`; `review` holds it.",
       "enum": ["defer", "review"]
+    },
+    "hooks": {
+      "description": "Your own policy only: what a new or changed hook command, plugin, extension or git program no one accepted does to the agent's calls (§5.5, ADR-109, ADR-138).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "foreign": {
+          "description": "`hold`, the default policy's: holds the calls for review until `openmoat hooks accept` (a git program's: the agent's commands). `warn`, which a policy without the key means: `openmoat status`, `doctor` and `watch` name it, and only one whose command the policy denies denies the calls.",
+          "enum": ["warn", "hold"]
+        }
+      }
     }
   },
   "$defs": {
@@ -162,7 +173,32 @@
         "hook_only": {
           "description": "`deny` groups with `fs.read` or `fs.write` only: the hook applies it, the OS layers leave its paths to the other rules (ADR-034).",
           "type": "boolean"
+        },
+        "when": {
+          "description": "`deny` and `review` groups only: argument conditions, all of which must hold for the group to match a call (§2.4, ADR-113).",
+          "type": "array",
+          "items": { "$ref": "#/$defs/condition" }
         }
+      }
+    },
+    "condition": {
+      "description": "One argument condition: `arg` (optional) and exactly one test (§2.4). A positive test holds when some value passes; a `not_` test holds unless the call has values and all pass.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "arg": {
+          "description": "The argument names the test reads (snake case, or a dotted path); `*` for every value. Absent: the test's default (§2.4).",
+          "oneOf": [{ "type": "string" }, { "$ref": "#/$defs/strings" }]
+        },
+        "under": { "description": "A path is one of these or below one (globs, `~`, `${project}`).", "$ref": "#/$defs/strings" },
+        "not_under": { "description": "A path is outside all of these, or the call names none.", "$ref": "#/$defs/strings" },
+        "host_in": { "description": "A URL's host matches one of these host globs.", "$ref": "#/$defs/strings" },
+        "host_not_in": { "description": "A URL's host matches none of these, or the call names none.", "$ref": "#/$defs/strings" },
+        "in": { "description": "A value, each address of a recipient list, matches one of these globs, ignoring case.", "$ref": "#/$defs/strings" },
+        "not_in": { "description": "A value matches none of these, or the call has none.", "$ref": "#/$defs/strings" },
+        "matches": { "description": "A whole value matches one of these globs.", "$ref": "#/$defs/strings" },
+        "not_matches": { "description": "A value matches none of these globs, or the call has none.", "$ref": "#/$defs/strings" },
+        "provenance": { "description": "`untrusted`: a host or path in a value came from untrusted output the session read (ADR-057).", "enum": ["untrusted"] }
       }
     },
     "sandbox": {
@@ -188,12 +224,20 @@
           "description": "Let `openmoat proxy` serve requests with no session credential (ADR-044). Default false.",
           "type": "boolean"
         },
+        "proxy_tls_sessions": {
+          "description": "Let `openmoat proxy` decrypt HTTPS to the hosts of `tls: terminate` secrets for Claude Code sessions it gave the proxy CA (ADR-141). Your own policy only. Default false.",
+          "type": "boolean"
+        },
         "package_min_release_age_days": {
           "description": "`openmoat run` keeps npm and uv off versions newer than this many days (§9.1); 0 is off. Default 7.",
           "$ref": "#/$defs/u16"
         },
+        "env": {
+          "description": "What `openmoat run` passes on of the environment it starts from (§9.6, ADR-105): `scrubbed` passes only its allowlist, `inherited` everything. Default `inherited`; `require.run: full-boundary` scrubs whatever this says.",
+          "enum": ["inherited", "scrubbed"]
+        },
         "env_allow": {
-          "description": "Variables `openmoat run` passes on under `require.run: full-boundary` (§9.3); names only, never a pattern.",
+          "description": "Variables `openmoat run` passes on when it scrubs the environment (§9.3, §9.6); names only, never a pattern.",
           "$ref": "#/$defs/strings"
         },
         "project_top": {
@@ -203,7 +247,45 @@
         "project_hook_off": {
           "description": "What `openmoat run` does when a project's file would turn the agent's hook off (§9.5). Default `refuse`.",
           "enum": ["refuse", "start"]
+        },
+        "strict": {
+          "description": "`openmoat run` starts only with every kernel feature of its protection score in force (§9.7, ADR-108). Your own policy only. Default `false`.",
+          "type": "boolean"
+        },
+        "vm": {
+          "description": "The guest image and size of the VM boundary of `openmoat run` (§9.8, ADR-128, ADR-146): on macOS `--isolate` or `--vm` boots it, a preview; elsewhere `--vm` refuses. Your own policy only.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["image"],
+          "properties": {
+            "image": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kernel", "rootfs"],
+              "properties": {
+                "kernel": { "$ref": "#/$defs/vm_file" },
+                "rootfs": { "$ref": "#/$defs/vm_file" },
+                "initrd": { "$ref": "#/$defs/vm_file" },
+                "cmdline": {
+                  "description": "Kernel parameters appended to OpenMoat's own; never `init=`, `rdinit=`, `root=`, `rootfstype=`, `rw` or `--`.",
+                  "type": "string"
+                }
+              }
+            },
+            "memory_mib": { "type": "integer", "minimum": 256, "maximum": 65536 },
+            "cpus": { "type": "integer", "minimum": 1, "maximum": 64 }
+          }
         }
+      }
+    },
+    "vm_file": {
+      "description": "One file of the VM guest image: an absolute or `~/` path and its SHA-256.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": { "type": "string" },
+        "sha256": { "description": "64 lowercase hexadecimal digits (`shasum -a 256 <file>`).", "type": "string" }
       }
     },
     "secret": {
@@ -230,11 +312,31 @@
         "allow": {
           "description": "With `tls` or `plain_http`: the only requests that get the value, `METHOD /path` each.",
           "$ref": "#/$defs/strings"
-        }
+        },
+        "helper": { "$ref": "#/$defs/secretHelper" }
       }
     },
+    "secretHelper": {
+      "description": "A tool's local helper that gets the value from `openmoat run`'s proxy, for this secret's host only (§2.1, ADR-118; preview): git's credential helper or AWS's `credential_process`.",
+      "oneOf": [
+        { "const": "aws" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["git"],
+          "properties": {
+            "git": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["username"],
+              "properties": { "username": { "description": "The user name git sends with the value (`x-access-token` for a GitHub App token).", "type": "string" } }
+            }
+          }
+        }
+      ]
+    },
     "secretSource": {
-      "description": "Where OpenMoat reads the value: exactly one of `file`, `env`, `keychain`, `command`.",
+      "description": "Where OpenMoat reads the value: exactly one of `file`, `env`, `keychain`, `command`, `mint`.",
       "oneOf": [
         {
           "type": "object",
@@ -270,6 +372,85 @@
           "additionalProperties": false,
           "required": ["command"],
           "properties": { "command": { "$ref": "#/$defs/commandSource" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mint"],
+          "properties": { "mint": { "$ref": "#/$defs/mintSource" } }
+        }
+      ]
+    },
+    "mintSource": {
+      "description": "A short-lived credential `openmoat proxy` mints from one you hold, narrowed to what the entry names (§2.1, ADR-118; preview): exactly one provider.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["github-app"],
+          "properties": {
+            "github-app": {
+              "description": "A GitHub App installation token (one hour).",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["app", "installation", "key", "repositories", "permissions"],
+              "properties": {
+                "app": { "description": "The App's client ID or numeric App ID.", "type": "string" },
+                "installation": { "description": "The installation's numeric ID.", "type": "integer", "minimum": 1 },
+                "key": { "description": "The App's private key (PEM), absolute or under `~/`.", "type": "string" },
+                "repositories": { "description": "The repositories (names without the owner) the token may reach; 1 to 500.", "$ref": "#/$defs/strings" },
+                "permissions": {
+                  "description": "Each permission the token gets: `read`, `write` or `admin`.",
+                  "type": "object",
+                  "additionalProperties": { "description": "`read`, `write` or `admin`.", "type": "string" }
+                },
+                "refresh_before": { "description": "How long before expiry a new token is minted; 10m when unset.", "type": "string" }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["aws-sts"],
+          "properties": {
+            "aws-sts": {
+              "description": "AWS STS `AssumeRole` credentials with a session policy; needs `helper: aws`.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["role", "region", "actions", "resources"],
+              "properties": {
+                "role": { "description": "The role ARN, arn:aws:iam::<account>:role/<name>.", "type": "string" },
+                "region": { "description": "The region whose STS endpoint is asked.", "type": "string" },
+                "profile": { "description": "The profile of the credentials file; `default` when unset.", "type": "string" },
+                "credentials": { "description": "The credentials file; `~/.aws/credentials` when unset.", "type": "string" },
+                "actions": { "description": "The actions the session may take, `service:Action`; never every action.", "$ref": "#/$defs/strings" },
+                "resources": { "description": "The resource ARNs it may take them on; never `*`.", "$ref": "#/$defs/strings" },
+                "lifetime": { "description": "15m to 12h; 15m when unset.", "type": "string" },
+                "refresh_before": { "description": "A fifth of the lifetime when unset.", "type": "string" }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["gcp"],
+          "properties": {
+            "gcp": {
+              "description": "A Google Cloud service account access token (`generateAccessToken`).",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["service_account", "scopes"],
+              "properties": {
+                "service_account": { "description": "The service account's email.", "type": "string" },
+                "credentials": { "description": "The credential that may impersonate it; gcloud's application default credentials when unset.", "type": "string" },
+                "scopes": { "description": "The OAuth scopes the token gets.", "$ref": "#/$defs/strings" },
+                "lifetime": { "description": "1m to 1h; 15m when unset.", "type": "string" },
+                "refresh_before": { "description": "A fifth of the lifetime when unset.", "type": "string" }
+              }
+            }
+          }
         }
       ]
     },
@@ -306,7 +487,9 @@
         "protected_writes": { "description": "Path globs whose writes need review once the session read untrusted content; no `!`.", "$ref": "#/$defs/strings" },
         "metadata_tools": { "description": "More MCP tools, by full name, whose results are metadata, not content (ADR-057).", "$ref": "#/$defs/strings" },
         "defined_servers": { "description": "MCP servers a configuration defines; the built-in metadata tools never belong to one.", "$ref": "#/$defs/strings" },
-        "provenance": { "description": "Taint follows written files (§4.1.1, ADR-029). Default true.", "type": "boolean" }
+        "provenance": { "description": "Taint follows written files (§4.1.1, ADR-029). Default true.", "type": "boolean" },
+        "private_paths": { "description": "Path globs whose reads count as private data for the lethal trifecta and staging (§4.6, ADR-113); no `!`.", "$ref": "#/$defs/strings" },
+        "trifecta": { "description": "What a call that can send data out gets after the session read private data and untrusted content (§4.6, ADR-113). Default review.", "enum": ["review", "deny"] }
       }
     },
     "staging": {
@@ -326,7 +509,8 @@
       "properties": {
         "trust_first_sight": { "description": "Pin a new server's first tool listing unseen (ADR-032). Default false.", "type": "boolean" },
         "browser_open": { "description": "A browser MCP page open is a `fetch` (the default) or a `net` connection (ADR-047).", "enum": ["fetch", "net"] },
-        "flow_trusted": { "description": "Since 0.16.0: servers whose results may reach other servers' acting tools unreviewed (ADR-058).", "$ref": "#/$defs/strings" }
+        "flow_trusted": { "description": "Since 0.16.0: servers whose results may reach other servers' acting tools unreviewed (ADR-058).", "$ref": "#/$defs/strings" },
+        "allow_sampling": { "description": "Since 0.26.0: pass wrapped servers' sampling requests to the agent (ADR-114). Default false.", "type": "boolean" }
       }
     },
     "checkDiff": {

@@ -110,6 +110,17 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         on_pre_tool_use: None,
         on_no_prompt: Some("OpenCode 1 gives plugins no way to ask the person"),
         defer_is_review_on_no_prompt: false,
+        // No documented field, variable or setting tells the plugin `--auto`
+        // is on (`HOST.md`, "Reviews").
+        modes: crate::Modes {
+            payload: None,
+            not_shown: "OpenCode 2's `--auto` (and the hidden `--yolo` and \
+                        `--dangerously-skip-permissions`), which approves OpenMoat's review as \
+                        it approves OpenCode's own prompts; a call OpenMoat defers is left to \
+                        OpenCode's rules, which allow most tools by default",
+            sources: &["https://opencode.ai/docs/plugins", "https://opencode.ai/docs/cli/"],
+            refusal: None,
+        },
         ..Reviews::BASE
     },
     on_hook_failure: "blocks the call when OpenMoat's plugin throws (OpenCode's \
@@ -186,7 +197,19 @@ pub(crate) static SPEC: HostSpec = HostSpec {
             (".opencode/opencode.jsonc", &mcp::OpenCodeJson),
         ],
         tool_names: &mcp::Joined,
+        call_ids: None,
         auto_start: None,
+        // `type: remote` with a `url`, `headers` and `oauth`; a local server
+        // is `type: local` with one `command` list.
+        remote: Some(crate::contract::McpRemoteForm {
+            url_keys: &[("url", crate::contract::McpTransport::Either)],
+            kind_key: "type",
+            kinds: &[("remote", crate::contract::McpTransport::Either)],
+            kind_required: true,
+            remote_keys: &["headers", "oauth"],
+            stdio_kind: Some("local"),
+            source: "https://opencode.ai/docs/mcp-servers/",
+        }),
     }),
     // A project's `opencode.json[c]` and `.opencode/opencode.json[c]` add
     // plugins, MCP servers and permission rules, and its `.opencode/plugins/`
@@ -226,16 +249,39 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         on_path: false,
     },
     // Its log and database directory, the only writable one its
-    // troubleshooting page names (ADR-076).
-    run: crate::RunFacts::Known {
-        program: "opencode",
-        args: &[],
-        writes: &[crate::RunWrite::Home(".local/share/opencode")],
+    // troubleshooting page names (ADR-076), was the one `--write` offered.
+    // The real OpenCode 1, a Bun single-file executable, stopped before any
+    // output under that command on Linux and macOS in the weekly job; until
+    // the cause is proven and fixed no command is offered (ADR-147).
+    run: crate::RunFacts::Unknown {
+        why: "its Bun single-file build stops at start under `openmoat run` (ADR-147)",
     },
     run_env: &["OPENROUTER_API_KEY", "OPENCODE_CONFIG_DIR"],
     weekly: weekly::WEEKLY,
     hook_off: hook_off::HOOK_OFF,
     plugin: crate::contract::Plugin::Package(&plugin::SPEC),
+    // Global plugins "use the same discovery layout under the OpenCode
+    // config directory": each `.ts` and `.js` file and each plugin package
+    // folder of `plugins/` (and 1.x's `plugin/`, `config/plugin.ts`) loads
+    // at start. OpenMoat's own `plugins/openmoat.js` is the lock's pinned
+    // hook file, left out (ADR-138).
+    ledger: crate::Ledger {
+        code_dirs: &[
+            crate::CodeDir::new(
+                &["plugins"],
+                "plugin (code it loads at start)",
+                "https://opencode.ai/docs/plugins/",
+            )
+            .with_files(),
+            crate::CodeDir::new(
+                &["plugin"],
+                "plugin (code it loads at start)",
+                "https://opencode.ai/docs/plugins/",
+            )
+            .with_files(),
+        ],
+        ..crate::Ledger::BASE
+    },
     ..HostSpec::BASE
 };
 

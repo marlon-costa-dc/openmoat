@@ -1,7 +1,9 @@
 //! Inline interpreter code (`python3 -c`, `node -e`, a here-document fed to an
 //! interpreter's stdin) is not shell, so it is scanned for the paths, hosts and
-//! variables it names rather than parsed.
+//! variables it names rather than parsed. The commands its literal calls run
+//! (`os.system('…')`, `execSync('…')`) are classified as shell (`calls.rs`).
 
+mod calls;
 mod environ;
 mod opaque;
 mod writes;
@@ -23,6 +25,7 @@ pub(super) fn scan_payload(
     program: &str,
     ctx: &ShellContext<'_>,
     sink: &mut Sink,
+    depth: u8,
 ) -> Result<(), ClassifyError> {
     let is_separator =
         |c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';' | '\'' | '"' | '`');
@@ -86,6 +89,15 @@ pub(super) fn scan_payload(
         sink.push(AtomicAction::Shell {
             argv: vec!["@opaque-code".to_owned(), program.to_owned()],
         })?;
+    }
+    let lines = calls::commands(payload, program);
+    for line in &lines {
+        if let Err(e) = super::classify_into(line, ctx, sink, depth + 1) {
+            sink.skip(e);
+        }
+    }
+    if !lines.is_empty() {
+        sink.enter(depth);
     }
     Ok(())
 }

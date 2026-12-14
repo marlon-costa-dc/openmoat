@@ -1,5 +1,5 @@
 {
-  "_comment": "Generated from each host's spec (`weekly`, crates/openmoat-hosts/src/host/<module>/weekly.rs) by `OPENMOAT_TEST_UPDATE_DOCS=1 cargo test -p openmoat-hosts --test docs`; do not edit. The agents the weekly latest-agent check installs (scripts/ci/latest-agents.sh), each run by the steps of its script (script). _env is what the job sets for every agent so none finds state outside the throwaway home ({HOME}, {ROOT} its root). binary is relative to the install directory ({platform} is node's process.platform-process.arch); for Claude Code and OpenCode the npm bin is a stub that only the postinstall replaces, so the platform package's own binary is used. dir is the directory the agent's first start makes. checked.version is the release the adapter was last checked against, and checked.source the file that says so; `check.py records` (in the quality gate) fails when that file no longer names the version. payload is the host's golden shell payload, with the JSON pointers of its command and of the verdict in the hook's reply. proves lists what a passing run asserts against the real agent (hook: a call decided by OpenMoat's hook and held; hook-failure: the hook-failure step's comparison; mcp: an MCP call decided by the hook), which docs/PROTECTION.md shows as evidence per runner; why says why a record proves no hook call; values are what a record's script reads.",
+  "_comment": "Generated from each host's spec (`weekly`, crates/openmoat-hosts/src/host/<module>/weekly.rs) by `OPENMOAT_TEST_UPDATE_DOCS=1 cargo test -p openmoat-hosts --test docs`; do not edit. The agents the weekly latest-agent check installs (scripts/ci/latest-agents.sh), each run by the steps of its script (script). _env is what the job sets for every agent so none finds state outside the throwaway home ({HOME}, {ROOT} its root). binary is relative to the install directory ({platform} is node's process.platform-process.arch); for Claude Code and OpenCode the npm bin is a stub that only the postinstall replaces, so the platform package's own binary is used. dir is the directory the agent's first start makes. checked.version is the release the adapter was last checked against, and checked.source the file that says so; `check.py records` (in the quality gate) fails when that file no longer names the version. payload is the host's golden shell payload, with the JSON pointers of its command and of the verdict in the hook's reply. proves lists what a passing run asserts against the real agent (hook: a call decided by OpenMoat's hook and held; hook-failure: the hook-failure step's comparison; mcp: an MCP call decided by the hook), which docs/PROTECTION.md shows as evidence per runner; why says why a record proves no hook call; values are what a record's script reads. sessions is where a hook host writes a file per session under dir (each level a name, * for every directory; the end of the file's name; ADR-104), which `check.py sessions` looks in after the real agent ran; sessions_unknown says why no such place is known. confined_run_checked lists the runners on which the spec records that the confined step passed with the real agent (`weekly.confined_run_checked`, ADR-136): there a failed confined step fails the job, elsewhere it is reported.",
   "_env": [["CLAUDE_CONFIG_DIR","{HOME}/.claude"],["CODEX_HOME","{HOME}/.codex"],["CODEX_SQLITE_HOME","{HOME}/.codex"],["CURSOR_CONFIG_DIR","{HOME}/.cursor"],["OPENCLAW_STATE_DIR","{HOME}/.openclaw"],["COPILOT_HOME","{HOME}/.copilot"],["COPILOT_CACHE_HOME","{ROOT}/copilot-cache"],["PI_CODING_AGENT_DIR","{HOME}/.pi/agent"],["GEMINI_CLI_HOME","{HOME}"],["HERMES_HOME","{HOME}/.hermes"],["CLINE_DIR","{HOME}/.cline"],["QWEN_HOME","{HOME}/.qwen"]],
   "claude-code": {
     "host": "claude-code",
@@ -10,10 +10,12 @@
     "binary": "node_modules/@anthropic-ai/claude-code-{platform}/claude",
     "checked": {"source":"scripts/ci/host-binaries.sh","version":"2.1.290"},
     "dir": "{CLAUDE_CONFIG_DIR}",
+    "sessions": [{"dir":["projects","*"],"ending":".jsonl"}],
     "config": [["{CLAUDE_CONFIG_DIR}/settings.json","json"]],
     "payload": {"command":"/tool_input/command","fixture":"claude_code/fixtures/bash.json","verdict":"/hookSpecificOutput/permissionDecision"},
     "proves": ["hook","hook-failure","mcp"],
-    "runners": ["ubuntu-latest","macos-15"]
+    "runners": ["ubuntu-latest","macos-15"],
+    "confined_run_checked": []
   },
   "codex": {
     "host": "codex",
@@ -24,10 +26,12 @@
     "binary": "node_modules/.bin/codex",
     "checked": {"source":"scripts/ci/host-binaries.sh","version":"0.160.1"},
     "dir": "{CODEX_HOME}",
+    "sessions": [{"dir":["sessions","*","*","*"],"ending":".jsonl"}],
     "config": [["{CODEX_HOME}/hooks.json","json"]],
     "payload": {"allow_is_silent":true,"command":"/tool_input/command","fixture":"codex/fixtures/pretooluse-shell.json","verdict":"/hookSpecificOutput/permissionDecision"},
     "proves": ["hook","hook-failure"],
-    "runners": ["ubuntu-latest","macos-15"]
+    "runners": ["ubuntu-latest","macos-15"],
+    "confined_run_checked": []
   },
   "cursor": {
     "host": "cursor",
@@ -37,11 +41,13 @@
     "binary": "cursor-agent",
     "checked": {"note":"the adapter is checked against Cursor's hooks documentation, not a CLI release","source":"crates/openmoat-hosts/src/host/cursor/HOST.md","version":null},
     "dir": "{CURSOR_CONFIG_DIR}",
+    "sessions": [{"dir":["chats","*","*"],"ending":"store.db"}],
     "config": [["{CURSOR_CONFIG_DIR}/hooks.json","json"]],
     "payload": {"command":"/command","fixture":"cursor/fixtures/beforeShellExecution.json","verdict":"/permission"},
     "proves": [],
     "why": "every `cursor-agent` run needs a Cursor account, so the job never starts the agent",
-    "runners": ["ubuntu-latest","macos-15"]
+    "runners": ["ubuntu-latest","macos-15"],
+    "confined_run_checked": []
   },
   "continue": {
     "host": "continue",
@@ -52,7 +58,8 @@
     "checked": {"note":"not set up by openmoat init: the released cn runs no hooks; this job fails once it does","source":"crates/openmoat-hosts/src/host/continue_cli/HOST.md","version":null},
     "proves": [],
     "why": "the released `cn` runs no hook, so `openmoat init` does not set it up",
-    "runners": ["ubuntu-latest"]
+    "runners": ["ubuntu-latest"],
+    "confined_run_checked": []
   },
   "openclaw": {
     "host": "openclaw",
@@ -66,7 +73,8 @@
     "config": [["{OPENCLAW_STATE_DIR}/openclaw.json","openclaw"]],
     "payload": {"command":"/params/command","fixture":"openclaw/fixtures/exec.json","verdict":"/decision"},
     "proves": ["hook","hook-failure"],
-    "runners": ["ubuntu-latest","macos-15"]
+    "runners": ["ubuntu-latest","macos-15"],
+    "confined_run_checked": []
   },
   "copilot-cli": {
     "host": "copilot-cli",
@@ -77,10 +85,12 @@
     "binary": "node_modules/.bin/copilot",
     "checked": {"source":"crates/openmoat-hosts/src/host/copilot_cli/HOST.md","version":"1.0.101"},
     "dir": "{COPILOT_HOME}",
+    "sessions": [{"dir":["session-state","*"],"ending":"events.jsonl"}],
     "config": [["{COPILOT_HOME}/hooks/openmoat.json","json"]],
     "payload": {"command":"/toolArgs/command","fixture":"copilot_cli/fixtures/bash.json","verdict":"/permissionDecision"},
     "proves": ["hook","hook-failure"],
-    "runners": ["ubuntu-latest","macos-15"]
+    "runners": ["ubuntu-latest","macos-15"],
+    "confined_run_checked": ["ubuntu-latest","macos-15"]
   },
   "pi": {
     "host": "pi",
@@ -94,7 +104,8 @@
     "config": [["{PI_CODING_AGENT_DIR}/extensions/openmoat.js","javascript"],["{PI_CODING_AGENT_DIR}/models.json","json"]],
     "payload": {"command":"/input/command","fixture":"pi/fixtures/bash.json","verdict":"/decision"},
     "proves": ["hook","hook-failure"],
-    "runners": ["ubuntu-latest"]
+    "runners": ["ubuntu-latest"],
+    "confined_run_checked": []
   },
   "gemini-cli": {
     "host": "gemini-cli",
@@ -105,10 +116,12 @@
     "binary": "node_modules/.bin/gemini",
     "checked": {"source":"crates/openmoat-hosts/src/host/gemini_cli/HOST.md","version":"0.65.0"},
     "dir": "{GEMINI_CLI_HOME}/.gemini",
+    "sessions": [{"dir":["tmp","*","chats"],"ending":".jsonl"},{"dir":["tmp","*","chats"],"ending":".json"}],
     "config": [["{GEMINI_CLI_HOME}/.gemini/settings.json","json"]],
     "payload": {"command":"/tool_input/command","fixture":"gemini_cli/fixtures/run_shell_command.json","verdict":"/decision"},
     "proves": ["hook","hook-failure"],
-    "runners": ["ubuntu-latest"]
+    "runners": ["ubuntu-latest"],
+    "confined_run_checked": ["ubuntu-latest"]
   },
   "opencode-1": {
     "host": "opencode",
@@ -122,7 +135,8 @@
     "config": [["{XDG_CONFIG_HOME}/opencode/plugins/openmoat.js","javascript"],["{XDG_CONFIG_HOME}/opencode/opencode.json","json"]],
     "payload": {"command":"/args/command","fixture":"opencode/fixtures/bash.json","verdict":"/decision"},
     "proves": ["hook","hook-failure"],
-    "runners": ["ubuntu-latest","macos-15"]
+    "runners": ["ubuntu-latest","macos-15"],
+    "confined_run_checked": []
   },
   "opencode-2": {
     "host": "opencode",
@@ -137,7 +151,8 @@
     "payload": {"command":"/input/command","fixture":"opencode/fixtures/v2-shell.json","verdict":"/decision"},
     "proves": [],
     "why": "it checks only that OpenCode 2 reports OpenMoat's plugin active; no model call is driven through it yet",
-    "runners": ["ubuntu-latest","macos-15"]
+    "runners": ["ubuntu-latest","macos-15"],
+    "confined_run_checked": []
   },
   "hermes": {
     "host": "hermes",
@@ -146,11 +161,13 @@
     "install": "hermes-installer",
     "binary": "{HERMES_HOME}/hermes-agent/.hermes/bin/hermes",
     "checked": {"source":"crates/openmoat-hosts/src/host/hermes/HOST.md","version":"0.22.5"},
+    "sessions_unknown": "Hermes keeps every session in one database, `state.db`, which gateway, cron and ACP sessions write too, and those never run the shell hook",
     "config": [["{HERMES_HOME}/config.yaml","hermes"]],
     "payload": {"command":"/tool_input/command","fixture":"hermes/fixtures/terminal.json","verdict":"hermes"},
     "proves": [],
     "why": "`hermes hooks test` runs OpenMoat's hook through the code a session uses, but no model turn dispatches to it",
-    "runners": ["ubuntu-latest","macos-15"]
+    "runners": ["ubuntu-latest","macos-15"],
+    "confined_run_checked": []
   },
   "cline": {
     "host": "cline",
@@ -161,10 +178,12 @@
     "binary": "node_modules/.bin/cline",
     "checked": {"source":"crates/openmoat-hosts/src/host/cline/HOST.md","version":"3.0.74"},
     "dir": "{CLINE_DIR}",
+    "sessions": [{"dir":["data","sessions","*"],"ending":".messages.json"}],
     "config": [["{CLINE_DIR}/hooks/PreToolUse","shell"]],
     "payload": {"command":"/tool_call/input/commands/0","fixture":"cline/fixtures/run_commands.json","verdict":"cline"},
     "proves": ["hook","hook-failure"],
-    "runners": ["ubuntu-latest","macos-15"]
+    "runners": ["ubuntu-latest","macos-15"],
+    "confined_run_checked": []
   },
   "goose": {
     "host": "goose",
@@ -174,10 +193,12 @@
     "binary": "goose",
     "checked": {"source":"crates/openmoat-hosts/src/host/goose/HOST.md","version":"1.57.0"},
     "dir": "{XDG_CONFIG_HOME}/goose",
+    "sessions_unknown": "goose keeps its sessions in one database in its data directory, which commands that run no session open too",
     "config": [["{HOME}/.agents/plugins/openmoat/hooks/hooks.json","json"]],
     "payload": {"allow_is_silent":true,"command":"/tool_input/command","fixture":"goose/fixtures/shell.json","verdict":"goose"},
     "proves": ["hook","hook-failure"],
-    "runners": ["ubuntu-latest","macos-15"]
+    "runners": ["ubuntu-latest","macos-15"],
+    "confined_run_checked": ["ubuntu-latest","macos-15"]
   },
   "antigravity-cli": {
     "host": "antigravity-cli",
@@ -187,10 +208,12 @@
     "binary": "{HOME}/.local/bin/agy",
     "checked": {"note":"built from the documentation, which states no version; the first run of this job gives the first real payload","source":"crates/openmoat-hosts/src/host/antigravity_cli/HOST.md","version":null},
     "dir": "{HOME}/.gemini/antigravity-cli",
+    "sessions_unknown": "its documentation does not say where `agy` writes a conversation",
     "config": [["{HOME}/.gemini/config/hooks.json","json"]],
     "payload": {"command":"/toolCall/args/CommandLine","deny_exit":0,"fixture":"antigravity_cli/fixtures/run_command.json","verdict":"/decision"},
     "proves": ["hook","hook-failure"],
     "runners": ["ubuntu-latest","macos-15"],
+    "confined_run_checked": [],
     "values": {"model_provider":"gemini"}
   },
   "qwen-code": {
@@ -202,10 +225,12 @@
     "binary": "node_modules/.bin/qwen",
     "checked": {"source":"crates/openmoat-hosts/src/host/qwen_code/HOST.md","version":"0.27.3"},
     "dir": "{QWEN_HOME}",
+    "sessions": [{"dir":["projects","*","chats"],"ending":".jsonl"}],
     "config": [["{QWEN_HOME}/settings.json","json"]],
     "payload": {"command":"/tool_input/command","fixture":"qwen_code/fixtures/run_shell_command.json","verdict":"/hookSpecificOutput/permissionDecision"},
     "proves": [],
     "why": "a preview host: the job installs Qwen Code and checks OpenMoat's hook file and replies, but no model turn is driven through a real `qwen` yet",
-    "runners": ["ubuntu-latest","macos-15"]
+    "runners": ["ubuntu-latest","macos-15"],
+    "confined_run_checked": []
   }
 }

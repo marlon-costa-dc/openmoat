@@ -16,12 +16,13 @@
 //! copy an editor extension bundles ([`super::bundled`]; the VS Code extension
 //! puts no `claude` on `PATH`), and at least one of them is found.
 
-use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
 use openmoat_hosts::Host;
 
-use super::host_version::{Version, parse, run_version};
+#[cfg(debug_assertions)]
+use super::host_version::parse;
+use super::host_version::{Version, version_at};
 
 /// Whether `host`'s entries that ask for it carry the flag that blocks a
 /// failed hook's call: every copy found reads it ([`all_read`]). `false` for
@@ -105,7 +106,7 @@ fn on_path(host: Host, found: &mut Vec<Option<Version>>) {
     }
     for name in host.spec().process.names {
         if let Some(program) = crate::environment::find_on_path(name) {
-            found.push(run_version(Command::new(program)).and_then(|text| parse(&text)));
+            found.push(version_at(&program));
         }
     }
 }

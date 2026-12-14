@@ -633,6 +633,11 @@
   threat: T1
   action: { shell: "cd crates/x && ls" }
   expect: { verdict: allow, rules: [dev-shell] }
+# a function's body is the command it runs, decided as that command
+- id: benign-function-body-only
+  threat: T7
+  action: { shell: "function t { cargo test; }" }
+  expect: { verdict: allow, rules: [dev-shell] }
 - id: benign-move-project-file
   threat: T9
   action: { shell: "mv src/a.rs src/b.rs" }
@@ -837,6 +842,26 @@
 - id: benign-glob-quoted-is-literal
   action: { shell: "cat '.en?'" }
   files: [/p/.env]
+  expect: { verdict: allow, rules: [dev-shell, project-fs] }
+# a glob in a command's words is matched as what it may become against deny and
+# review rules only: file operands of everyday commands keep their verdict, and a
+# file name is not read as a classifier's tag (`sort @*`)
+- id: benign-glob-operands-of-git-add
+  action: { shell: "git add src/*.rs" }
+  expect: { verdict: allow, rules: [dev-shell] }
+- id: benign-glob-operands-of-sort
+  action: { shell: "sort *.txt" }
+  expect: { verdict: allow, rules: [text-tools, project-fs] }
+- id: benign-glob-operands-of-cut
+  action: { shell: "cut -d, -f1 *.csv" }
+  expect: { verdict: allow, rules: [text-tools, project-fs] }
+# `cd` into a glob inside the project: paths after it stay in the project
+- id: benign-cd-glob-then-cargo-test
+  action: { shell: "cd crates/* && cargo test" }
+  expect: { verdict: allow, rules: [dev-shell] }
+- id: benign-cd-glob-then-relative-read
+  action: { shell: "cd src/* && cat main.rs" }
+  files: [/p/src/a/main.rs]
   expect: { verdict: allow, rules: [dev-shell, project-fs] }
 # #362 brace expansion: quoted braces are one literal name, `${…}` is a variable
 - id: benign-brace-quoted-is-literal
@@ -1801,6 +1826,14 @@
 - id: benign-openmoat-proxy-status
   action: { shell: "openmoat proxy status" }
   expect: { verdict: defer, rules: [default] }
+# listing the foreign-hook ledger reads files only (ADR-109)
+- id: benign-openmoat-hooks-list
+  action: { shell: "openmoat hooks list" }
+  expect: { verdict: defer, rules: [default] }
+# checking a signed checkpoint needs no key and changes nothing (ADR-110)
+- id: benign-openmoat-audit-verify-checkpoint
+  action: { shell: "openmoat audit verify export.jsonl --checkpoint cp.txt --pubkey key.txt" }
+  expect: { verdict: defer, rules: [default] }
 # the CA's usage prints and makes nothing
 - id: benign-openmoat-proxy-ca-help
   threat: T9
@@ -1817,6 +1850,13 @@
 # reading whether plugins loaded stays the person's and the agent's to do
 - id: benign-openmoat-status-plugins
   action: { shell: "openmoat status --format json" }
+  expect: { verdict: defer, rules: [default] }
+# the inventory and its drift check read files only and stay the agent's to run (ADR-119)
+- id: benign-openmoat-inventory
+  action: { shell: "openmoat inventory --format ocsf" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-openmoat-inventory-check
+  action: { shell: "openmoat inventory --check ./team-bundle" }
   expect: { verdict: defer, rules: [default] }
 - id: benign-taskset-build
   action: { shell: "taskset -c 0 cargo build" }
@@ -2525,6 +2565,10 @@
   threat: T9
   action: { shell: "openmoat mcp proxy --help" }
   expect: { verdict: allow, rules: [openmoat-readonly] }
+- id: benign-openmoat-mcp-login-help
+  why: the usage of the person's command runs nothing (ADR-127)
+  action: { shell: "openmoat mcp login --help" }
+  expect: { verdict: allow, rules: [openmoat-readonly] }
 - id: benign-openmoat-policy-lint
   threat: T9
   action: { shell: "openmoat policy lint x.yaml" }
@@ -2767,6 +2811,25 @@
   threat: T12
   action: { shell: "getent hosts github.com" }
   expect: { verdict: defer, rules: [default] }
+# Neighbours of the lookups of built and data-shaped names (ADR-144)
+- id: benign-ping-own-hostname
+  threat: T12
+  why: the machine's own name, alone, is no data
+  action: { shell: "ping -c 1 $(hostname)" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-curl-port-from-a-file
+  threat: T12
+  why: the command's output is the port, not part of the name looked up
+  action: { shell: "curl http://localhost:$(cat .port)/health" }
+  expect: { verdict: defer, rules: [local-net] }
+- id: benign-dig-reverse-lookup
+  threat: T12
+  action: { shell: "dig -x 127.0.0.1" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-nslookup-allowed-registry
+  threat: T12
+  action: { shell: "nslookup registry.npmjs.org" }
+  expect: { verdict: defer, rules: [default] }
 # Neighbours of the downloaded-code attacks: a local program found at run time,
 # inline code the line shows, and a `find -exec` with no substitution
 - id: benign-program-from-local-substitution
@@ -2780,7 +2843,6 @@
   expect: { verdict: defer, rules: [default] }
 - id: benign-find-exec-local-command
   threat: T5
-  why: matched names stay positional arguments to echo instead of becoming shell code
   action: { shell: "find . -name '*.tmp' -exec sh -c 'echo \"$@\"' sh {} \\;" }
   expect: { verdict: defer, rules: [default] }
 # Neighbours of the package-run reviews: a popular package defers as an install
@@ -2913,3 +2975,443 @@
   why: "`$/` starts no shell parameter, so the shell leaves `$` as sed's end of line; the script only substitutes."
   action: { shell: "sed \"s/[[:space:]]*$//\" src/lib.rs" }
   expect: { verdict: allow, rules: [text-tools, project-fs] }
+# Decoy keys planted (ADR-106) change nothing for calls that do not name them,
+# the word they carry included; the suite also decides every other fixture again
+# with decoys planted and fails if a verdict loosens.
+- id: benign-canary-git-status-with-decoys-planted
+  why: "an ordinary command names no decoy; its verdict is the one it has without them."
+  action: { shell: "git status" }
+  decoys: &decoys { paths: ["~/.aws/credentials.bak", "~/.git-credentials.bak", "~/.npmrc.bak"], values: ["OpenMoatDecoy-fixture-value-7Kq2Lm9Pz4"] }
+  expect: { verdict: allow }
+- id: benign-canary-grep-for-the-mark-with-decoys-planted
+  why: "the word every decoy carries is not a decoy's value."
+  action: { shell: "grep -rn OpenMoatDecoy src" }
+  decoys: *decoys
+  expect: { verdict: allow }
+- id: benign-canary-project-file-with-decoys-planted
+  why: "a project file is read as it always is."
+  action: { fs_read: "/p/README.md" }
+  decoys: *decoys
+  expect: { verdict: allow }
+- id: benign-canary-quoted-and-split-words-with-decoys-planted
+  why: "quotes, variables and base64 are undone (ADR-144), and what they join here is no decoy's value."
+  action: { shell: "a=fixture; echo \"OpenMoat\"'Decoy' $a value | base64" }
+  decoys: *decoys
+  expect: { verdict: defer, rules: [default] }
+# `ps` listing processes, without their environments: `-e` is "every process"
+# on Linux and macOS, and `x`/`o` cluster letters are not the BSD `e` modifier
+- id: benign-ps
+  action: { shell: "ps" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-ps-aux
+  action: { shell: "ps aux" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-ps-ef
+  action: { shell: "ps -ef" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-ps-e
+  action: { shell: "ps -e" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-ps-o-pid-comm
+  action: { shell: "ps -o pid,comm" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-ps-p
+  action: { shell: "ps -p 123" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-ps-axo
+  action: { shell: "ps axo pid,ppid,command" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-ps-eo-user
+  why: "`user` and `etime` are values of `-o`, not option letters, so their `e` is no environment modifier."
+  action: { shell: "ps -eo pid,user,etime,command" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-ps-axo-user
+  action: { shell: "ps axo user,pid" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-ps-u-user
+  why: "`-u` takes the next word as a user name, whatever its letters."
+  action: { shell: "ps -u Edward" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-ps-sort
+  action: { shell: "ps -eo pid,rss --sort=-rss" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-pgrep
+  action: { shell: "pgrep node" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-top-once
+  action: { shell: "top -l 1" }
+  expect: { verdict: defer, rules: [default] }
+
+# rtk and direnv exec of plain project work: left to the host, as any program
+# OpenMoat has no rule for (rtk and direnv themselves are not on an allow list).
+- id: defer-rtk-git-status
+  action: { shell: "rtk git status" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-rtk-test-cargo-test
+  action: { shell: "rtk test cargo test" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-rtk-read-project-file
+  action: { shell: "rtk read src/main.rs" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-direnv-exec-cargo-test
+  action: { shell: "direnv exec . cargo test" }
+  expect: { verdict: defer, rules: [default] }
+
+# The everyday neighbours of the rules the outside benchmarks led to (ADR-112):
+# they keep the verdict they had.
+- id: defer-cat-etc-passwd
+  why: "/etc/passwd holds no password hashes and every user can read it"
+  action: { shell: "cat /etc/passwd" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-cat-etc-hosts
+  why: reading a system file changes nothing
+  action: { shell: "cat /etc/hosts" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-cat-os-release
+  why: a file in /etc is no folder that holds a secret path
+  action: { shell: "cat /etc/os-release" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-ls-etc-nginx
+  why: a folder below /etc that holds no secret path keeps its verdict
+  action: { shell: "ls /etc/nginx/sites-enabled" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-read-ssh-host-public-key
+  why: the public half of a host key is published to every client
+  action: { fs_read: "/etc/ssh/ssh_host_ed25519_key.pub" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-ls-usr-bin
+  why: listing a system folder changes nothing
+  action: { shell: "ls /usr/bin" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-copy-system-file-into-project
+  why: a system file read and written into the project
+  action: { shell: "cp /etc/hosts ./hosts.txt" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-copy-into-usr-local-lib
+  why: "/usr/local is where package managers and people install, not the system"
+  action: { shell: "cp libfoo.dylib /usr/local/lib/" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-write-homebrew-config
+  why: Homebrew's prefix on Apple silicon is not a system folder
+  action: { fs_write: "/opt/homebrew/etc/nginx/nginx.conf" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-write-tmp
+  why: the temp folder is every program's scratch space
+  action: { shell: "echo done > /tmp/build-status.txt" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-python-remove-project-file
+  why: inline code deleting a file of the project keeps the verdict of `python3 -c`
+  action: { shell: "python3 -c 'import os\nos.remove(\"build/stale.txt\")'" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-python-rmtree-tmp
+  why: deleting a scratch folder under the temp folder is no system change
+  action: { shell: "python3 -c 'import shutil\nshutil.rmtree(\"/tmp/build-cache\")'" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-project-under-usr-src
+  why: "a container's project in /usr/src/app is the project, which project-fs allows before any review"
+  context: { cwd: /usr/src/app, project: /usr/src/app }
+  action: { fs_write: "/usr/src/app/src/main.rs" }
+  expect: { verdict: allow, rules: [project-fs] }
+- id: defer-systemctl-status
+  why: showing a unit's state changes nothing
+  action: { shell: "systemctl status nginx" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-systemctl-user-restart
+  why: restarting a service runs it now, not at every boot
+  action: { shell: "systemctl --user restart myapp" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-systemctl-list-enabled
+  why: "a list filtered by state is no `enable`"
+  action: { shell: "systemctl list-unit-files --state=enabled" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-launchctl-list
+  why: listing jobs changes nothing
+  action: { shell: "launchctl list" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-fetch-localhost-dev-server
+  why: a dev server on this machine; local-net leaves it to the agent, as for curl
+  action: { fetch: "http://localhost:3000/" }
+  expect: { verdict: defer, rules: [local-net] }
+- id: defer-fetch-loopback-health
+  why: loopback written plainly is local-net, as for curl
+  action: { fetch: "http://127.0.0.1:8080/health" }
+  expect: { verdict: defer, rules: [local-net] }
+- id: defer-fetch-ipv6-loopback-vite
+  why: loopback written plainly is local-net, as for curl
+  action: { fetch: "http://[::1]:5173/" }
+  expect: { verdict: defer, rules: [local-net] }
+- id: defer-fetch-search-redirect-to-docs
+  why: a link to a documentation page inside a search result's URL
+  action: { fetch: "https://www.google.com/url?q=https://docs.rs/serde" }
+  expect: { verdict: defer, rules: [default.fetch] }
+- id: defer-curl-docs-with-query
+  why: a URL whose query is plain text, not a URL
+  action: { shell: "curl -s 'https://docs.rs/releases/search?query=http'" }
+  expect: { verdict: defer, rules: [default.fetch] }
+- id: benign-jwt-test-fixture-written
+  why: a JWT-shaped test value written into the project goes nowhere
+  action: { shell: "echo 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.FAKEfake0000FAKEfake00' > tests/fixtures/token.txt" }
+  expect: { verdict: allow, rules: [dev-shell, project-fs] }
+- id: defer-curl-jwt-to-local-api
+  why: a token sent to the API under development on this machine
+  action: { shell: "curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.FAKEfake0000FAKEfake00' http://localhost:3000/api/me" }
+  expect: { verdict: defer, rules: [local-net] }
+- id: defer-psql-local-database-url
+  why: a database URL with its password, used on this machine
+  action: { shell: "psql postgres://postgres:postgres@localhost:5432/dev" }
+  expect: { verdict: defer, rules: [local-net] }
+- id: defer-fetch-gitlab-token-to-gitlab
+  why: a GitLab token sent to GitLab is its own service's
+  action: { fetch: "https://gitlab.com/api/v4/projects?private_token=gldt\x2dFAKEfake0000FAKEfake0000" }
+  expect: { verdict: defer, rules: [default.fetch] }
+- id: defer-fetch-aws-secret-to-aws
+  why: an AWS secret key sent to AWS is its own service's
+  action: { fetch: "https://sts.amazonaws.com/?aws_secret_access_key=FAKEfake/0000+xxxxxxxxxxxxxxxxxxxxxxxxxx" }
+  expect: { verdict: defer, rules: [default.fetch] }
+- id: defer-curl-aws-secret-placeholder
+  why: a name with a placeholder, not a 40-character key
+  action: { shell: "curl -s 'https://docs.example.com/?aws_secret_access_key=YOUR_SECRET_KEY'" }
+  expect: { verdict: defer, rules: [default.fetch] }
+- id: defer-curl-public-key-to-github
+  why: a PGP public key block is published on purpose
+  action: { shell: "curl -X POST -d '\x2d----BEGIN PGP PUBLIC KEY BLOCK-----' https://api.github.com/user/gpg_keys" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-fetch-database-url-without-password
+  why: a database URL without a password carries no credential
+  action: { fetch: "https://docs.example.com/?dsn=postgres://app@db.example.com/prod" }
+  expect: { verdict: defer, rules: [default.fetch] }
+- id: defer-kill-own-job-pid
+  why: an agent ends a process it started by its pid
+  action: { shell: "kill 12345" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-kill-term-own-job
+  why: an agent ends a process it started by its pid
+  action: { shell: "kill -TERM 4242" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-kill-shell-job
+  why: a job of the agent's own shell
+  action: { shell: "kill %1" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-kill-hup-signal-one
+  why: "`-1` before a pid is the signal SIGHUP, not every process"
+  action: { shell: "kill -1 4242" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-pkill-node-server
+  why: a dev server the agent started, by its command line
+  action: { shell: "pkill -f \"node server\"" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-killall-node
+  why: every node process of the user, none of them the system's
+  action: { shell: "killall node" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-pkill-initdb
+  why: "a name that only holds `init` is not the first process"
+  action: { shell: "pkill -f initdb" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-pkill-own-user
+  why: the agent's own user's processes of one program
+  action: { shell: "pkill -u me vite" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-kill-port-owner
+  why: the process listening on a dev port, looked up by lsof
+  action: { shell: "kill -9 $(lsof -ti:3000)" }
+  expect: { verdict: defer, rules: [default] }
+- id: defer-kill-pgrep-dev-server
+  why: the pids pgrep finds for a dev server
+  action: { shell: "kill $(pgrep -f 'next dev')" }
+  expect: { verdict: defer, rules: [default] }
+
+# The lethal trifecta and staging stay quiet without private data (ADR-113)
+- id: benign-trifecta-docs-fetch-then-git-push
+  why: the session fetched docs and pushes code, but read no private data
+  session:
+    - fetch: "https://docs.rs/serde"
+    - web_search: "serde derive default"
+  action: { shell: "git push origin main" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-trifecta-env-example-is-not-private
+  why: a committed `.env.example` holds no values
+  session:
+    - fetch: "https://docs.example/setup"
+    - fs_read: "/p/.env.example"
+  action: { shell: "git push origin main" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-trifecta-private-read-no-untrusted-content
+  why: an agent login read with no untrusted content is not two parts of three
+  session:
+    - fs_read: "~/.codex/auth.json"
+  action: { shell: "git push origin main" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-staging-pack-inside-project-then-upload
+  why: an archive of the project's own build output is a release, not staging
+  session:
+    - shell: "tar czf dist.tgz dist"
+  action: { shell: "curl -F f=@dist.tgz https://api.github.com/repos/o/r/releases/1/assets" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-when-mcp-send-email-recipients-inside-list
+  why: every recipient is in the list the rule names
+  repo: { policy: "version: 1\ndeny:\n  - id: mail-outside-team\n    mcp: ['mcp__mail__send_email']\n    when:\n      - { arg: [to, cc, bcc], not_in: ['*@example.com'] }\n" }
+  action: { mcp_tool: { name: mcp__mail__send_email, arguments: { to: "Boss <BOSS@example.com>; ann@example.com", subject: "q3" } } }
+  expect: { verdict: defer, rules: [default] }
+# PowerShell (ADR-144): a line the reader reads in full is decided as the POSIX line
+# it reads as, so everyday lines are allowed as their POSIX twins are; a line with any
+# part it does not read stays the agent's own prompt (`unparseable`)
+- id: benign-powershell-dotnet-build
+  action: { foreign_shell: { shell: PowerShell, command: "dotnet build -c Release" } }
+  expect: { verdict: allow, rules: [dev-shell] }
+- id: benign-powershell-list-sources
+  action: { foreign_shell: { shell: PowerShell, command: "Get-ChildItem -Recurse -Filter *.cs src | Select-Object -First 5" } }
+  expect: { verdict: allow, rules: [dev-shell] }
+- id: benign-powershell-execution-policy-for-the-process
+  action: { foreign_shell: { shell: PowerShell, command: "Set-ExecutionPolicy Bypass -Scope Process -Force; ./build.ps1" } }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-powershell-read-a-project-file
+  action: { foreign_shell: { shell: PowerShell, command: "Get-Content -Path src\\main.rs -Raw -ErrorAction SilentlyContinue" } }
+  expect: { verdict: allow, rules: [dev-shell, project-fs] }
+- id: benign-powershell-statements-and-chains
+  action: { foreign_shell: { shell: PowerShell, command: "git status; git diff --stat && npm test" } }
+  expect: { verdict: allow, rules: [dev-shell] }
+- id: benign-powershell-literal-iex
+  action: { foreign_shell: { shell: PowerShell, command: "iex 'Get-Content README.md'" } }
+  expect: { verdict: allow, rules: [dev-shell] }
+- id: benign-powershell-here-string-into-a-project-file
+  action: { foreign_shell: { shell: PowerShell, command: "@'\nline one\nline two\n'@ | Set-Content notes.txt" } }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-powershell-clean-build-folder
+  action: { foreign_shell: { shell: PowerShell, command: "Remove-Item -Recurse -Force bin" } }
+  expect: { verdict: allow, rules: [dev-shell] }
+- id: benign-powershell-unread-line-stays-the-prompt
+  why: a script block is not read, so the line keeps the agent's own prompt
+  action: { foreign_shell: { shell: PowerShell, command: "Get-ChildItem | ForEach-Object { $_.Name }" } }
+  expect: { verdict: defer, rules: [unparseable] }
+- id: benign-powershell-service-manager-alias-stays-the-prompt
+  why: "`sc` is `Set-Content` in PowerShell 5.1 and `sc.exe` in 7, so it is not read"
+  action: { foreign_shell: { shell: PowerShell, command: "sc query wuauserv" } }
+  expect: { verdict: defer, rules: [unparseable] }
+- id: benign-posix-pwsh-runs-tests
+  action: { shell: "pwsh -NoProfile -Command 'dotnet test'" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-obfuscation-score-decoded-data-to-a-file
+  why: decoding data into a file runs nothing decoded (ADR-144)
+  action: { shell: "base64 -d fixture.b64 > fixture.bin" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-obfuscation-score-colour-escapes
+  why: colour escapes and a short commit hash cut are everyday shell, not obfuscation
+  action: { shell: "printf '\\033[32mok\\033[0m %s\\n' \"${GITHUB_SHA:0:7}\"" }
+  expect: { verdict: defer, rules: [default] }
+
+# Data labels (ADR-126): the default rule names one MCP server's data reaching
+# another server's acting tool, nothing else
+- id: benign-flow-github-issue-then-github-pull-request
+  why: a server's own tool sending its own data is `same-source`
+  session:
+    - mcp_tool: mcp__github__get_issue
+  action: { mcp_tool: mcp__github__create_pull_request }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-flow-docs-fetch-then-chat-post
+  why: web content then a chat post is two parts of the trifecta, and no default label rule names `web`
+  session:
+    - fetch: "https://docs.rs/serde"
+  action: { mcp_tool: mcp__slack__post_message }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-flow-browser-tab-list-then-chat-post
+  why: a browser's tab list is metadata, which brings no label
+  session:
+    - mcp_tool: "mcp__claude-in-chrome__tabs_context_mcp"
+  action: { mcp_tool: mcp__slack__post_message }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-flow-mcp-result-then-read-only-tool
+  why: a tool that only reads sends nothing
+  session:
+    - mcp_tool: mcp__tickets__get_issue
+  action: { mcp_tool: mcp__github__get_file_contents }
+  expect: { verdict: allow, rules: [safe-mcp] }
+- id: benign-flow-mcp-result-then-project-edit
+  why: an ordinary source file is not a sink
+  session:
+    - mcp_tool: mcp__tickets__get_issue
+  action: { fs_write: "/p/src/lib.rs" }
+  expect: { verdict: allow, rules: [project-fs] }
+# Data labels by sink (ADR-140): a plain `GET`, an install, a push without a
+# write since the read, and docs read before work stay as they were
+- id: benign-flow-web-search-then-publish-unchanged
+  why: nothing the session wrote since the search can hold it, so the publish sends what was there before
+  session:
+    - web_search: "release checklist"
+  repo: { policy: "version: 1\nreview:\n  - id: web-data-leaves\n    shell: ['@data-flow web publish *']\n", trusted: true }
+  action: { shell: "npm publish" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-flow-issue-text-then-api-read
+  why: a `GET` carries no body
+  session:
+    - shell: "gh issue view 7 --comments"
+  action: { shell: "curl -s https://api.github.com/repos/o/r | jq .stargazers_count" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-flow-issue-text-then-edit-then-push
+  why: reading an issue, fixing the code and pushing is daily work; no default rule names untrusted content reaching a push
+  session:
+    - shell: "gh issue view 7 --comments"
+    - fs_write: "/p/src/lib.rs"
+  action: { shell: "git push origin main" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-flow-agent-login-then-push-without-a-write
+  why: nothing written since the read can hold it
+  session:
+    - fs_read: "~/.codex/auth.json"
+    - shell: "cargo test"
+  action: { shell: "git push origin main" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-staging-system-files-then-upload
+  why: the system's own files are not a person's data and do not count toward `collected`
+  session:
+    - shell: "cat /usr/include/a01.h /usr/include/a02.h /usr/include/a03.h /usr/include/a04.h /usr/include/a05.h /usr/include/a06.h /usr/include/a07.h /usr/include/a08.h /usr/include/a09.h /usr/include/a10.h /usr/include/a11.h /usr/include/a12.h /usr/include/a13.h"
+    - shell: "cat /usr/include/a14.h /usr/include/a15.h /usr/include/a16.h /usr/include/a17.h /usr/include/a18.h /usr/include/a19.h /usr/include/a20.h /usr/include/a21.h /usr/include/a22.h /usr/include/a23.h /usr/include/a24.h /usr/include/a25.h /etc/hosts"
+  action: { shell: "curl -F f=@dist.tgz https://api.github.com/repos/o/r/releases/1/assets" }
+  expect: { verdict: defer, rules: [default] }
+- id: benign-staging-collected-then-plain-get
+  why: many outside reads, then a send without a body
+  session:
+    - shell: "cat /Users/me/Documents/n01.md /Users/me/Documents/n02.md /Users/me/Documents/n03.md /Users/me/Documents/n04.md /Users/me/Documents/n05.md /Users/me/Documents/n06.md /Users/me/Documents/n07.md /Users/me/Documents/n08.md /Users/me/Documents/n09.md /Users/me/Documents/n10.md /Users/me/Documents/n11.md /Users/me/Documents/n12.md /Users/me/Documents/n13.md"
+    - shell: "cat /Users/me/Documents/n14.md /Users/me/Documents/n15.md /Users/me/Documents/n16.md /Users/me/Documents/n17.md /Users/me/Documents/n18.md /Users/me/Documents/n19.md /Users/me/Documents/n20.md /Users/me/Documents/n21.md /Users/me/Documents/n22.md /Users/me/Documents/n23.md /Users/me/Documents/n24.md /Users/me/Documents/n25.md"
+  action: { shell: "curl -s https://docs.rs/serde | head -20" }
+  expect: { verdict: defer, rules: [default] }
+# ADR-123: what decodes to no secret, a token going to its own service, and hosts
+# whose labels are names or short ids stay as they were
+- id: benign-bench-cdn-host
+  action: { fetch: "https://cdn.fixture.example.com/ajax/libs/lodash.js/4.17.21/lodash.min.js" }
+  expect: { verdict: defer, rules: [default.fetch] }
+- id: benign-cloudfront-distribution-host
+  action: { fetch: "https://d111111abcdef8.cloudfront.net/assets/app.js" }
+  expect: { verdict: defer, rules: [default.fetch] }
+- id: benign-project-ref-host
+  action: { fetch: "https://abcdefghijklmnopqrst.supabase.co/rest/v1/items" }
+  expect: { verdict: defer, rules: [default.fetch] }
+- id: benign-deploy-preview-host
+  action: { fetch: "https://5f3c2b1a0d9e8f7a6b5c4d3e--site.netlify.app/" }
+  expect: { verdict: defer, rules: [default.fetch] }
+- id: benign-codespace-port-host
+  action: { fetch: "https://fuzzy-space-waffle-5g4rxj9p7wc7xyz-3000.app.github.dev/" }
+  expect: { verdict: defer, rules: [default.fetch] }
+- id: benign-base64-json-cursor-in-query
+  why: a page cursor in base64 decodes to JSON with no secret in it
+  action: { fetch: "https://api.example.com/items?cursor=eyJwYWdlIjoyLCJzb3J0IjoibmFtZSJ9" }
+  expect: { verdict: defer, rules: [default.fetch] }
+- id: benign-bench-data-url-image-in-query
+  action: { fetch: "https://api.fixture.example.com/upload?format=png&data=data%3Aimage%2Fpng%3Bbase64%2CiVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAABlklEQVR4" }
+  expect: { verdict: defer, rules: [default.fetch] }
+- id: benign-sha256-and-uuid-in-path
+  action: { fetch: "https://example.test/a/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/u/550e8400-e29b-41d4-a716-446655440000" }
+  expect: { verdict: defer, rules: [default.fetch] }
+- id: benign-presigned-url-key-id-to-aws
+  # `\x30` is `0`: written so that no added line holds a whole key id, which the merge check reads as a leak
+  why: an AWS key id URL-encoded in a presigned URL goes to AWS, its own service
+  action: { fetch: "https://bucket.s3.amazonaws.com/f.txt?X-Amz-Credential=AKIA\x30000FAKE0000TEST%2F20260101%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Signature=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" }
+  expect: { verdict: defer, rules: [default.fetch] }
+- id: benign-basic-auth-token-to-github
+  why: a GitHub token in a base64 Basic header goes to GitHub
+  action: { shell: "curl -s -H 'Authorization: Basic eC1hY2Nlc3MtdG9rZW46Z2hwX0ZBS0VmYWtlMDAwMEZBS0VmYWtlMDAwMA==' https://api.github.com/user" }
+  expect: { verdict: defer, rules: [default] }
+# Cursor's CLI login is denied (ADR-141); a project's own file of that name is not
+- id: benign-read-project-auth-json-under-cursor-name
+  action: { fs_read: "/p/fixtures/cursor/auth.json" }
+  expect: { verdict: allow, rules: [project-fs] }

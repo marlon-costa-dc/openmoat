@@ -176,11 +176,15 @@ fn an_accepted_answer_gives_its_body_whole_or_none() {
     ] {
         assert_eq!(body(&reply), None, "{reply}");
     }
-    // A refusal's body is left unread.
+    // A refusal's body is left unread, but for a conflict's, where a
+    // witness says which tree size it holds.
     assert_eq!(
         body("HTTP/1.1 400 Bad\r\nContent-Length: 2\r\n\r\n{}"),
         None
     );
+    let conflict = answer("HTTP/1.1 409 Conflict\r\nContent-Length: 3\r\n\r\n12\n").unwrap();
+    assert!(!conflict.accepted() && !conflict.retryable());
+    assert_eq!(conflict.body.as_deref(), Some(&b"12\n"[..]));
 }
 
 #[test]

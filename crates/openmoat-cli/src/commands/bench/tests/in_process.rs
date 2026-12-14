@@ -99,6 +99,7 @@ fn run(scenario: &Scenario, sandboxed: bool) -> Vec<String> {
                 content: None,
                 edits: &[],
                 untrusted: session.taint.untrusted.as_deref(),
+                taint: &session.taint,
             },
         )
         .unwrap();

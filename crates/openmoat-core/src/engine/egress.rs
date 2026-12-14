@@ -14,11 +14,19 @@
 //! The same text is scanned for personal data ([`crate::personal`], ADR-052):
 //! a payment card number or a list of mail addresses going to a host other
 //! than this machine becomes `@pii-egress <class> <host>` (`card`, `emails`).
-//! Those atoms count only where a policy rule names them ([`is_personal`]), so
-//! a policy without such a rule decides as it did before; the default policy
+//! Those atoms count only where a policy rule names them ([`counts_where_named`]),
+//! so a policy without such a rule decides as it did before; the default policy
 //! denies `card` (`card-egress`) and names no rule for `emails`.
+//!
+//! Credentials with no vendor prefix are found in the same texts
+//! ([`token::credentials`]): an AWS secret access key or a private key going
+//! to a host that is not its own is a `@token-egress` atom; a JWT or a
+//! database URL with a password is `@credential-egress <kind> <host>`, which
+//! also counts only where a rule names it (`credential-egress` holds it for
+//! review). Loopback hosts are left out of both.
 
 use crate::action::{Action, AtomicAction};
+use crate::host::data as hostname;
 use crate::host::web;
 use crate::secret::Secret;
 use crate::{host, personal, shell, token};
@@ -26,6 +34,12 @@ use crate::{host, personal, shell, token};
 mod encoded;
 
 pub(super) use encoded::atoms as encoded_atoms;
+pub(super) use hostname::HOST_DATA_ATOM;
+
+/// First word of an atom for a known token or credential found only once an
+/// encoding of what is sent is undone (ADR-123): base64, hex, URL encoding,
+/// zero-width characters.
+const ENCODED_SECRET_ATOM: &str = "@encoded-secret";
 
 /// First word of an atom for a token sent to a host not its service's.
 const TOKEN_ATOM: &str = "@token-egress";
@@ -33,6 +47,10 @@ const TOKEN_ATOM: &str = "@token-egress";
 const PLACEHOLDER_ATOM: &str = "@placeholder-egress";
 /// First word of an atom for personal data sent off this machine.
 const PERSONAL_ATOM: &str = "@pii-egress";
+/// First word of an atom for a credential whose shape names no owner it could
+/// be checked against (a JWT, a database URL with a password), sent off this
+/// machine to a host that is not its own.
+const CREDENTIAL_ATOM: &str = "@credential-egress";
 /// The host of an atom when what is sent names no host the classifier can read.
 const UNKNOWN_HOST: &str = "(unknown-host)";
 /// The host of an atom for a web search query: the host's search provider.
@@ -71,10 +89,37 @@ pub(super) fn atoms(
                 push(&mut out, PERSONAL_ATOM, class.id(), host);
             }
         }
+        for host in hosts.iter().filter(|h| hostname::carries_data(h)) {
+            let atom = AtomicAction::Shell {
+                argv: vec![HOST_DATA_ATOM.to_owned(), host.clone()],
+            };
+            if !out.contains(&atom) {
+                out.push(atom);
+            }
+        }
+        for text in &send.texts {
+            for (id, host) in encoded_secrets(text, &hosts) {
+                push(&mut out, ENCODED_SECRET_ATOM, id, host);
+            }
+        }
         for text in send.texts {
             for shape in token::shapes_in(text) {
                 for host in hosts.iter().filter(|h| !shape.owns(h)) {
                     push(&mut out, TOKEN_ATOM, shape.id, host);
+                }
+            }
+            // credentials found only in context, which this machine may keep
+            for found in token::credentials::in_text(text) {
+                let first = if found.denied {
+                    TOKEN_ATOM
+                } else {
+                    CREDENTIAL_ATOM
+                };
+                for host in hosts
+                    .iter()
+                    .filter(|h| !found.owns(h) && !host::is_loopback(h))
+                {
+                    push(&mut out, first, found.id, host);
                 }
             }
             for id in placeholders(text) {
@@ -88,10 +133,63 @@ pub(super) fn atoms(
     out
 }
 
-/// Whether `atom` is a `@pii-egress` atom: it carries a verdict only where a
-/// rule names it, never the policy's defaults.
-pub(super) fn is_personal(atom: &AtomicAction) -> bool {
-    matches!(atom, AtomicAction::Shell { argv } if argv.first().is_some_and(|w| w == PERSONAL_ATOM))
+/// Whether `atom` is a `@pii-egress`, `@credential-egress`, `@encoded-secret`
+/// or `@host-data` atom: it carries a verdict only where a rule names it,
+/// never the policy's defaults, so a policy without such a rule decides as it
+/// did before.
+pub(super) fn counts_where_named(atom: &AtomicAction) -> bool {
+    const NAMED: [&str; 4] = [
+        PERSONAL_ATOM,
+        CREDENTIAL_ATOM,
+        ENCODED_SECRET_ATOM,
+        HOST_DATA_ATOM,
+    ];
+    matches!(atom, AtomicAction::Shell { argv }
+        if argv.first().is_some_and(|w| NAMED.contains(&w.as_str())))
+}
+
+/// The host of a `@host-data` atom, which counts only for a host no allow
+/// rule lists (ADR-123).
+pub(super) fn host_data(atom: &AtomicAction) -> Option<&str> {
+    match atom {
+        AtomicAction::Shell { argv } if argv.first().is_some_and(|w| w == HOST_DATA_ATOM) => {
+            argv.get(1).map(String::as_str)
+        }
+        _ => None,
+    }
+}
+
+/// Each known token or credential (its id) that `text` holds only once an
+/// encoding is undone ([`token::decode`]), with each of `hosts` it may not go
+/// to: not its service's, and for a credential not this machine.
+fn encoded_secrets<'h>(text: &str, hosts: &'h [String]) -> Vec<(&'static str, &'h str)> {
+    let plain: Vec<&str> = token::shapes_in(text)
+        .map(|s| s.id)
+        .chain(token::credentials::in_text(text).iter().map(|c| c.id))
+        .collect();
+    let mut out = Vec::new();
+    for decoded in token::decode::decoded(text) {
+        for shape in token::shapes_in(&decoded).filter(|s| !plain.contains(&s.id)) {
+            out.extend(
+                hosts
+                    .iter()
+                    .filter(|h| !shape.owns(h))
+                    .map(|h| (shape.id, h.as_str())),
+            );
+        }
+        for found in token::credentials::in_text(&decoded) {
+            if plain.contains(&found.id) {
+                continue;
+            }
+            let to = hosts
+                .iter()
+                .filter(|h| !found.owns(h) && !host::is_loopback(h));
+            out.extend(to.map(|h| (found.id, h.as_str())));
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 fn push(out: &mut Vec<AtomicAction>, first: &str, what: &str, host: &str) {
@@ -105,7 +203,9 @@ fn push(out: &mut Vec<AtomicAction>, first: &str, what: &str, host: &str) {
 
 pub(super) fn sends<'a>(action: &'a Action, atoms: &'a [AtomicAction]) -> Vec<Send<'a>> {
     match action {
-        Action::Fetch { url } | Action::Net { url } => vec![url_send(url)],
+        Action::Net { url } => vec![url_send(url)],
+        // read as a browser opens a page, so the URLs inside it are hosts too
+        Action::Fetch { url } => vec![open_send(url)],
         Action::WebSearch { query } => vec![Send {
             texts: vec![query],
             hosts: vec![WEB_SEARCH.to_owned()],
@@ -207,8 +307,13 @@ fn pipeline_send(words: &[String]) -> Option<Send<'_>> {
             .map(String::as_str)
             .collect(),
         hosts: connecting.iter().flat_map(|c| argument_hosts(c)).collect(),
-        // what runs before the sender reaches it through the pipe
-        body: true,
+        // what runs before the sender reaches it through the pipe; a sender
+        // first in the pipe (`curl -s URL | jq .`) reads nothing from it
+        // (ADR-140)
+        body: commands
+            .iter()
+            .enumerate()
+            .any(|(i, c)| shell::names_hosts(c) && (i > 0 || carries_body(c))),
     })
 }
 
@@ -327,6 +432,7 @@ mod tests {
             port: None,
             tls: None,
             allow: Vec::new(),
+            helper: None,
         }];
         let fetch = |url: &str| atoms(&Action::Fetch { url: url.into() }, &[], &secrets);
         assert_eq!(

@@ -137,7 +137,7 @@ fn an_approved_secret_read_makes_later_network_need_review() {
     .unwrap();
     // `doctor --accept` re-pins the edited policy; the host sandbox it generated is
     // then out of date until `sandbox sync` rewrites it, as a person would.
-    let accept = sb.moat_as_person(&["doctor", "--accept"]);
+    let accept = sb.accept_policy();
     assert!(text(&accept).contains("re-pinned"), "{}", text(&accept));
     let sync = sb.moat_as_person(&["sandbox", "sync"]);
     assert_eq!(sync.status.code(), Some(OK), "{}", text(&sync));
@@ -158,7 +158,12 @@ fn an_approved_secret_read_makes_later_network_need_review() {
 
     let (verdict, reason) = fetch("s1");
     assert_eq!(verdict, "ask", "{reason}");
-    assert!(reason.contains("[session-taint]"), "{reason}");
+    // The session fetched before it read the key, so the send is also the
+    // lethal trifecta (ADR-113): the review names both rules.
+    assert!(
+        reason.contains("[session-taint, lethal-trifecta]"),
+        "{reason}"
+    );
     assert!(reason.contains(".ssh/id_rsa"), "{reason}");
     assert_eq!(fetch("s2").0, "allow", "taint belongs to one session");
 }
@@ -259,7 +264,7 @@ fn a_web_search_is_recorded_and_needs_review_after_a_secret_read() {
          review:\n  - id: secrets-paths\n    fs.read: ['~/.ssh/**']\n",
     )
     .unwrap();
-    let accept = sb.moat_as_person(&["doctor", "--accept"]);
+    let accept = sb.accept_policy();
     assert!(text(&accept).contains("re-pinned"), "{}", text(&accept));
     assert_eq!(
         sb.moat_as_person(&["sandbox", "sync"]).status.code(),

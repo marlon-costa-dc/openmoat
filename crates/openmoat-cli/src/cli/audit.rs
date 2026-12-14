@@ -33,6 +33,20 @@ pub enum AuditCommand {
     /// file. Nothing is sent anywhere; push the ref yourself. Refused unless run from an
     /// interactive terminal.
     Anchor(AnchorArgs),
+    /// Sign a checkpoint of the log now: its count of chained events and the Merkle
+    /// root over them, as a C2SP signed note, with the audit signing key (made when
+    /// missing). Anyone with the public key `openmoat doctor` shows can check it
+    /// against an export with `openmoat audit verify --checkpoint`, without the
+    /// audit key. Refused unless run from an interactive terminal.
+    Checkpoint(CheckpointArgs),
+    /// The witnesses whose cosignatures `openmoat audit verify` checks: a witness
+    /// is a service on another machine that cosigns a checkpoint only when the log
+    /// grew from the one it cosigned before (C2SP tlog-witness). `add` and
+    /// `remove` are refused unless run by a person from an interactive terminal.
+    Witness {
+        #[command(subcommand)]
+        command: WitnessCommand,
+    },
     /// Live delivery of the audit log to a SIEM or log collector (OTLP/HTTP logs
     /// or a signed HTTPS webhook), configured in `delivery.yaml` in the state
     /// directory: status, a test request, or a delivery now.
@@ -142,8 +156,9 @@ pub struct StatsArgs {
 
 #[derive(Debug, Args)]
 pub struct VerifyArgs {
-    /// The file `openmoat audit export` wrote.
-    #[arg(required_unless_present = "against")]
+    /// The file `openmoat audit export` wrote. With --checkpoint and no file, this
+    /// machine's audit log is checked.
+    #[arg(required_unless_present_any = ["against", "checkpoint"])]
     pub file: Option<PathBuf>,
 
     /// A head hash recorded earlier (`openmoat audit verify` or `openmoat doctor` printed it);
@@ -162,6 +177,22 @@ pub struct VerifyArgs {
     #[arg(long, value_name = "GIT_REPO_OR_FILE", conflicts_with = "file")]
     pub against: Option<PathBuf>,
 
+    /// A checkpoint `openmoat audit checkpoint` signed: fail unless its signature
+    /// verifies with --pubkey and the export (or this machine's log) still holds
+    /// the events it covers, unchanged. Needs no audit key.
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with = "against",
+        requires = "pubkey"
+    )]
+    pub checkpoint: Option<PathBuf>,
+
+    /// The public key to check --checkpoint with, as `openmoat doctor` shows it
+    /// (`openmoat.dev/audit/…+…+…`), or a file that holds it.
+    #[arg(long, value_name = "KEY_OR_FILE", requires = "checkpoint")]
+    pub pubkey: Option<String>,
+
     /// Output format.
     #[arg(long, value_enum, default_value_t = Format::Text)]
     pub format: Format,
@@ -178,6 +209,59 @@ pub struct AnchorArgs {
     /// A file you keep: the anchor is appended to it as one line.
     #[arg(long, value_name = "PATH")]
     pub file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct CheckpointArgs {
+    /// Start a new signing key first, keeping the old one beside it as
+    /// `audit.key.ed25519.<ms>.old`: for a key that may be known. Checkpoints the
+    /// old key signed still verify with its public key.
+    #[arg(long)]
+    pub new_key: bool,
+
+    /// Ask the witness at this URL (its C2SP tlog-witness submission prefix,
+    /// https) to cosign the checkpoint, and keep the cosignature in the
+    /// checkpoint's file. Sent: the checkpoint (origin, tree size, root hash,
+    /// signature) and a consistency proof of hashes; never an event. Nothing is
+    /// sent without this option.
+    #[arg(long, value_name = "URL")]
+    pub witness: Option<String>,
+
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = Format::Text)]
+    pub format: Format,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WitnessCommand {
+    /// Add a witness's public key, as its operator gives it
+    /// (`<name>+<key id>+<key>`, signature type 0x04).
+    Add(WitnessAddArgs),
+    /// Remove a witness by the name you gave it.
+    Remove(WitnessRemoveArgs),
+    /// The witnesses added, with their keys' fingerprints.
+    List(WitnessListArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct WitnessAddArgs {
+    /// Your name for the witness, shown by `audit verify`.
+    pub name: String,
+    /// Its verifier key.
+    pub key: String,
+}
+
+#[derive(Debug, Args)]
+pub struct WitnessRemoveArgs {
+    /// The name you gave it.
+    pub name: String,
+}
+
+#[derive(Debug, Args)]
+pub struct WitnessListArgs {
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = Format::Text)]
+    pub format: Format,
 }
 
 #[derive(Debug, Args)]

@@ -67,6 +67,8 @@ enum Shape {
     },
     /// A server at an address, which runs nothing on this machine.
     Remote,
+    /// A server at an address reached through `openmoat mcp remote`.
+    Gateway,
     /// Part of the agent itself, run inside its own process: no server
     /// process starts, so there is nothing to wrap (goose's `builtin`).
     InHost,
@@ -78,6 +80,9 @@ enum Shape {
 fn shape_of(entry: &Value, form: McpCommandForm) -> Shape {
     if let Some(sandboxed) = wrap::sandboxed(entry, form) {
         return Shape::Wrapped { sandboxed };
+    }
+    if wrap::remote::gateway_url(entry, form).is_some() {
+        return Shape::Gateway;
     }
     if wrap::starts_process(entry) {
         return Shape::Local {
@@ -142,8 +147,16 @@ fn judged(shape: Shape, name: &str, accepted: bool, set_up: bool, agent: &str) -
         ),
         (Shape::Remote, true) => (
             true,
-            "runs nothing on this machine, and its definition is accepted, so its tool calls are \
-             checked"
+            format!(
+                "runs nothing on this machine, and its definition is accepted, so its tool calls \
+                 are checked; the agent reaches it itself, holding its token, and nothing pins \
+                 its tools: `openmoat mcp wrap {name}` puts OpenMoat's gateway in its place"
+            ),
+        ),
+        (Shape::Gateway, true) => (
+            true,
+            "reached through `openmoat mcp remote`, which pins its URL and tools and keeps its \
+             token from the agent, and its definition is accepted"
                 .to_owned(),
         ),
         (Shape::InHost, true) => (
@@ -153,7 +166,7 @@ fn judged(shape: Shape, name: &str, accepted: bool, set_up: bool, agent: &str) -
                  OpenMoat can wrap, and its definition is accepted, so its tool calls are checked"
             ),
         ),
-        (Shape::Remote | Shape::InHost, false) => (
+        (Shape::Remote | Shape::Gateway | Shape::InHost, false) => (
             false,
             format!("its definition is new or changed, so its tool calls are refused; {accept}"),
         ),

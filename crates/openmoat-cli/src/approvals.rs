@@ -347,7 +347,8 @@ impl Default for Overlay {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum Entry {
-    Rule(RuleGroup),
+    /// Boxed: a rule group is several times the size of a directory grant.
+    Rule(Box<RuleGroup>),
     Dir(DirGrant),
 }
 
@@ -539,7 +540,7 @@ impl Overlay {
             .find(|p| p.contains(['*', '?', '[', ']', '{', '}', '\\']))
         {
             bail!(
-                "{bad} contains glob characters; write it in the policy with `openmoat edit` instead"
+                "{bad} contains glob characters; write it in the policy with `openmoat policy edit` instead"
             );
         }
         Ok(self.push("openmoat allow --always", |g| {
@@ -577,7 +578,7 @@ impl Overlay {
         if !plain {
             bail!(
                 "`{host}` is not a host name such as docs.rs; wildcards, URLs and ports \
-                 are not accepted here (write those in the policy with `openmoat edit`)"
+                 are not accepted here (write those in the policy with `openmoat policy edit`)"
             );
         }
         Ok(self.push("openmoat allow --site", |g| g.net = vec![host]))
@@ -613,7 +614,7 @@ impl Overlay {
     /// returning it.
     pub fn remove(&mut self, id: &str) -> Option<Entry> {
         let entry = if let Some(index) = self.allow.iter().position(|g| g.id == id) {
-            Entry::Rule(self.allow.remove(index))
+            Entry::Rule(Box::new(self.allow.remove(index)))
         } else {
             let index = self.dirs.iter().position(|g| g.id == id)?;
             Entry::Dir(self.dirs.remove(index))

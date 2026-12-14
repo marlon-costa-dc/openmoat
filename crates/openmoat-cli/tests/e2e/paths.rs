@@ -17,8 +17,10 @@ fn assert_verdict(sb: &Sandbox, cwd: &Path, command: &str, expected: &str, rule:
     let (verdict, mut reason) = verdict_and_reason(&out);
     assert!(!verdict.is_empty(), "{command}: {}", stderr(&out));
     if verdict == "defer" {
-        // ADR-025: nothing is written for the agent; the rule is in the audit log.
-        reason = stdout(&sb.moat(&["show", "--recent", "1"]));
+        // ADR-025: nothing is written for the agent; the rule is in the audit
+        // log. Read as JSON: the table cuts a long rule list short
+        // (`default,unpar…`).
+        reason = stdout(&sb.moat(&["show", "--recent", "1", "--format", "json"]));
     }
     assert_eq!(verdict, expected, "{command}: {reason}");
     assert!(reason.contains(rule), "{command}: {reason}");

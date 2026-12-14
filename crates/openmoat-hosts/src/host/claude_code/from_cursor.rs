@@ -20,7 +20,8 @@
 //! it, and a `defer` gives no answer, leaving the call to Cursor. Cursor's
 //! `Shell` is read as the command it runs: Cursor's own `beforeShellExecution`
 //! hook decides it too, where it is set up. A session start is answered with
-//! nothing: Cursor cannot block one and takes no `openmoat proxy` credential.
+//! nothing: Cursor cannot block one and takes no `openmoat proxy` credential;
+//! so is a session end.
 //! A `PostToolUse` call (the entry `openmoat init` adds since 0.16.0) keeps
 //! nothing and is answered with nothing, so it never fails Cursor's call.
 
@@ -58,6 +59,7 @@ pub(super) fn parse(event: Option<&str>, payload: &str) -> Result<HookRequest, H
             Ok(request)
         }
         Some("PostToolUse" | "postToolUse") => after_call(payload),
+        Some("SessionEnd" | "sessionEnd") => super::session_end::parse(Host::Cursor, payload),
         other => Err(crate::contract::wrong_event(other)),
     }
 }

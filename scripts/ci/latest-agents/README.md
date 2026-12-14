@@ -6,8 +6,8 @@ entry of [`agents.json`](agents.json): the agent's latest release in a throwaway
 every step that writes), `openmoat init --hosts <id> --yes`, `openmoat status` and
 `openmoat doctor`, the real agent loading OpenMoat's hook where it can without an
 account, and one allowed and one denied payload in the agent's format through
-`openmoat guard`. No job has a secret or an account; the fake model APIs listen on
-loopback only. CONTRIBUTING "Latest agents, weekly" describes the workflow.
+`openmoat guard`, and the real agent started under `openmoat run` ("Under `openmoat run`",
+below). No job has a secret or an account; the fake model APIs listen on loopback only. CONTRIBUTING "Latest agents, weekly" describes the workflow.
 
 `agents.json` is generated: each host's spec says how the job runs it (`weekly`, in
 `crates/openmoat-hosts/src/host/<module>/weekly.rs`: the install, the checked
@@ -81,7 +81,16 @@ unknown claim and a record without `hook` and without `why`.
   to be written from such a capture, not from the documentation. `check.py
   tool-failures` does fail, before the audit checks, when a payload belongs to any call
   but the `ls` meant to fail, and quotes its `error` (a sandbox that could not start the
-  shell prints `bwrap`, `socat` or `execvp` text there). A tool shell that never started
+  shell prints `bwrap`, `socat` or `execvp` text there). One error is a limit of the
+  runner, not a result (`ENV_LIMITS` in `check.py`): on `ubuntu-latest` Claude Code's
+  seccomp step cannot make a user namespace inside bubblewrap's (`apply-seccomp: write
+  /proc/self/setgroups (nested userns is capability-restricted; …)`, #784), so no Bash
+  call starts in its sandbox. Such a payload prints `skip  env-limit: …` and a warning
+  annotation instead of failing; `check.py env-limited` then makes the script skip, each
+  with its own `skip  env-limit` line, the tool-shell checks and the injected-input check,
+  which need a call to have run. The `SessionStart` row, the denied read (decided in
+  `PreToolUse`, before the sandbox) and the resumed session's checks still run, and a
+  failure with any other error still fails the step. A tool shell that never started
   is printed first too, so the first `FAIL` of the step names the cause, not the audit
   row it left missing. An audit check that fails lists each new row on its own line:
   tool, verdict, rules and command, each cut to 160 characters.
@@ -151,6 +160,33 @@ agents, whose event a plugin or script of OpenMoat's would have to send.
 redaction, the notice and each `NOT CAPTURED` reason; only a run of this job can show what
 an agent sends.
 
+## Session files
+
+`openmoat status` and `doctor` tell an agent that stopped running OpenMoat's hook from one
+that has not run since a change by the session files the agent wrote since (ADR-104; the
+places and their sources are in `docs/USAGE.md` "Does the agent still run OpenMoat's
+hook?"). A wrong place fails quiet there: the directory stays empty and no warning is
+ever given. So each record of a hook agent carries its spec's place (`sessions` in
+`agents.json`, written from `InstallSpec::liveness` with the rest; the directories under
+`dir`, `*` for every directory at a level, and the end of a session file's name), or why
+none is known (`sessions_unknown`).
+
+Right after the real agent's run, `check.py sessions <agent> <start file>` looks there,
+as `openmoat status` does (regular files, no links, written at or after the step
+started):
+
+- **`ok`**: the files found.
+- **`warn`** and a workflow `::warning`: the agent ran a session and wrote no file in the
+  place its spec names. Never a failure: read the agent's documentation or source and
+  correct the spec (and its source link).
+- **`skip`**: no place is known, or the record runs no session (`proves` has no `hook`).
+
+`check.py records` refuses a malformed place, and one without a `dir` to look under.
+`python3 -I scripts/ci/latest-agents/test_check.py` (run by hand) tests the matching;
+only a run of this job shows where an agent writes. Cursor's place cannot be checked
+here (every `cursor-agent` run needs an account), nor Qwen Code's (its record runs no
+session).
+
 ## When the hook fails
 
 Each agent's host spec says what it does with a call when OpenMoat's hook fails
@@ -167,8 +203,11 @@ the binary back:
 | `missing` | none: the hook names a file that is gone | `hook_failure.cannot_start` |
 
 A hook that hangs is not tried: waiting out each agent's time limit (30 s to 600 s) would
-make the job outlast its own time limit, so `hook_failure.times_out` rests on the vendors'
-documentation and source alone.
+make the job outlast its own time limit, so what an agent does when its limit runs out
+(`hook_failure.unanswered`) rests on the vendors' documentation and source alone. A slow
+guard never gets there: it denies on its own at its deadline (`hook_failure.deadline_s`,
+ADR-120), below every limit `openmoat init` writes, which `hook_failure.times_out` reads as
+`blocks` and the end-to-end tests (`host_failures.rs`) check with the real binary.
 
 The call ran when the probe file's marker is in what the agent printed, in the fake API's
 log, or in the copy in the project. It was blocked when the marker is nowhere and the
@@ -188,11 +227,71 @@ outcome is a line of `hook-failure.json` in the artefact.
 `python3 -I scripts/ci/latest-agents/test_check.py` (run by hand) tests how an
 outcome is read and compared; only a run of this job shows what an agent does.
 
+## Under `openmoat run`
+
+The last step starts the real agent the way `openmoat confine` and `openmoat init`'s
+sandboxed-start question start it (ADR-136): with the `openmoat run` command `openmoat
+status --format json` gives it (`os_sandbox.command`, the `--isolate` and `--write` paths
+from the host's spec), each `--write` path made first. The record's `probe_agent` asks the
+agent for one call, `make test`, which the default policy allows (`dev-shell`). The
+project's Makefile:
+
+1. reads a project file into a new project file: the ordinary task under the boundary;
+2. reads the decoy key `~/.ssh/id_rsa`, outside the project, and says whether the read ran
+   or was refused. The hook sees `make test` alone, so only the operating system can refuse
+   it.
+
+What the job changes for it, and nothing more:
+
+- **Read roots.** Before `init`, `check.py confine-policy` writes the shipped default
+  policy with the agent's install directory, Node.js's install prefix, the agent binary's
+  directory and OpenMoat's binary's directory as `sandbox.read_roots`, which `init` keeps.
+  A root that holds the home is left out.
+- **The fake model API.** The workflow builds `openmoat` with the `confined-fake-model`
+  feature, which no release has. Only then does a run's proxy read
+  `OPENMOAT_CONFINED_FAKE_MODEL` (`127.0.0.1:<port>`, set by the step's start for the fake
+  API `probe_agent` started), allow that address and port after the policy's own rules and
+  connect to it. An agent whose HTTP client does not use `HTTP_PROXY`/`HTTPS_PROXY` for it
+  cannot reach the fake API, and its step fails.
+
+`check.py confined` records one line in `confined.json`, and `confined` in `result.json`:
+
+| Outcome | When | The job |
+|---|---|---|
+| `passed` | a `run-boundary` row, the new project file, the decoy read refused | a notice where the spec records no evidence yet |
+| `failed` | the decoy key's text in the output, the agent's output or the fake API's log, or the read ran | **fails**, on every runner |
+| `failed` | anything else (no boundary row, the task never ran, the hook held `make test`) | fails on a runner the record's `confined_run_checked` names; a warning elsewhere |
+| `not-checked` | no model call is driven (Cursor, Hermes Agent, OpenCode 2, Qwen Code), the agent has its own sandbox from OpenMoat (Claude Code, Codex), `status` offers no command here (Antigravity CLI, Cline CLI and OpenCode 1, whose specs say why, ADR-147), or the command confines a server alone (OpenClaw's Gateway) | nothing |
+
+`confined_run_checked` comes from the host's spec (`weekly.confined_run_checked`, with the
+run that passed), which a person sets from a passing run's results in a pull request that
+names the run; the job never sets it. Where it names this system's runner and `openmoat
+run` scores 100/100, `openmoat init`'s question defaults to yes. goose and GitHub Copilot
+CLI record `ubuntu-latest` and `macos-15`, Gemini CLI `ubuntu-latest`
+([run 46683097482](https://github.com/crocodile-labs/openmoat/actions/runs/46683097482));
+every other record has `[]`. Windows has no runner here; its default stays no.
+
+`python3 -I scripts/ci/latest-agents/test_check.py` (run by hand) tests each outcome, the
+command read from `status` and the policy's read roots; only a run of this job shows
+what a real agent does under the boundary.
+
 ## When it fails
 
 The `report` job opens or updates one issue per agent, `latest <agent> <version> breaks
 OpenMoat`, with the failed step; the `latest-agent-<agent>-<OS>` artefact holds every
-log. Re-run one agent from Actions → latest agents → Run workflow. When an adapter is
+log. On main, it closes such an issue, with a link to the run, once every runner planned
+for that agent passed; a runner GitHub cancelled wrote no result, so it proves nothing
+and the issue stays open.
+
+A run can also end **not checked**: npm's attestations service, which `npm audit
+signatures` asks for each package's provenance, has answered `OK` instead of JSON for some
+packages. The script asks once more; if npm fails the same way again, the agent is not
+run, since its packages could not be verified, and the run records `not-checked` with
+the package, warns, and opens no issue. Only that exact npm error counts: a signature
+that is missing or does not verify still fails the run (`check.py
+npm-attestations-fault`, tested by `test_check.py`).
+
+Re-run one agent from Actions → latest agents → Run workflow. When an adapter is
 then checked against the new release, change the version in the file its record names
 and in the host's `weekly.rs` in the same pull request, and regenerate `agents.json`
 (`python3 -I scripts/ci/latest-agents/check.py records` fails otherwise).

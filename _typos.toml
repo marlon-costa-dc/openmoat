@@ -26,6 +26,7 @@ extend-ignore-re = [
     "-passin\\b",  # OpenSSL's option for the input password, spelt as OpenSSL spells it
     "(;|\"|O:)BA\\b",  # SDDL's alias for the Administrators group (`(A;;FA;;;BA)`)
     "/fo\\b",      # whoami's `/fo csv` (output format)
+    "\\(\"fo\", \"Zm8=\"\\)",  # RFC 4648's base64 test vector (`checkpoint/tests.rs`)
     "Plugin Catalog|plugin-catalog",  # Hermes Agent's Plugin Catalog and its `plugin-catalog/` folder, spelt as Hermes spells them
     "\\bCustomize\\b",  # Cursor's Customize menu, spelt as Cursor spells it
 ]
@@ -42,6 +43,8 @@ set_dumpable_behavior = "set_dumpable_behavior" # rustix's `prctl(PR_SET_DUMPABL
 [default.extend-words]
 # OpenMoat's own rule id and verdict reason.
 unparseable = "unparseable"
+# `` I`nv`oke-Ex`pression ``: PowerShell obfuscation test data (ADR-116).
+pression = "pression"
 # The RustCrypto `sha2`/`digest` API (`Digest::finalize`), used for HMAC-SHA-256.
 finalize = "finalize"
 # serde (`Serialize`, `skip_serializing_if`).

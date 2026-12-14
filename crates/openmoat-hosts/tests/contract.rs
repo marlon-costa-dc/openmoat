@@ -8,7 +8,7 @@ use openmoat_core::{Decision, Verdict};
 use openmoat_hosts::bench::{Call, Exit, Place};
 use openmoat_hosts::{
     Activity, GUARD_BUDGET_S, HEARTBEAT_FLAG, HOME_FLAG, HookLayout, Host, HostError, KeyShape,
-    RelaxedCheck, RunFacts, ToolToken, reason_line,
+    RelaxedCheck, RunFacts, Sessions, ToolToken, reason_line,
 };
 use serde_json::json;
 
@@ -110,6 +110,35 @@ fn every_hook_only_host_says_what_openmoat_run_needs() {
             ),
         }
     }
+}
+
+/// A host that serves a port under `openmoat run` has a command, an
+/// unprivileged default port, its port variable passed through the run's
+/// allowlist, and a key in its hook file (ADR-108 §7). OpenClaw's Gateway is
+/// the one such host, on the port its documentation names.
+#[test]
+fn a_host_that_listens_names_its_one_port() {
+    let mut listening = Vec::new();
+    for host in HOSTS {
+        let spec = host.spec();
+        let Some(listen) = spec.run_listen else {
+            continue;
+        };
+        listening.push(host);
+        assert!(matches!(spec.run, RunFacts::Known { .. }), "{host:?}");
+        assert!(listen.default_port >= 1024, "{host:?}");
+        assert!(spec.run_env.contains(&listen.variable), "{host:?}");
+        assert!(!listen.key.is_empty(), "{host:?}");
+        assert!(
+            spec.install.is_some(),
+            "{host:?}: the key is read from its hook file"
+        );
+    }
+    assert_eq!(listening, [Host::OpenClaw]);
+    let listen = Host::OpenClaw.spec().run_listen.unwrap();
+    assert_eq!(listen.default_port, 18789);
+    assert_eq!(listen.variable, "OPENCLAW_GATEWAY_PORT");
+    assert_eq!(listen.key, ["gateway", "port"]);
 }
 
 /// What a host's spec lets through `openmoat run`'s allowlist are names, and
@@ -268,6 +297,67 @@ fn every_hook_outlasts_the_guard_and_blocks_where_the_host_can() {
     }
 }
 
+fn assert_activity_shape(host: Host, activity: &Activity) {
+    assert!(
+        activity.dir.first().is_some_and(|d| *d != Activity::ANY),
+        "{host:?}: an activity directory starts with a name"
+    );
+    assert!(
+        activity
+            .dir
+            .iter()
+            .all(|d| !d.is_empty() && !d.contains(['/', '\\'])),
+        "{host:?}"
+    );
+    assert!(!activity.ending.contains(['/', '\\']), "{host:?}");
+}
+
+/// Every host that runs a hook command says how `status` and `doctor` tell
+/// that it still runs it (ADR-104): where it writes its sessions, or why that
+/// is unknown; a host that runs a plugin has its heartbeat instead.
+#[test]
+fn every_hook_host_declares_its_sessions_or_why_not() {
+    for host in Host::ALL {
+        let Some(install) = host.spec().install.as_ref() else {
+            continue;
+        };
+        assert_ne!(
+            install.heartbeat.is_some(),
+            install.liveness.is_some(),
+            "{host:?}: a heartbeat or a liveness, exactly one"
+        );
+        let Some(liveness) = &install.liveness else {
+            continue;
+        };
+        // Its program on the search path is the first of its process names.
+        assert!(
+            host.spec()
+                .process
+                .names
+                .first()
+                .is_some_and(|n| !n.is_empty()),
+            "{host:?}"
+        );
+        for file in liveness.settings {
+            assert!(!file.is_empty() && !file.contains(['/', '\\']), "{host:?}");
+        }
+        match liveness.sessions {
+            Sessions::Known(activity) => {
+                assert!(!activity.is_empty(), "{host:?}: Known names a place");
+                for one in activity {
+                    assert_activity_shape(host, one);
+                    // A session is a file of its own, told by its name.
+                    assert!(!one.ending.is_empty(), "{host:?}");
+                }
+            }
+            Sessions::Unknown(why) => {
+                assert!(why.len() > 20, "{host:?}: say why");
+                assert!(!why.ends_with('.'), "{host:?}");
+            }
+        }
+    }
+}
+
 /// A host that runs OpenMoat through a plugin it loads says how the plugin
 /// reports that it loaded, and the plugin runs `guard --heartbeat --host
 /// <id> --home <state directory>` (ADR-042, ADR-071); a host that runs a hook
@@ -302,16 +392,7 @@ fn every_plugin_reports_that_it_loaded() {
         );
         assert!(!heartbeat.program.is_empty(), "{host:?}");
         for activity in heartbeat.activity {
-            assert!(
-                activity.dir.first().is_some_and(|d| *d != Activity::ANY),
-                "{host:?}: an activity directory starts with a name"
-            );
-            assert!(
-                activity
-                    .dir
-                    .iter()
-                    .all(|d| !d.is_empty() && !d.contains(['/', '\\']))
-            );
+            assert_activity_shape(host, activity);
         }
     }
 }
@@ -424,15 +505,38 @@ fn defer_is_no_decision_for_every_pre_tool_use_host() {
 
 /// A host that can report a mode in which nobody is asked (a permission mode
 /// the payload names, or what the guard reads, ADR-102) says why its review
-/// becomes a deny there: `unattended: review` answers such a call with no prompt.
+/// becomes a deny where no prompt reaches a person (`on_no_prompt`, or
+/// `on_pre_tool_use` for a host that never prompts), and names where its
+/// modes are documented (ADR-134). A mode whose review the host still puts
+/// to the person (Claude Code's `acceptEdits`, Qwen Code's `yolo`) is answered as
+/// any `PreToolUse`.
 #[test]
 fn every_unattended_mode_has_a_no_prompt_reason() {
-    for host in Host::ALL {
+    for host in Host::EVERY {
         let reviews = &host.spec().reviews;
-        if !reviews.unattended_modes.is_empty() || reviews.unseen.is_some() {
+        if !reviews.prompt_free_modes.is_empty() || reviews.unseen.is_some() {
             assert!(
-                reviews.on_no_prompt.is_some(),
+                reviews.on_no_prompt.or(reviews.on_pre_tool_use).is_some(),
                 "{host}: an unattended mode with no `on_no_prompt` reason"
+            );
+        }
+        assert!(
+            !reviews.modes.sources.is_empty()
+                && reviews
+                    .modes
+                    .sources
+                    .iter()
+                    .all(|s| s.starts_with("https://")),
+            "{host}: its modes name no source (ADR-134)"
+        );
+        if let Some(unseen) = &reviews.unseen {
+            assert!(
+                !unseen.env.is_empty() || !unseen.env_values.is_empty() || unseen.config.is_some(),
+                "{host}: an `unseen` that reads nothing"
+            );
+            assert!(
+                unseen.file.is_none() || unseen.config.is_some(),
+                "{host}: a file named with no setting to read in it"
             );
         }
         for mode in reviews.unattended_modes {
@@ -446,6 +550,32 @@ fn every_unattended_mode_has_a_no_prompt_reason() {
                         == 1,
                 "{host}: `{mode}` listed empty or twice"
             );
+        }
+    }
+}
+
+/// Every plugin or extension folder the ledger reads names the host's page
+/// that says code loads from it, and lies inside the configuration directory
+/// (ADR-138).
+#[test]
+fn every_code_folder_names_its_source() {
+    for host in Host::EVERY {
+        for dir in host.spec().ledger.code_dirs {
+            assert!(
+                dir.source.starts_with("https://"),
+                "{host}: {:?} names no source",
+                dir.dir
+            );
+            assert!(
+                !dir.dir.is_empty()
+                    && dir
+                        .dir
+                        .iter()
+                        .all(|p| !p.is_empty() && !p.contains(['/', '\\']) && *p != ".."),
+                "{host}: {:?} is not one name per level",
+                dir.dir
+            );
+            assert!(!dir.what.is_empty(), "{host}: a code folder says nothing");
         }
     }
 }

@@ -182,7 +182,7 @@ impl Sessions<'_> {
                 .context("reading a session from the audit log")?;
             for event in &events {
                 let ran = match known {
-                    Some(h) => taint::ran(h, event.verdict),
+                    Some(h) => taint::recorded_ran(h, event),
                     None => event.verdict != Verdict::Deny,
                 };
                 let (true, true, Some(action)) = (event.host == host, ran, &event.action) else {

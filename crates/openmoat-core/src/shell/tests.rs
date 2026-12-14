@@ -2,6 +2,7 @@ mod compound;
 mod database;
 mod fields;
 mod find;
+mod glob_commands;
 mod inline_writes;
 mod installs;
 mod opaque;
@@ -14,8 +15,7 @@ mod text;
 mod utilities;
 mod venv;
 
-use super::tokens::env_refs;
-use super::{ParseOutcome, ShellContext, classify};
+use super::{ParseOutcome, ShellContext, classify, tokens::env_refs};
 use crate::action::AtomicAction;
 
 fn ctx() -> ShellContext<'static> {

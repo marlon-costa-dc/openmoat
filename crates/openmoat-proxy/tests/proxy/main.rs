@@ -146,8 +146,32 @@ fn launch_with(
     recorder: Option<&'static dyn Recorder>,
     limits: Limits,
     broker: Broker,
+    upstream: (SocketAddr, Receiver<Vec<u8>>),
+    sessions: Option<&'static Sessions<'static>>,
+) -> Harness {
+    launch_full(recorder, limits, broker, upstream, sessions, false)
+}
+
+/// [`start`] with the local server listed as one a tunnel may reach without
+/// TLS, as the weekly job's fake model API is in a `confined-fake-model` build.
+fn start_plain_tunnel() -> Harness {
+    launch_full(
+        None,
+        Limits::default(),
+        Broker::default(),
+        upstream(),
+        None,
+        true,
+    )
+}
+
+fn launch_full(
+    recorder: Option<&'static dyn Recorder>,
+    limits: Limits,
+    broker: Broker,
     (upstream, received): (SocketAddr, Receiver<Vec<u8>>),
     sessions: Option<&'static Sessions<'static>>,
+    plain_tunnel: bool,
 ) -> Harness {
     let rows: &'static MemoryRecorder = Box::leak(Box::default());
     let recorder = recorder.unwrap_or(rows);
@@ -190,6 +214,11 @@ fn launch_with(
         recorder,
         limits: Box::leak(Box::new(limits)),
         loopback_ok: Box::leak(Box::new([upstream])),
+        plain_tunnel_ok: if plain_tunnel {
+            Box::leak(Box::new([upstream]))
+        } else {
+            &[]
+        },
         broker: Box::leak(Box::new(broker)),
         allow_ech: false,
         sessions,
@@ -305,4 +334,5 @@ mod private;
 mod requests;
 mod sessions;
 mod terminate;
+mod tls_sessions;
 mod tunnel;

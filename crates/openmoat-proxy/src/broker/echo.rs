@@ -9,8 +9,12 @@
 //! together with what came before it, so no released byte starts a whole
 //! value; a value split across reads is caught when its last part arrives.
 //! Matching is on exact bytes, like the leak check: a value the server
-//! encodes (base64, JSON escapes, compression, which the proxy turns off by
-//! asking for `identity`) is not recognised (`docs/THREAT_MODEL.md`).
+//! encodes (base64, JSON escapes, compression) is not recognised
+//! (`docs/THREAT_MODEL.md`). Every request a value went into asks for
+//! `Accept-Encoding: identity` in place of the client's codings
+//! ([`Broker::inject`]), on plain HTTP and in a terminated tunnel alike; a
+//! terminated tunnel also cuts an answer that comes back encoded
+//! (`exchange/response.rs`), while plain HTTP relays it as the server sent it.
 
 use zeroize::Zeroizing;
 

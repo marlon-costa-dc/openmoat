@@ -45,6 +45,33 @@ const SYSTEM_BUNDLES: &[&str] = &[
     "/etc/ssl/ca-bundle.pem",
 ];
 
+/// The folder `moat-session-<session>-<what>` of an agent session of the
+/// standalone proxy, not yet made or made by OpenMoat: in the per-user runtime
+/// directory where there is one (`XDG_RUNTIME_DIR`), else in the temp
+/// directory (per user on macOS). One that is a symbolic link or a file, that
+/// another user owns, or that others may enter, is refused: one planted before
+/// OpenMoat made it could have its files swapped. Check it again with
+/// [`crate::key_file::private_folder`] once a file is written in it.
+pub fn session_folder(session: &str, what: &str) -> Result<PathBuf> {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let base = std::fs::canonicalize(base).context("resolving the temp directory")?;
+    let dir = base.join(format!("moat-session-{session}-{what}"));
+    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            anyhow::bail!(
+                "{} is not a directory OpenMoat made (a symbolic link or a file)",
+                dir.display()
+            );
+        }
+        // Others' bits first, so nothing is written into a shared folder.
+        crate::key_file::private_folder(&dir, &dir)?;
+    }
+    Ok(dir)
+}
+
 /// The run's trust files; removed when dropped.
 #[derive(Debug)]
 pub struct Trust {
@@ -82,22 +109,7 @@ impl Trust {
     /// file, that another user owns, or that others may enter, is refused: one
     /// planted before OpenMoat made it could have its files swapped.
     pub fn write_for_session(cert_pem: &str, session: &str) -> Result<Self> {
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute() && p.is_dir())
-            .unwrap_or_else(std::env::temp_dir);
-        let base = std::fs::canonicalize(base).context("resolving the temp directory")?;
-        let dir = base.join(format!("moat-session-{session}-ca"));
-        if let Ok(meta) = std::fs::symlink_metadata(&dir) {
-            if !meta.is_dir() || meta.file_type().is_symlink() {
-                anyhow::bail!(
-                    "{} is not a directory OpenMoat made (a symbolic link or a file)",
-                    dir.display()
-                );
-            }
-            // Others' bits first, so nothing is written into a shared folder.
-            crate::key_file::private_folder(&dir, &dir)?;
-        }
+        let dir = session_folder(session, "ca")?;
         let trust = Self::write_at(cert_pem, dir, true)?;
         if let Err(error) = crate::key_file::private_folder(&trust.dir, &trust.ca) {
             let mut trust = trust;

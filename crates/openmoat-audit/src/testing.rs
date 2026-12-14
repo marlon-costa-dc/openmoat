@@ -6,6 +6,10 @@ use std::path::Path;
 
 use crate::StoreError;
 
+mod witness;
+
+pub use witness::TestWitness;
+
 /// Overwrite the verdict and rules of event `id` in the database at `path`
 /// without touching its hash, as a direct edit of `audit.db` would.
 ///

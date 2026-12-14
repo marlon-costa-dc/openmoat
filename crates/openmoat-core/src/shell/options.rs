@@ -8,26 +8,42 @@
 
 pub(super) mod transfer;
 
-use super::commands::classify_wrapped;
+use super::commands::{classify_into, classify_wrapped};
 use super::{ClassifyError, ShellContext, Sink};
+use crate::action::AtomicAction;
 use crate::lexer::Word;
 
 /// `find` actions whose arguments, up to `;` or `+`, are a command to run.
 const FIND_EXEC: &[&str] = &["-exec", "-execdir", "-ok", "-okdir"];
 
-/// Whether find supplies matched names to the command currently being classified.
+/// Where a word stands relative to a `find -exec` child.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FindScope {
     #[default]
     Outside,
+    /// find puts each matched path in place of `{}`.
     Child,
-    // The child shell has parsed its code; find no longer replaces its braces.
+    /// The child shell has parsed its code; find no longer replaces its braces,
+    /// but its arguments (`"$1"`) may still hold a matched name.
     Shell,
 }
 
 impl FindScope {
+    /// Whether find replaces the `{}` in `word` with a matched name.
     pub(super) fn expands(self, word: &str) -> bool {
         self == Self::Child && word.contains("{}")
+    }
+}
+
+impl Sink {
+    /// A script whose identity find chooses cannot be compared with session writes.
+    pub(super) fn opaque_find_code(&mut self, error: ClassifyError) {
+        self.skip(error);
+        if let Err(full) = self.push(AtomicAction::Shell {
+            argv: vec!["@opaque-code".to_owned(), "find".to_owned()],
+        }) {
+            self.skip(full);
+        }
     }
 }
 
@@ -40,7 +56,9 @@ fn find_command_end(argv: &[String], start: usize) -> usize {
         .map_or(argv.len(), |end| start + end)
 }
 
-pub(super) fn find_command_words(argv: &[String], program: &str) -> Vec<usize> {
+/// The indexes of every `find -exec` child word and its terminator: data for
+/// find itself, classified as the child command's own operands instead.
+fn find_command_words(argv: &[String], program: &str) -> Vec<usize> {
     if program != "find" {
         return Vec::new();
     }
@@ -56,6 +74,46 @@ pub(super) fn find_command_words(argv: &[String], program: &str) -> Vec<usize> {
         }
     }
     data
+}
+
+/// The words of `argv` that are data to `program`, not paths: an `fd` or
+/// `grep` pattern and every `find -exec` child word.
+pub(super) fn data_words(argv: &[String], program: &str) -> Vec<usize> {
+    let mut data = find_command_words(argv, program);
+    data.extend(fd_pattern(argv, program).or(grep_pattern(argv, program)));
+    data
+}
+
+/// Classify `code`, which the shell `program` runs. In a `find -exec` child,
+/// find inserts each matched name before the shell parses it: the code is not
+/// known, `<shell> @stdin` (`opaque-code`), and its text is still classified.
+pub(super) fn shell_code(
+    code: &str,
+    program: &str,
+    ctx: &ShellContext<'_>,
+    sink: &mut Sink,
+    depth: u8,
+) -> Result<(), ClassifyError> {
+    let previous = sink.site.find_scope;
+    let replaced = previous.expands(code);
+    sink.site.find_scope = if replaced {
+        FindScope::Child
+    } else if previous == FindScope::Outside {
+        FindScope::Outside
+    } else {
+        FindScope::Shell
+    };
+    let marked = if replaced {
+        sink.skip(ClassifyError::UnknownValue(code.to_owned()));
+        sink.push(AtomicAction::Shell {
+            argv: vec![program.to_owned(), "@stdin".to_owned()],
+        })
+    } else {
+        Ok(())
+    };
+    let classified = marked.and_then(|()| classify_into(code, ctx, sink, depth + 1));
+    sink.site.find_scope = previous;
+    classified
 }
 
 /// `outer` holds the original expansion metadata of `argv`'s words, so
@@ -97,22 +155,28 @@ pub(super) fn classify(
         if program == "find" && FIND_EXEC.contains(&arg.as_str()) {
             let end = find_command_end(argv, i);
             if end > i {
+                let child = &argv[i..end];
                 let source = outer.get(i..end).unwrap_or_default();
-                let unknown = [None];
-                let here = if matches!(arg.as_str(), "-execdir" | "-okdir") {
-                    // Each match chooses the child directory. The pure core
-                    // cannot use the caller's project to exempt its programs.
-                    ShellContext {
-                        cwd: &unknown,
+                let previous = std::mem::replace(&mut sink.site.find_scope, FindScope::Child);
+                let done = if matches!(arg.as_str(), "-execdir" | "-okdir") {
+                    // Each match chooses the child directory: no project or
+                    // outer `env -C` directory can exempt its programs.
+                    let outer = sink.in_dir(None);
+                    // Its relative operands name no known file either.
+                    let here = ShellContext {
+                        cwd: &[None],
                         ..*ctx
-                    }
+                    };
+                    let unknown = std::mem::replace(&mut sink.site.unknown_dir, true);
+                    let done = classify_wrapped(child, source, &here, sink, depth);
+                    sink.site.unknown_dir = unknown;
+                    sink.in_dir(outer);
+                    done
                 } else {
-                    *ctx
+                    classify_wrapped(child, source, ctx, sink, depth)
                 };
-                let previous = std::mem::replace(&mut sink.find_scope, FindScope::Child);
-                let classified = classify_wrapped(&argv[i..end], source, &here, sink, depth);
-                sink.find_scope = previous;
-                classified?;
+                sink.site.find_scope = previous;
+                done?;
             }
             i = end + 1;
             continue;

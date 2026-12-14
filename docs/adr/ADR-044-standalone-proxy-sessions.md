@@ -142,6 +142,9 @@ credential from a forged one.
 - Replacing (or deleting) `~/.moat/proxy.key` revokes every credential within a second,
   without restarting the proxy; while the file is missing or unreadable no credential is
   accepted. No credential is ever stored.
+- Amended by ADR-150: once Claude Code's `SessionEnd` hook records the session's end,
+  the proxy refuses every credential issued to it before that, until a resume issues a
+  new one.
 
 ### A request without a credential
 

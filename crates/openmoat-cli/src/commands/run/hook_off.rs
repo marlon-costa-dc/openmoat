@@ -204,7 +204,7 @@ fn decide(
              a session starts, so none of the session's calls would be checked:\n{what}\nRemove \
              that setting from the project: it came with the repository, so review what else \
              the file changes.{ways}\nTo start it anyway, set `sandbox.project_hook_off: start` \
-             in your own policy (`openmoat edit`); every such run is recorded."
+             in your own policy (`openmoat policy edit`); every such run is recorded."
         ),
     }
 }

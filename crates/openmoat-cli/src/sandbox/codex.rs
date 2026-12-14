@@ -35,14 +35,16 @@
 //! mounting over a missing `.claude` withholds nothing the policy allows. Codex
 //! removes those mount points after the command.
 
+use std::borrow::Cow;
+
 use anyhow::Result;
 use openmoat_core::ir::{Access, Effect, Enforcement};
 use openmoat_core::{AtomicAction, Kind};
 use toml_edit::{Item, Table, value};
 
 use super::patterns::{
-    ANY_GIT, RUNS_LATER, Spot, has_glob, is_below, literal_tree, push_unique, runs_later_exclusion,
-    split, spot,
+    ANY_GIT, RUNS_LATER, Spot, escaped, has_glob, is_below, literal_tree, push_unique,
+    runs_later_exclusion, split, spot,
 };
 use super::{PROJECT, Report};
 
@@ -206,8 +208,16 @@ impl Filesystem {
         fs.allows(&ir.fs.read, Mode::Read, &readable, report);
         for allowance in ir.allowances.iter().filter(|a| a.kind == Kind::FsRead) {
             for root in allowance.patterns.iter().filter(|p| !p.ends_with("/**")) {
-                if readable(root) {
-                    fs.grant_root(root, Mode::Read);
+                let Some(root) = path_key(root) else {
+                    report.loss(
+                        Kind::FsRead,
+                        &allowance.rule,
+                        format!("`{root}` cannot be granted as a path, so it stays denied"),
+                    );
+                    continue;
+                };
+                if readable(&root) {
+                    fs.grant_root(&root, Mode::Read);
                 } else {
                     report.loss(
                         Kind::FsRead,
@@ -324,8 +334,8 @@ impl Filesystem {
         for (rule, pattern) in whole {
             let kept = match spot(pattern) {
                 Spot::Anywhere(rest) => denied(&self.workspace, &format!("**/{rest}")),
-                Spot::Project(rest) => denied(&self.workspace, literal_tree(rest).unwrap_or(rest)),
-                Spot::Absolute(path) => denied(&self.paths, literal_tree(path).unwrap_or(path)),
+                Spot::Project(rest) => denied(&self.workspace, &key(rest)),
+                Spot::Absolute(path) => denied(&self.paths, &key(path)),
             };
             if !kept {
                 continue;
@@ -384,14 +394,12 @@ impl Filesystem {
                 match spot(pattern) {
                     Spot::Project("" | "**") => widen(&mut self.workspace, ".".into(), mode),
                     Spot::Project(rest)
-                        if literal_tree(rest)
-                            .is_some_and(|r| readable(&format!("{PROJECT}/{r}"))) =>
+                        if path_key(rest).is_some_and(|r| readable(&format!("{PROJECT}/{r}"))) =>
                     {
-                        let rest = literal_tree(rest).unwrap_or(rest).to_owned();
-                        widen(&mut self.workspace, rest, mode);
+                        widen(&mut self.workspace, key(rest), mode);
                     }
-                    Spot::Absolute(path) if literal_tree(path).is_some_and(readable) => {
-                        self.grant_root(literal_tree(path).unwrap_or(path), mode);
+                    Spot::Absolute(path) if path_key(path).is_some_and(|p| readable(&p)) => {
+                        self.grant_root(&key(path), mode);
                     }
                     _ => report.loss(
                         kind,
@@ -438,7 +446,6 @@ impl Filesystem {
             &self.roots
         };
         let tree = pattern.ends_with("/**");
-        let key = |p: &str| literal_tree(p).unwrap_or(p).to_owned();
         // A glob under `/run` (`/run/user/*/systemd/*/*moat-*`): Codex on Linux
         // lists every directory below its literal prefix before each command
         // and starts no session when one is unreadable, and the runtime
@@ -457,7 +464,12 @@ impl Filesystem {
             Spot::Project(rest) => vec![(true, key(rest))],
             Spot::Absolute(path) => vec![(false, key(path))],
             Spot::Anywhere(rest) => std::iter::once((true, format!("**/{rest}")))
-                .chain(roots.iter().map(|r| (false, format!("{r}/**/{rest}"))))
+                // a root is a path; in a glob key its name is written as IR text
+                .chain(
+                    roots
+                        .iter()
+                        .map(|r| (false, format!("{}/**/{rest}", escaped(r)))),
+                )
                 .collect(),
         };
         self.denies_anywhere |= matches!(spot(pattern), Spot::Anywhere(_));
@@ -514,7 +526,7 @@ impl Filesystem {
         let denied_dirs: Vec<String> = self
             .paths
             .iter()
-            .filter(|(key, mode)| *mode == Mode::Deny && !key.starts_with(':') && !has_glob(key))
+            .filter(|(key, mode)| *mode == Mode::Deny && !key.starts_with(':') && !codex_glob(key))
             .map(|(key, _)| key.clone())
             .collect();
         self.paths.retain(|(key, mode)| {
@@ -568,10 +580,33 @@ fn runs_later(report: &mut Report) {
 /// unreadable. Globs have no read-only form.
 fn write_only_target(pattern: &str) -> Option<String> {
     match spot(pattern) {
-        Spot::Project(rest) => literal_tree(rest).map(|r| format!("{PROJECT}/{r}")),
-        Spot::Absolute(path) => literal_tree(path).map(str::to_owned),
+        Spot::Project(rest) => path_key(rest).map(|r| format!("{PROJECT}/{r}")),
+        Spot::Absolute(path) => path_key(path),
         Spot::Anywhere(_) => None,
     }
+}
+
+/// Whether Codex reads the key `key` as a glob: one holding `*`, `?`, `[` or
+/// `]` (`contains_glob_chars_for_platform` in
+/// `codex-rs/core/src/config/permission_path.rs`); any other key is a path.
+fn codex_glob(key: &str) -> bool {
+    key.contains(['*', '?', '[', ']'])
+}
+
+/// The path `pattern` names for `dir/**` or `dir` as a Codex path key, when
+/// Codex reads it as one: `/h/a{b/.cargo` for `/h/a[{]b/.cargo/**`. `None` for
+/// a glob, and for a path holding `*`, `?`, `[` or `]`, which Codex would read
+/// as a glob: that stays IR text, which Codex matches with globset as the hook
+/// does (a deny), or is not granted.
+fn path_key(pattern: &str) -> Option<String> {
+    literal_tree(pattern)
+        .filter(|path| !codex_glob(path))
+        .map(Cow::into_owned)
+}
+
+/// The key for a deny of `pattern`: its path ([`path_key`]) or the glob.
+fn key(pattern: &str) -> String {
+    path_key(pattern).unwrap_or_else(|| pattern.to_owned())
 }
 
 #[cfg(test)]

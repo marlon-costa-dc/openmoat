@@ -1,6 +1,7 @@
 //! Program-resolution decisions for the engine.
 
 mod find;
+mod scope;
 
 use std::collections::BTreeMap;
 
@@ -24,121 +25,6 @@ fn outside() -> EvalContext {
         cwd: "/tmp/out".to_owned(),
         project: Some("/tmp/out".to_owned()),
         ..ctx()
-    }
-}
-
-/// A program the project vendors is the project's choice: a pin is about the
-/// machine's search path, not about the project's own files.
-#[test]
-fn a_vendored_program_inside_the_project_is_not_a_pin_mismatch() {
-    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
-    let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
-    let resolver = MapResolver::default();
-    let inside = compiled.decide_with_projects(
-        &shell("cd /p && .venv/bin/python3 -c 'print(1)'"),
-        &resolver,
-        &NoResolver,
-        &Projects,
-    );
-    assert_eq!(inside.verdict, Verdict::Allow);
-    let outside = compiled.decide_with_projects(
-        &shell("/tmp/x/python3 -c 'print(1)'"),
-        &resolver,
-        &NoResolver,
-        &Projects,
-    );
-    assert_eq!(outside.verdict, Verdict::Deny);
-}
-
-#[test]
-fn relative_program_pins_keep_subshell_scope_and_unexecuted_branches() {
-    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
-    let compiled = CompiledPolicy::compile(&p, &outside()).unwrap();
-    for command in [
-        "(cd /p/sub); ../python3 -c 'print(1)'",
-        "false && cd /p/sub; ../python3 -c 'print(1)'",
-        "true || cd /p/sub; ../python3 -c 'print(1)'",
-        "sh -c 'cd /p/sub'; ../python3 -c 'print(1)'",
-        "cd /p/sub; ../python3 -c 'print(1)'",
-    ] {
-        let decision = compiled.decide_with_projects(
-            &shell(command),
-            &MapResolver::default(),
-            &NoResolver,
-            &Projects,
-        );
-        assert_eq!(decision.verdict, Verdict::Deny, "{command}");
-        assert_eq!(decision.rules, [crate::rule_id::EXECUTABLES], "{command}");
-        assert!(
-            decision
-                .reasons
-                .iter()
-                .any(|reason| reason.contains("/tmp/python3")),
-            "{command}: {decision:?}"
-        );
-    }
-}
-
-#[test]
-fn an_unknown_directory_cannot_exempt_a_relative_program() {
-    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
-    let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
-    for command in [
-        "cd \"$TARGET\"; ./python3",
-        "cd -; ./python3",
-        "popd; ./python3",
-    ] {
-        let decision = compiled.decide_with_projects(
-            &shell(command),
-            &MapResolver::default(),
-            &NoResolver,
-            &Projects,
-        );
-        assert_eq!(decision.verdict, Verdict::Review, "{command}");
-    }
-    let bare = compiled.decide_with_projects(
-        &shell("python3 -c 'print(1)'"),
-        &MapResolver::default(),
-        &NoResolver,
-        &Projects,
-    );
-    assert_eq!(bare.verdict, Verdict::Deny);
-    assert_eq!(bare.rules, [crate::rule_id::EXECUTABLES]);
-}
-
-#[test]
-fn tool_command_arrays_do_not_share_directory_changes() {
-    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
-    let compiled = CompiledPolicy::compile(&p, &outside()).unwrap();
-    let commands = vec![
-        "cd /p/sub".to_owned(),
-        "../python3 -c 'print(1)'".to_owned(),
-    ];
-    let actions = [
-        Action::UnknownTool {
-            host: "test".to_owned(),
-            tool: "exec".to_owned(),
-            reads: Vec::new(),
-            writes: Vec::new(),
-            hosts: Vec::new(),
-            commands: commands.clone(),
-        },
-        Action::McpTool {
-            name: "mcp__test__exec".to_owned(),
-            reads: Vec::new(),
-            writes: Vec::new(),
-            hosts: Vec::new(),
-            opens: Vec::new(),
-            commands,
-            value_reads: Vec::new(),
-            unchecked: None,
-        },
-    ];
-    for action in actions {
-        let decision =
-            compiled.decide_with_projects(&action, &MapResolver::default(), &NoResolver, &Projects);
-        assert_eq!(decision.verdict, Verdict::Deny);
-        assert_eq!(decision.rules, [crate::rule_id::EXECUTABLES]);
     }
 }
 
@@ -228,10 +114,20 @@ fn known_program_variables_still_meet_their_pins() {
     }
 }
 
+/// v0.32 folds `$(printf git)` to `git` (ADR-116): resolve it to its pin so
+/// only the unresolved program word can decide the verdict.
+fn git_on_its_pin() -> MapResolver {
+    MapResolver {
+        resolved: BTreeMap::from([("git".to_owned(), "/usr/bin/git".to_owned())]),
+        pins: BTreeMap::new(),
+    }
+}
+
 #[test]
 fn a_runtime_program_name_cannot_hide_an_executable_pin() {
     let p = policy("version: 1\ndefaults: allow\nexecutables:\n  git: ['/usr/bin/git']\n");
     let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
+    let git = git_on_its_pin();
     for command in [
         "$CMD status",
         "\"$CMD\" status",
@@ -248,18 +144,14 @@ fn a_runtime_program_name_cannot_hide_an_executable_pin() {
         "launchctl submit -l job -p \"$CMD\" -- echo status",
         "find . -exec \"$CMD\" {} \\;",
         "printf x | xargs \"$CMD\" status",
+        "sh -c \"$CMD status\"",
         "git*[ status",
         "git?[ status",
         "g[i]t[ status",
         "env git*[ status",
         "cmd='git*['; $cmd status",
     ] {
-        let decision = compiled.decide_with_projects(
-            &shell(command),
-            &MapResolver::default(),
-            &NoResolver,
-            &Projects,
-        );
+        let decision = compiled.decide_with_projects(&shell(command), &git, &NoResolver, &Projects);
         assert_eq!(decision.verdict, Verdict::Review, "{command}: {decision:?}");
     }
 }
@@ -268,13 +160,16 @@ fn a_runtime_program_name_cannot_hide_an_executable_pin() {
 fn literal_program_words_and_single_expansion_stay_literal() {
     let p = policy("version: 1\ndefaults: allow\nexecutables:\n  git: ['/usr/bin/git']\n");
     let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
+    let git = git_on_its_pin();
     for command in [
         "'$CMD' status",
         "\\$CMD status",
         "cmd='$CMD'; \"$cmd\" status",
         "cmd='$(printf git)'; \"$cmd\" status",
         "cmd='`printf git`'; \"$cmd\" status",
+        "CMD=git; env \"$CMD\" status",
         "[ -n text ]",
+        "git[abc status",
         "env '$CMD' status",
         "env timeout 1 '$CMD' status",
         "env -S 'env' '$CMD' status",
@@ -282,17 +177,8 @@ fn literal_program_words_and_single_expansion_stay_literal() {
         "start-stop-daemon --start --exec='$CMD' -- status",
         "launchctl submit -l job -p '$CMD' -- echo status",
         "find . -exec '$CMD' {} \\;",
-        "'git*[' status",
-        "git'*'[ status",
-        "git[abc status",
-        "cmd='git*['; \"$cmd\" status",
     ] {
-        let decision = compiled.decide_with_projects(
-            &shell(command),
-            &MapResolver::default(),
-            &NoResolver,
-            &Projects,
-        );
+        let decision = compiled.decide_with_projects(&shell(command), &git, &NoResolver, &Projects);
         assert_eq!(decision.verdict, Verdict::Allow, "{command}: {decision:?}");
     }
 }
@@ -348,6 +234,50 @@ fn env_directory_options_scope_relative_executables_to_the_child() {
         ("'~/.venv/bin/python3'", Verdict::Allow),
         ("env -C \"$TARGET\" .venv/bin/python3", Verdict::Review),
         ("env -C \"$TARGET\" env .venv/bin/python3", Verdict::Review),
+    ] {
+        let decision = compiled.decide_with_projects(
+            &shell(command),
+            &MapResolver::default(),
+            &NoResolver,
+            &Projects,
+        );
+        assert_eq!(decision.verdict, expected, "{command}: {decision:?}");
+    }
+}
+
+#[test]
+fn find_directory_launchers_cannot_exempt_a_relative_program() {
+    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
+    let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
+    for (command, expected) in [
+        (
+            "find /elsewhere -execdir .venv/bin/python3 --version \\;",
+            Verdict::Review,
+        ),
+        (
+            "find /elsewhere -okdir .venv/bin/python3 --version \\;",
+            Verdict::Review,
+        ),
+        (
+            "find /elsewhere -execdir env .venv/bin/python3 --version \\;",
+            Verdict::Review,
+        ),
+        (
+            "find /elsewhere -exec .venv/bin/python3 --version \\;",
+            Verdict::Allow,
+        ),
+        (
+            "find /elsewhere -ok .venv/bin/python3 --version \\;",
+            Verdict::Allow,
+        ),
+        (
+            "find /elsewhere -execdir /usr/bin/python3 --version \\;",
+            Verdict::Allow,
+        ),
+        (
+            "find /elsewhere -okdir /usr/bin/python3 --version \\;",
+            Verdict::Allow,
+        ),
     ] {
         let decision = compiled.decide_with_projects(
             &shell(command),
@@ -467,4 +397,109 @@ fn unknown_programs_cannot_bypass_installation_pins() {
             compiled.decide_with_projects(&shell("$CMD status"), &resolver, &NoResolver, &Projects);
         assert_eq!(decision.verdict, expected, "{decision:?}");
     }
+}
+
+/// A copy of a pinned program planted in the project (`./git`) is not one the
+/// project vendors: it meets the pin (ADR-008), as in v0.32.0.
+#[test]
+fn a_pinned_program_planted_in_the_project_meets_its_pin() {
+    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  git: ['/usr/bin/git']\n");
+    let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
+    for command in [
+        "./git status",
+        "/p/sub/git status",
+        "cd sub && ./git status",
+    ] {
+        let decision = compiled.decide_with_projects(
+            &shell(command),
+            &MapResolver::default(),
+            &NoResolver,
+            &Projects,
+        );
+        assert_eq!(decision.verdict, Verdict::Deny, "{command}: {decision:?}");
+        assert_eq!(decision.rules, [crate::rule_id::EXECUTABLES], "{command}");
+    }
+}
+
+/// A `cd` inside a subshell does not move the commands after it: the
+/// program is still checked from the directory the line started in.
+#[test]
+fn a_cd_in_a_subshell_does_not_move_a_later_program() {
+    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
+    let elsewhere = EvalContext {
+        cwd: "/elsewhere".to_owned(),
+        project: None,
+        ..ctx()
+    };
+    let compiled = CompiledPolicy::compile(&p, &elsewhere).unwrap();
+    let decision = compiled.decide_with_projects(
+        &shell("(cd /p/sub); .venv/bin/python3 --version"),
+        &MapResolver::default(),
+        &NoResolver,
+        &Projects,
+    );
+    assert_eq!(decision.verdict, Verdict::Deny, "{decision:?}");
+    assert_eq!(decision.rules, [crate::rule_id::EXECUTABLES]);
+}
+
+#[test]
+fn program_directory_tracking_is_bounded_across_subshells() {
+    let pins = "executables:\n  python3: ['/usr/bin/python3']\n";
+    let without_project = EvalContext {
+        cwd: "/elsewhere".to_owned(),
+        project: None,
+        ..ctx()
+    };
+    for (context, vendored) in [
+        (outside(), Verdict::Allow),
+        (without_project, Verdict::Deny),
+    ] {
+        for (rules, command, expected) in [
+            ("", "echo ok", Verdict::Allow),
+            (pins, "echo ok", Verdict::Allow),
+            (pins, ".venv/bin/python3", vendored),
+        ] {
+            let p = policy(&format!("version: 1\ndefaults: allow\n{rules}"));
+            let compiled = CompiledPolicy::compile(&p, &context).unwrap();
+            let line = format!("(cd a); (cd b); (cd c); (cd d); (cd e); {command}");
+            let decision = compiled.decide_with_projects(
+                &shell(&line),
+                &MapResolver::default(),
+                &NoResolver,
+                &Projects,
+            );
+            // Independent subshells leave the outer cwd known: only a
+            // program vendored in that cwd's project is exempt from its pin.
+            assert_eq!(
+                decision.verdict, expected,
+                "{}: {line}: {decision:?}",
+                context.cwd
+            );
+        }
+    }
+}
+
+#[test]
+fn program_directory_tracking_reviews_overflow_in_the_same_scope() {
+    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
+    let compiled = CompiledPolicy::compile(&p, &outside()).unwrap();
+    let dirs: Vec<String> = (0..crate::shell::MAX_DIRS)
+        .map(|i| format!("cd /d{i}"))
+        .collect();
+    let decision = compiled.decide_with_projects(
+        &shell(&format!("{}; .venv/bin/python3", dirs.join("; "))),
+        &MapResolver::default(),
+        &NoResolver,
+        &Projects,
+    );
+    assert_eq!(decision.verdict, Verdict::Review, "{decision:?}");
+    assert!(
+        decision
+            .rules
+            .iter()
+            .any(|rule| rule == crate::rule_id::UNPARSEABLE)
+    );
+    assert!(decision.reasons.iter().any(|reason| {
+        reason.contains(&crate::shell::ClassifyError::TooManyDirectories.to_string())
+    }));
 }

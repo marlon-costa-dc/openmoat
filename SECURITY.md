@@ -95,13 +95,13 @@ These are known limits, documented in `docs/THREAT_MODEL.md` §4–5 and
 
 | Not yet covered | Status |
 |---|---|
-| OS enforcement where no sandbox applies (Claude Code's and Cursor's file tools, `WebFetch` and MCP calls; commands Cursor runs outside its sandbox; every call of the hook-only agents OpenClaw, GitHub Copilot CLI, pi, Gemini CLI, OpenCode, Hermes Agent, the Cline CLI and goose; native Windows): a report that an allowed call could do harm because nothing below the decision stops it (a misjudged call is a policy bypass, in scope). Running a file the same session wrote there needs review (`session-written-code`, ADR-039), so a script the agent wrote and ran without that review is in scope; a test runner, build tool or package script running files the session wrote is this known limit | `openmoat run`; Windows enforcement (#135), Isolated tier (#174, #175) |
+| OS enforcement where no sandbox applies (Claude Code's and Cursor's file tools, `WebFetch` and MCP calls; commands Cursor runs outside its sandbox; every call of the hook-only agents OpenClaw, GitHub Copilot CLI, pi, Gemini CLI, OpenCode, Hermes Agent, the Cline CLI, goose, the Antigravity CLI, Qwen Code and Crush; Claude Code and Cursor on native Windows): a report that an allowed call could do harm because nothing below the decision stops it (a misjudged call is a policy bypass, in scope). Running a file the same session wrote there needs review (`session-written-code`, ADR-039), so a script the agent wrote and ran without that review is in scope; a test runner, build tool or package script running files the session wrote is this known limit | `openmoat run` (on Windows a preview, ADR-115 and ADR-129); Isolated tier on macOS (#175) |
 | Sandbox gaps listed as gaps in `docs/EVIDENCE.md` or as losses by `openmoat sandbox show` (for example, on Linux `openmoat run` cannot deny `.env` inside the project) | tracked in the issue each one names |
 | A process of the same user that reads another Claude Code session's environment file or shell command line, and sends through `openmoat proxy` with that session's credential; Codex traffic through `openmoat proxy`, which carries no session (refused unless `sandbox.proxy_serve_without_credential` serves it) | known limit (THREAT_MODEL §5, ADR-044); a credential that opens a session it was not issued to, outlives its 24 hours, or a sandboxed command that reads `~/.moat/proxy.key`, is in scope |
 | HTTPS secret injection, and per-secret method and path rules, in the standalone `openmoat proxy` and the host sandboxes (`openmoat run` has them, ADR-043); a value a host sends back encoded; data inside a request the rules allow | #247; known limit (`docs/THREAT_MODEL.md`) |
 | Data sent to a host the policy allows (`api.github.com`, registries) by an allowed or approved command, including project scripts such as `npm test` | known limit; session taint holds network for review after a secret read |
-| PowerShell / cmd tokenisation | Claude Code `PowerShell` is always `unparseable`, which the default policy defers to the agent's own prompt (ADR-025); other PowerShell lines are lexed as POSIX and fall through to the catch-all default |
-| Hosts that proceed when the hook fails: Codex and Claude Code before 2.1.295 (binary missing or crashing; Codex also on a timeout), GitHub Copilot CLI and Gemini CLI (timeout), the Cline CLI (script cannot start, prints no JSON, or killed after 120 s; `--yolo` runs no hooks) | host limitation; `openmoat status` reports a missing hook |
+| PowerShell / cmd tokenisation | a PowerShell line is always `unparseable`, which the default policy defers to the agent's own prompt (ADR-025); a reader (preview, ADR-116) decides its simple statements as the POSIX commands that do the same, so what a default rule denies is denied, but it leaves here-strings, splatting, `-f` formats and script blocks unread; `cmd` lines are not read |
+| Hosts that proceed when the hook fails: Claude Code before 2.1.295 (binary missing, crashing or timing out), the Cline CLI (script cannot start or prints no JSON; `--yolo` runs no hooks), the Continue CLI (it runs no hook), and, on a timeout, Codex, GitHub Copilot CLI, Gemini CLI, the Cline CLI, the Antigravity CLI, Qwen Code and Crush only when OpenMoat's guard cannot answer at all (stopped, or killed with the hook command), since it denies on its own at 30 s (ADR-120) | host limitation; `openmoat status` reports a missing hook |
 | Hosts that skip or never register the hook: Hermes Agent's gateway, cron and ACP sessions when its `shell-hooks-allowlist.json` does not approve OpenMoat's command, `HERMES_SAFE_MODE=1`, another Hermes profile; and a call Hermes runs unchecked when its own hook dispatcher raises an error | host limitation; `openmoat init` writes the approval and `fail_closed: true`, `kernel-self` denies the agent changing them or setting `HERMES_SAFE_MODE`, and `openmoat status` reports an unapproved hook or one without `fail_closed: true` |
 | Code that runs inside the agent's process after the check: Hermes Agent plugins, another shell hook's `modify` reply and tool middleware rewriting a call's arguments, and what an `execute_code` script does itself; another Cline CLI hook file or plugin rewriting a call's input (`overrideInput`) | host limitation; the lock pins the hooks and plugins Hermes loads; `openmoat run` for OS confinement |
 | A review the agent approves without showing it (Hermes Agent's in-session `/yolo`, `hermes -z`) | host limitation; reviews are denies where OpenMoat sees YOLO mode or `approvals.mode: off` |
@@ -127,8 +127,10 @@ every attempt. Full version: `docs/THREAT_MODEL.md`.
 
 Every release carries SHA-256 checksums (`sha256.sum`) and GitHub build provenance
 attestations. Verify a downloaded artefact with
-`gh attestation verify <file> --repo crocodile-labs/openmoat`
-before installing it by hand.
+`gh attestation verify <file> --repo crocodile-labs/openmoat --signer-workflow crocodile-labs/openmoat/.github/workflows/release.yml --deny-self-hosted-runners`
+before installing it by hand. The one-line installers run the same check when `gh` is
+installed and signed in. What each install path verifies, and whom it trusts:
+`docs/INSTALL.md`, "What each install path verifies".
 
 ## Hardening already in place
 
@@ -141,5 +143,14 @@ copying a folder that holds such files or other denied paths (`protected-content
 agent's own CLI saves an MCP server or starts an MCP sign-in; per-session credentials
 at both egress proxies, so a session's taint and connection share apply to its
 commands' traffic and other local programs are refused (ADR-027, ADR-044); a warning when an
-installed agent has a published security advisory; redaction before audit storage; owner-only permissions on state files (macOS and Linux); a pure core
+installed agent has a published security advisory; redaction before audit storage; owner-only permissions on state files (macOS and Linux); an
+opt-in second factor (`openmoat gate setup`: a code from an authenticator app, single-use
+and rate-limited) on every command that widens or re-pins the policy, with each such
+change recorded in the signed audit log (ADR-117); a pure core
 with no I/O and no `unsafe`; dependency and licence auditing with `cargo deny`.
+
+The second factor stops a process that gets a loosening command run in your terminal
+but cannot read OpenMoat's state directory (an agent's own calls cannot: `kernel-self`).
+It does not stop malware with your account's full access outside every hook and
+sandbox, which can read the factor's secret file as it can the audit key
+(`docs/THREAT_MODEL.md` §5).

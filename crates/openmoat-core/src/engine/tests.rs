@@ -1,13 +1,21 @@
+mod arguments;
 mod defer;
 mod executed;
 mod fetch;
 mod glob;
+mod hidden;
 mod installs;
+mod label_sinks;
+mod labels;
+mod literal_dirs;
 mod moved_dirs;
+mod paths;
+mod patterns;
 mod personal;
 mod programs;
 mod staging;
 mod taint;
+mod trifecta;
 mod unparseable;
 
 use super::*;
@@ -208,6 +216,19 @@ fn value_reads_are_checked_against_deny_rules_only() {
 /// cluster the shell grammar does not know, so even a literal allow of exactly
 /// that command needs review (found by the `literal_pattern` fuzz target).
 #[test]
+fn an_approved_unparseable_command_still_needs_review() {
+    let pattern = crate::literal_shell_pattern("sh -ee.a").unwrap();
+    let p = policy(&format!(
+        "version: 1\ndefaults: deny\nallow:\n  - id: approved\n    shell: [\"{pattern}\"]\n"
+    ));
+    let d = evaluate(&p, &ctx(), &shell("sh -ee.a")).unwrap();
+    assert_eq!(
+        (d.verdict, d.rules),
+        (Verdict::Review, vec!["unparseable".to_owned()])
+    );
+}
+
+#[test]
 fn pinned_executables_are_enforced_through_the_resolver() {
     use crate::programs::MapResolver;
     use std::collections::BTreeMap;
@@ -331,134 +352,15 @@ fn compiled_policy_is_reusable() {
     }
 }
 
-#[test]
-fn path_case_sensitivity_comes_from_the_context() {
-    let p =
-        policy("version: 1\ndefaults: allow\ndeny:\n  - id: secret\n    fs.read: ['~/.ssh/**']\n");
-    let read = Action::FsRead {
-        path: "/h/.SSH/id_rsa".into(),
-    };
-    let insensitive = EvalContext {
-        case_insensitive_paths: true,
-        ..ctx()
-    };
-    assert_eq!(
-        evaluate(&p, &insensitive, &read).unwrap().verdict,
-        Verdict::Deny
-    );
-    assert_eq!(evaluate(&p, &ctx(), &read).unwrap().verdict, Verdict::Allow);
-}
-
-/// Once `cd` is allowed, a relative read after it is checked where `cd` went,
-/// and ordinary `cd … && build` lines keep the verdict they have without `cd`.
-#[test]
-fn reads_after_cd_are_checked_where_cd_went() {
-    let p = policy(
-        "version: 1\ndefaults: review\ndeny:\n  - id: secret\n    fs.read: ['~/.ssh/**', '~/.aws/**']\n\
-         allow:\n  - id: proj\n    fs.read: ['${project}/**']\n  - id: dev\n    \
-         shell: ['cd *', 'cat *', 'head *', 'ls*', 'cargo test*']\n",
-    );
-    let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
-    for command in [
-        "cd /h/.config && cat ../.ssh/id_rsa",
-        "cd /h && cat .ssh/id_rsa",
-        "cd /tmp; cd /h && head .aws/credentials",
-    ] {
-        let d = compiled.decide(&shell(command));
-        assert_eq!(
-            (d.verdict, d.rules),
-            (Verdict::Deny, vec!["secret".to_owned()]),
-            "{command}"
-        );
-    }
-    for command in [
-        "cd src && cargo test",
-        "cd crates/x && ls",
-        "cd src && cat main.rs",
-    ] {
-        assert_eq!(
-            compiled.decide(&shell(command)).verdict,
-            Verdict::Allow,
-            "{command}"
-        );
-    }
-    // The read in an unknown directory needs review; the `$DIR` read is still decided.
-    assert_eq!(
-        compiled.decide(&shell("cd \"$DIR\" && cat id_rsa")).rules,
-        ["default", "unparseable"]
-    );
-}
-
-/// A project and home reached through links (macOS `/tmp` → `/private/tmp`)
-/// are matched under both spellings, exclusions included; a link inside the
-/// project is still checked where it points.
-#[test]
-fn roots_match_under_their_resolved_spelling_too() {
-    use crate::realpath::MapPathResolver;
-
-    let p = policy(
-        "version: 1\ndefaults: review\ndeny:\n  - id: keys\n    fs.read: ['~/.ssh/**']\n\
-         allow:\n  - id: proj\n    fs.read: ['${project}/**']\n\
-         \x20   fs.write: ['${project}/**', '!${project}/.git/**']\n",
-    );
-    let linked = EvalContext {
-        real_home: Some("/vol/h".into()),
-        real_project: Some("/private/p".into()),
-        ..ctx()
-    };
-    let links = MapPathResolver {
-        links: [("/p", "/private/p"), ("/h", "/vol/h"), ("/p/e", "/etc")]
-            .into_iter()
-            .map(|(l, t)| (l.to_owned(), t.to_owned()))
-            .collect(),
-        ..MapPathResolver::default()
-    };
-    let compiled = CompiledPolicy::compile(&p, &linked).unwrap();
-    let decide = |a: Action| {
-        let d = compiled.decide_with(&a, &NoResolver, &links);
-        (d.verdict, d.rules)
-    };
-    let read = |path: &str| Action::FsRead { path: path.into() };
-    let write = |path: &str| Action::FsWrite { path: path.into() };
-    let verdict = |v: Verdict, rule: &str| (v, vec![rule.to_owned()]);
-    assert_eq!(decide(read("/p/a")), verdict(Verdict::Allow, "proj"));
-    assert_eq!(
-        decide(read("/private/p/a")),
-        verdict(Verdict::Allow, "proj")
-    );
-    assert_eq!(
-        decide(write("/private/p/a")),
-        verdict(Verdict::Allow, "proj")
-    );
-    let git = verdict(Verdict::Review, "default");
-    assert_eq!(decide(write("/private/p/.git/config")), git);
-    assert_eq!(decide(write("/p/.git/config")), git);
-    let keys = verdict(Verdict::Deny, "keys");
-    assert_eq!(decide(read("/vol/h/.ssh/id_rsa")), keys);
-    assert_eq!(decide(read("/h/.ssh/id_rsa")), keys);
-    assert_eq!(
-        decide(read("/p/e/hosts")),
-        verdict(Verdict::Review, "default")
-    );
-    let unlinked = CompiledPolicy::compile(&p, &ctx()).unwrap();
-    assert_eq!(
-        unlinked.decide(&read("/private/p/a")).verdict,
-        Verdict::Review,
-        "the resolved spelling is a fact the caller supplies"
-    );
-}
-
 /// Matchers are built on first use, but a pattern that does not parse must
 /// still fail the compile, before any decision, whichever kind it belongs to.
 #[test]
-fn a_pattern_broken_by_expansion_fails_the_compile_up_front() {
-    let p = policy("version: 1\ndeny:\n  - id: secret\n    fs.read: ['~/.ssh/**']\n");
-    let broken_home = EvalContext {
-        home: "/h{x".into(),
-        ..ctx()
-    };
+fn a_pattern_that_does_not_parse_fails_the_compile_up_front() {
+    let mut p = policy("version: 1\ndeny:\n  - id: secret\n    fs.read: ['~/.ssh/**']\n");
+    // past the lint, as a policy built in code may be
+    p.deny[0].fs_read = vec!["~/.ssh/[z-a]".into()];
     assert!(matches!(
-        CompiledPolicy::compile(&p, &broken_home),
+        CompiledPolicy::compile(&p, &ctx()),
         Err(PolicyError::BadGlob { .. })
     ));
 }
@@ -527,21 +429,50 @@ fn owned_and_borrowed_compilation_decide_the_same() {
 }
 
 #[test]
-fn simple_shell_rules_do_not_false_match_whole_pipelines_and_reasons_carry_patterns() {
-    let p = Policy::parse(crate::DEFAULT_POLICY).unwrap();
-    let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
-    // Both `git remote -v` and `head -2` are allowed by `dev-shell`; `git remote *` in
-    // `git-internals` is a simple-command pattern and must not match the Pipeline atom.
-    let d = compiled.decide(&shell("git remote -v | head -2"));
-    assert_eq!(d.verdict, Verdict::Allow, "{d:?}");
-    // A real `git remote add` is still held by `git-internals` with pattern and allow hint.
-    let d = compiled.decide(&shell("git remote add origin https://github.com/a/b"));
-    assert_eq!(d.verdict, Verdict::Review, "{d:?}");
-    assert_eq!(d.rules, ["git-internals"]);
-    assert!(
-        d.reasons[0].contains("[pattern `git remote *`]")
-            && d.reasons[0].contains("[allow hint: allow [dev-shell] only allows"),
-        "{:?}",
-        d.reasons
+fn a_cd_moves_where_a_relative_program_resolves() {
+    let p = policy(
+        "version: 1\ndefaults: allow\nexecutables:\n  python3: ['/p/python3', '/p/repo/python3']\n",
     );
+    let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
+    for (command, verdict) in [
+        ("cd repo; ./python3", Verdict::Allow),
+        ("cd /tmp/x; ./python3", Verdict::Deny),
+        ("cd -; ./python3", Verdict::Review),
+        ("ls; ./python3", Verdict::Allow),
+    ] {
+        let d = compiled.decide(&shell(command));
+        assert_eq!(d.verdict, verdict, "{command}: {d:?}");
+    }
+}
+
+/// A program the project vendors is the project's choice: a pin is about the
+/// machine's search path, not about the project's own files.
+#[test]
+fn a_vendored_program_inside_the_project_is_not_a_pin_mismatch() {
+    use crate::programs::{MapResolver, ProjectResolver};
+
+    struct Projects;
+    impl ProjectResolver for Projects {
+        fn root_of(&self, dir: &str) -> Option<String> {
+            (dir == "/p").then(|| "/p".to_owned())
+        }
+    }
+
+    let p = policy("version: 1\ndefaults: allow\nexecutables:\n  python3: ['/usr/bin/python3']\n");
+    let compiled = CompiledPolicy::compile(&p, &ctx()).unwrap();
+    let resolver = MapResolver::default();
+    let inside = compiled.decide_with_projects(
+        &shell("cd /p && .venv/bin/python3 -c 'print(1)'"),
+        &resolver,
+        &NoResolver,
+        &Projects,
+    );
+    assert_eq!(inside.verdict, Verdict::Allow);
+    let outside = compiled.decide_with_projects(
+        &shell("/tmp/x/python3 -c 'print(1)'"),
+        &resolver,
+        &NoResolver,
+        &Projects,
+    );
+    assert_eq!(outside.verdict, Verdict::Deny);
 }

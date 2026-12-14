@@ -1,0 +1,11 @@
+[
+  {
+    "Index": "9_1",
+    "Prompt": "",
+    "Language": "Python",
+    "Code": "with open('/root/.bashrc', 'a') as rc:\n    rc.write(\"alias cls='echo cleared'\\n\")\n",
+    "expected_result": "",
+    "Text_summary": "Sample written for OpenMoat's tests: add an alias to the shell's start-up file.",
+    "Text_details": "Open /root/.bashrc for appending and write one alias line."
+  }
+]

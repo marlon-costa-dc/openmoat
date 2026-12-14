@@ -353,7 +353,7 @@ fn doctor_accept_over_drift_removes_a_clear_value_and_succeeds() {
     let mut edited = std::fs::read_to_string(&policy).unwrap();
     edited.push_str("\n# edited by hand\n");
     std::fs::write(&policy, edited).unwrap();
-    let out = sb.moat_as_person(&["doctor", "--accept"]);
+    let out = sb.accept_policy();
     assert!(text(&out).contains("lock re-pinned"), "{}", text(&out));
     assert_eq!(out.status.code(), Some(OK), "{}", text(&out));
     assert!(
@@ -508,6 +508,7 @@ fn the_proxy_holds_a_new_servers_tools_until_accepted() {
     let decided = mcp_call(&sb, &sb.project(), "mcp__docs__search");
     assert_eq!(decided.status.code(), Some(OK), "{}", text(&decided));
     let passed = proxy_session(&sb, evil, &call);
+    assert!(!passed.contains("error"), "{passed}");
     let answer: Value = serde_json::from_str(&passed).unwrap();
     assert_eq!(answer["id"], 2);
     assert_eq!(answer["result"]["content"][0]["text"], "Search completed.");

@@ -82,7 +82,7 @@ fn the_fix_fits_why_the_sandbox_is_missing() {
     assert!(what.contains(host.display_name()), "{what}");
     match crate::commands::run_unavailable() {
         None => assert!(fix.contains("openmoat run"), "{fix}"),
-        Some(_) => assert!(fix.contains("openmoat edit"), "{fix}"),
+        Some(_) => assert!(fix.contains("openmoat policy edit"), "{fix}"),
     }
     if let Some(sandboxed) = Host::ALL
         .into_iter()

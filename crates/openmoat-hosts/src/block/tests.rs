@@ -129,6 +129,34 @@ fn a_review_a_host_cannot_ask_about_says_how_to_approve_it() {
     assert_eq!(lines[4], "  more   openmoat why --last");
 }
 
+#[test]
+fn session_taint_names_the_persons_session_approval_choice() {
+    for unasked in [None, Some("this host cannot prompt".to_owned())] {
+        let verdict = if unasked.is_some() {
+            Verdict::Deny
+        } else {
+            Verdict::Review
+        };
+        let decision = noticed(
+            verdict,
+            openmoat_core::rule_id::SESSION_TAINT,
+            "the session read untrusted content before this protected write",
+            Notice {
+                title: "writing protected files after untrusted content".into(),
+                unasked,
+                ..Notice::default()
+            },
+        );
+        let text = reason_line(&decision);
+        assert!(text.contains("openmoat allow --last"), "{text}");
+        assert!(
+            text.contains("answer `s` for every protected write of this session"),
+            "{text}"
+        );
+        assert_eq!(text.matches("\n  next ").count(), 1, "{text}");
+    }
+}
+
 /// Without a notice (a rule with no title, a check with no words), and for an
 /// allow or a defer, the line is exactly what earlier releases sent.
 #[test]

@@ -88,6 +88,9 @@ pub struct RequestRules {
     entries: Vec<Compiled>,
 }
 
+/// An entry's deny or allow rules: each rule's text and the rule.
+pub(crate) type Rules = [(String, Route)];
+
 #[derive(Debug, Clone)]
 struct Compiled {
     id: String,
@@ -157,6 +160,16 @@ impl RequestRules {
     #[must_use]
     pub fn names(&self, host: &str) -> bool {
         self.of(Some(host)).next().is_some()
+    }
+
+    /// Each entry for `host`: its deny rules (paths in lowercase) and its
+    /// allow rules, for the never-widen proof (ADR-143).
+    pub(crate) fn rules_of<'s>(
+        &'s self,
+        host: &'s str,
+    ) -> impl Iterator<Item = (&'s Rules, &'s Rules)> + 's {
+        self.of(Some(host))
+            .map(|e| (e.deny.as_slice(), e.allow.as_slice()))
     }
 
     /// The entries for `host`, every entry for `None` (a host not known).

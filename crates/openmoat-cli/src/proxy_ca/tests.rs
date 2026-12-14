@@ -223,3 +223,68 @@ fn status_names_an_uncovered_request_host_and_a_missing_pack() {
         [(true, "request rules: the proxy CA covers r.test".to_owned())]
     );
 }
+
+/// A session's trust files cover the `tls: terminate` secrets' hosts only
+/// with `sandbox.proxy_tls_sessions` (ADR-141 §4); `requests:` hosts the
+/// proxy holds either way.
+#[test]
+fn session_hosts_add_the_terminated_secrets_only_with_the_setting() {
+    let secret = "secrets:\n  - id: s\n    host: s.test\n    header: X-K\n    \
+                  source: { env: T }\n    tls: terminate\n";
+    let requests = "requests:\n  - id: r\n    host: r.test\n    deny: ['POST /x']\n";
+    let off = Policy::parse(&format!("version: 1\n{secret}{requests}")).unwrap();
+    assert_eq!(session_hosts(&off), ["r.test"]);
+    let on = Policy::parse(&format!(
+        "version: 1\nsandbox: {{ proxy_tls_sessions: true }}\n{secret}{requests}"
+    ))
+    .unwrap();
+    assert_eq!(session_hosts(&on), ["r.test", "s.test"]);
+    let only_secret = Policy::parse(&format!(
+        "version: 1\nsandbox: {{ proxy_tls_sessions: true }}\n{secret}"
+    ))
+    .unwrap();
+    assert_eq!(session_hosts(&only_secret), ["s.test"]);
+    assert_eq!(session_hosts(&policy(&[])), Vec::<String>::new());
+}
+
+/// `doctor` and `status` say whether the setting is on and which hosts the
+/// proxy decrypts for, and warn without a CA that covers them.
+#[test]
+fn tls_session_lines_name_the_setting_and_the_hosts() {
+    let secret = "secrets:\n  - id: s\n    host: s.test\n    header: X-K\n    \
+                  source: { env: T }\n    tls: terminate\n";
+    let off = Policy::parse(&format!("version: 1\n{secret}")).unwrap();
+    let on = Policy::parse(&format!(
+        "version: 1\nsandbox: {{ proxy_tls_sessions: true }}\n{secret}"
+    ))
+    .unwrap();
+    let (_dir, home) = home_with_ca(&["s.test"], true);
+    let lines = tls_session_lines(&home, &off);
+    assert!(
+        matches!(lines.as_slice(), [(true, t)] if t.contains("off") && t.contains("s.test")),
+        "{lines:?}"
+    );
+    let lines = tls_session_lines(&home, &on);
+    assert!(
+        matches!(lines.as_slice(), [(true, t)] if t.contains("decrypts HTTPS to s.test")),
+        "{lines:?}"
+    );
+    let (_dir, home) = home_with_ca(&["s.test"], false);
+    let lines = tls_session_lines(&home, &on);
+    assert!(
+        matches!(lines.as_slice(), [(false, t)] if t.contains("proxy ca init")),
+        "{lines:?}"
+    );
+    let (_dir, home) = home_with_ca(&["other.test"], true);
+    let lines = tls_session_lines(&home, &on);
+    assert!(
+        lines
+            .iter()
+            .any(|(ok, t)| !ok && t.contains("does not cover s.test")),
+        "{lines:?}"
+    );
+    assert_eq!(
+        tls_session_lines(&home, &Policy::parse("version: 1\n").unwrap()),
+        Vec::new()
+    );
+}

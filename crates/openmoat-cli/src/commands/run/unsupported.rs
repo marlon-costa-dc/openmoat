@@ -53,13 +53,48 @@ pub fn unavailable() -> Option<String> {
 /// `moat run` refuses here; a record needs a value.
 pub const NETWORK: NetworkMode = NetworkMode::PortOnly;
 
+/// `moat run` refuses here before `--listen` matters.
+pub fn listen_refused_here(_port: u16) -> Option<String> {
+    None
+}
+
+/// `moat run` refuses here, so there is no wrapper.
+pub const TOOL_SHELL_GAP: Option<&str> = Some("`openmoat run` has no sandbox on this system");
+
+/// None: `moat run` refuses here before any lookup could matter.
+pub const LOOKUPS_GAP: Option<&str> = None;
+
+/// No sandbox here to start servers in.
+pub const MCP_SANDBOX_BY_DEFAULT: bool = false;
+
+/// No Isolated tier here.
+pub const ISOLATED_IS_VM: bool = false;
+
 /// None: `moat run` refuses here.
 pub fn restrictions(
     _: bool,
     _: bool,
     _: Option<&crate::sandbox::landlock::abi::Kernel>,
+    _: crate::agent_account::RunAs,
 ) -> Vec<Restriction> {
     Vec::new()
+}
+
+/// The person's own user: the agent account is Windows' (ADR-129).
+pub fn agent_account(_state: &Path) -> crate::agent_account::RunAs {
+    crate::agent_account::RunAs::Person
+}
+
+/// None: the proxy takes any free loopback port; only the Windows agent
+/// account's network filters fix a range (ADR-129).
+pub fn proxy_ports(_state: &Path) -> Option<[u16; 2]> {
+    None
+}
+
+/// None: the developer tools' shims that load the active developer
+/// directory are macOS's (ADR-147).
+pub fn developer_dir() -> Option<std::path::PathBuf> {
+    None
 }
 
 /// None: Landlock is Linux's (ADR-082).
@@ -84,6 +119,11 @@ pub fn isolation() -> super::isolation::Offered {
 
 /// None: `moat run` refuses here, so it has no Linux-only gap to name.
 pub fn bubblewrap() -> Option<bool> {
+    None
+}
+
+/// None: no agent sandbox here uses user namespaces.
+pub fn bubblewrap_userns() -> Option<std::result::Result<(), String>> {
     None
 }
 
@@ -138,6 +178,14 @@ impl Confined {
     }
 
     pub fn project_top_open(&self) -> bool {
+        match *self {}
+    }
+
+    pub fn agent_account(&self) -> crate::agent_account::RunAs {
+        match *self {}
+    }
+
+    pub fn vm_boundary(&self) -> Option<openmoat_core::boundary::VmBoundary> {
         match *self {}
     }
 

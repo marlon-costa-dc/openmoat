@@ -60,8 +60,11 @@ pub enum Asked {
 }
 
 impl Asked {
+    /// `--vm` asks for the Isolated tier where that tier is the VM boundary
+    /// (macOS, ADR-146); elsewhere it is refused before this is asked.
     pub fn of(args: &RunArgs) -> Self {
-        match (args.tier.isolate, args.tier.no_isolate) {
+        let isolate = args.tier.isolate || (args.tier.vm && super::vm::BUILT_HERE);
+        match (isolate, args.tier.no_isolate) {
             (true, _) => Self::Isolate,
             (false, true) => Self::NoIsolate,
             (false, false) => Self::Default,

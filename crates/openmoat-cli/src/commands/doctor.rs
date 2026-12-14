@@ -1,31 +1,35 @@
 //! `moat doctor`: verify the installation and, from a terminal, accept changes.
 
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use openmoat_audit::{ChainReport, Store};
 use openmoat_core::Policy;
 
 use crate::cli::{DoctorArgs, Format};
 use crate::exit::Code;
 use crate::home::Home;
-use crate::integrity::{self, HookPinGap, HookPins, Lock};
+use crate::integrity::{self, Lock};
 use crate::protection;
 use crate::render::Deferred;
 use crate::report::{Mark, Row};
-use crate::sandbox::landlock::abi::{self, Kernel};
 use human::Place;
 use rows::Report;
 
+mod accept;
 mod bundle;
+mod foreign_hooks;
+mod hook_failures;
 mod hooks;
 mod human;
 mod json;
+mod kernel;
 mod mcp;
 mod rows;
 mod sandboxes;
+mod signing;
 mod state_files;
+mod unattended;
 mod warnings;
 
 /// What a check is about, so accepting changes clears exactly the problems a
@@ -43,6 +47,8 @@ enum Area {
     Audit,
     Service,
     Mcp,
+    /// The foreign-hook ledger (ADR-109).
+    Hooks,
 }
 
 /// The `moat doctor` line for the proxy user service (`moat proxy install`,
@@ -82,6 +88,7 @@ pub fn run(args: &DoctorArgs) -> Result<Code> {
                 .fix("openmoat policy upgrade"),
         );
     }
+    unattended::lines(&mut report, &home, policy.as_ref());
     let lock = load_lock(&mut report, &home);
     let drift = lock
         .as_ref()
@@ -91,8 +98,9 @@ pub fn run(args: &DoctorArgs) -> Result<Code> {
     state_files::rows(&mut report, &home);
     let hook_files = hooks::hooks(&mut report, &home, &binary)?;
     if let Some(lock) = &lock {
-        hook_pins(&mut report, lock, &home, &hook_files);
+        hooks::pins(&mut report, lock, &home, &hook_files);
         mcp::lines(&mut report, &home, lock, &binary);
+        foreign_hooks::lines(&mut report, &home, lock, &binary);
     }
     if let Some(policy) = &policy {
         sandboxes::sandboxes(
@@ -154,11 +162,20 @@ pub fn run(args: &DoctorArgs) -> Result<Code> {
             crate::managed::Row::Warn(text) => report.warn(&text),
         }
     }
+    // The opt-in choices of `init` (ADR-106): a decoy touched, sandboxed start.
+    for row in crate::opt_in::rows(&home, crate::time::now_ms()) {
+        if row.attention {
+            report.warn(&row.doctor_line());
+        } else {
+            report.note(&row.doctor_line());
+        }
+    }
     // Run by the agent's own git when a session starts, before any hook.
     for warning in crate::project_settings::git_config::warnings_here() {
         report.warn(&format!("{:<16} git config {warning}", "Repository"));
     }
-    protections(&mut report, &home, &binary)?;
+    let strict = policy.as_ref().is_some_and(Policy::sandbox_strict);
+    protections(&mut report, &home, &binary, strict)?;
     mcp::servers(&mut report, &home, &binary);
     let boundary = protection::run_boundary(&home, &binary);
     if let Some(boundary) = &boundary {
@@ -172,13 +189,11 @@ pub fn run(args: &DoctorArgs) -> Result<Code> {
         Some((false, text)) => report.line(Area::Sandbox, true, text),
         None => {}
     }
-    if let Some(kernel) = super::run::landlock() {
-        landlock(&mut report, &kernel, args.verbose);
-    }
+    kernel::rows(&mut report, args.verbose);
     if let Some(policy) = &policy {
         let hosts = crate::mcp::set_up_hosts(&home, &binary);
         let names = super::run::withheld_names(policy, &hosts);
-        let line = super::run::withheld_line(&names, boundary.is_some());
+        let line = super::run::withheld_line(&names, policy, strict);
         report.note_at(&line, Place::OpenMoat);
     }
     match home
@@ -218,13 +233,19 @@ pub fn run(args: &DoctorArgs) -> Result<Code> {
         );
         report.note_at(&text, Place::OpenMoat);
     }
+    signing::lines(&mut report, &home);
     if !as_json && args.bundle.is_none() {
         let agents = std::mem::take(&mut report.agents);
         human::sections(&mut report, &agents, args.verbose);
     }
     if args.accept {
         let intact = drift.is_empty() && lock.is_some();
-        accept(&mut report, &home, &binary, policy.is_some(), intact)?;
+        let state = accept::State {
+            policy_lints: policy.is_some(),
+            intact,
+            accept_widening: args.accept_widening,
+        };
+        accept::run(&mut report, &home, &binary, &state)?;
     }
     if let Some(path) = &args.bundle {
         return bundle::write(&home, &binary, &report.rows, path, args.bundle_events);
@@ -235,27 +256,13 @@ pub fn run(args: &DoctorArgs) -> Result<Code> {
     finish(report, args.verbose)
 }
 
-/// The kernel's Landlock ABI and what `openmoat run` applies from it (ADR-082):
-/// a warning below the floor, where `openmoat run` refuses; each step of the
-/// ladder with `verbose`.
-fn landlock(report: &mut Report, kernel: &Kernel, verbose: bool) {
-    let text = format!("landlock         {}", abi::summary(kernel));
-    if kernel.meets_floor() {
-        report.line(Area::Sandbox, true, text);
-    } else {
-        report.warn(&text);
-    }
-    if verbose {
-        for line in abi::lines(kernel) {
-            report.human(Place::Details, Row::new(Mark::Info, "Landlock", line));
-        }
-    }
-}
-
 /// Each agent's protection level, its limit and its known gaps; the text
 /// output shows the level in its `Agents` section, the rest with `--verbose`.
-fn protections(report: &mut Report, home: &Home, binary: &Path) -> Result<()> {
+/// Under `sandbox.strict: true` (`strict`), an agent whose hook fails open is
+/// a problem: the guard denies its calls outside `openmoat run` (ADR-149).
+fn protections(report: &mut Report, home: &Home, binary: &Path, strict: bool) -> Result<()> {
     let agents = protection::report(home, binary)?;
+    hook_failures::rows(report, &agents, strict);
     for agent in &agents {
         if let Some(line) = crate::install::trust_note::protection_line(agent) {
             report.note(&line);
@@ -414,73 +421,6 @@ fn environment(report: &mut Report, home: &Home) {
             format!("environment      {e:#}; run `openmoat init`"),
         ),
     }
-}
-
-/// Installed hook files the lock does not pin, and pinned ones this shell
-/// does not use.
-fn hook_pins(report: &mut Report, lock: &Lock, home: &Home, hook_files: &[PathBuf]) {
-    let gap = HookPinGap::new(lock, home, hook_files);
-    for path in gap.unpinned {
-        report.line(
-            Area::Hook,
-            false,
-            format!(
-                "hook file        {} is not pinned by the lock; run `openmoat init` to pin it",
-                path.display()
-            ),
-        );
-    }
-    for path in gap.elsewhere {
-        let (path, moved) = (path.display(), HookPinGap::moved_by());
-        report.note_at(
-            &format!(
-                "hook file        {path} is pinned but not this shell's ({moved}); re-pinning keeps it"
-            ),
-            Place::OpenMoat,
-        );
-    }
-}
-
-/// `--accept`: re-pin from a terminal when the policy lints and the lock is
-/// not intact, clearing the problems a re-pin fixes.
-fn accept(
-    report: &mut Report,
-    home: &Home,
-    binary: &Path,
-    policy_lints: bool,
-    intact: bool,
-) -> Result<()> {
-    crate::terminal::refuse_agent("openmoat doctor --accept")?;
-    if !crate::terminal::interactive() {
-        bail!(
-            "`openmoat doctor --accept` must be run by a person in a terminal, not from a hook or script"
-        );
-    }
-    if !policy_lints {
-        bail!(
-            "refusing to pin a policy that does not lint; fix it, then run `openmoat doctor --accept` again"
-        );
-    }
-    writeln!(report.out)?;
-    if intact {
-        // MCP definitions are not files of the lock: accepted on their own, after
-        // a person has seen each change.
-        if home.lock_path().is_file() {
-            mcp::accept(report, home, binary)?;
-        }
-        writeln!(report.out, "nothing else to accept: lock is intact")?;
-        return Ok(());
-    }
-    let lock = integrity::repin(home, binary, HookPins::Keep)?;
-    writeln!(
-        report.out,
-        "✔ lock re-pinned for {} files",
-        lock.entries.len()
-    )?;
-    report
-        .problems
-        .retain(|(area, _)| !matches!(area, Area::Lock | Area::Binary));
-    mcp::accept(report, home, binary)
 }
 
 /// The closing line, the output and the exit code.

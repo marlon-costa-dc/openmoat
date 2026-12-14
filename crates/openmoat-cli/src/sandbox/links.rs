@@ -9,6 +9,8 @@
 
 use std::path::Path;
 
+use super::patterns;
+
 /// `pattern` (an absolute glob, `!` for an exclusion) with its literal
 /// directory prefix written as the filesystem resolves it, when that differs:
 /// `/tmp/x/**` → `/private/tmp/x/**` on macOS, `~/.claude/settings.json` →
@@ -24,35 +26,45 @@ pub fn real_spelling(pattern: &str) -> Option<String> {
     if !body.starts_with('/') {
         return None;
     }
-    let literal_end = body.find(['*', '?', '[', '{', '\\']).unwrap_or(body.len());
-    let literal = &body[..literal_end];
-    let dir_end = literal.rfind('/')?;
-    let mut dir = Path::new(&literal[..dir_end.max(1)]);
+    // A spliced directory's one-character classes (`[*]`) are text here: the
+    // prefix is resolved as the path it names and written back as IR text.
+    let literal = patterns::literal_start(body);
+    let literal = &literal[..literal.find('\\').unwrap_or(literal.len())];
+    let mut dir_end = literal.rfind('/')?.max(1);
     loop {
-        if let Ok(real) = std::fs::canonicalize(dir) {
-            let (dir, real) = (dir.to_str()?, real.to_str()?.to_owned());
-            if real == dir {
+        let dir = &body[..dir_end];
+        let path = patterns::literal(dir)?;
+        if let Ok(real) = std::fs::canonicalize(Path::new(path.as_ref())) {
+            let real = real.to_str()?.to_owned();
+            if real == path {
                 return None;
             }
             // `/` resolves to itself; any other root ends without a slash.
-            let rest = &body[dir.len()..];
+            let rest = &body[dir_end..];
             let real = if rest.starts_with('/') {
                 real.trim_end_matches('/').to_owned()
             } else {
                 real
             };
-            return Some(format!("{bang}{real}{rest}"));
+            return Some(format!("{bang}{}{rest}", patterns::escaped(&real)));
         }
-        dir = dir.parent()?;
+        if dir_end == 1 {
+            return None;
+        }
+        dir_end = dir[..dir_end].rfind('/')?.max(1);
     }
 }
 
-/// `path`, an absolute path without globs, as [`real_spelling`] resolves it,
-/// or as written when nothing changes. Only the Linux backends compare paths
-/// this way; Seatbelt takes both spellings.
-#[cfg(any(target_os = "linux", all(test, unix)))]
+/// `path`, an absolute path (not a glob: a `*` in it is a character of a
+/// name), as [`real_spelling`] resolves it, or as written when nothing
+/// changes. Only the bubblewrap mount lists compare paths this way (Linux's
+/// backends, and macOS's guest covers, ADR-146); Seatbelt takes both
+/// spellings.
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
 pub fn real_path(path: &str) -> String {
-    real_spelling(path).unwrap_or_else(|| path.to_owned())
+    real_spelling(&patterns::escaped(path))
+        .and_then(|real| patterns::literal(&real).map(std::borrow::Cow::into_owned))
+        .unwrap_or_else(|| path.to_owned())
 }
 
 #[cfg(all(test, unix))]
@@ -86,5 +98,27 @@ mod tests {
         assert_eq!(real_spelling(&at("real-agent/settings.json")), None);
         assert_eq!(real_spelling("**/.agent/settings.json"), None);
         assert_eq!(real_spelling("/"), None);
+    }
+
+    /// A linked directory whose name holds a glob character is resolved as
+    /// the path it names, and written back as IR text.
+    #[test]
+    fn a_spliced_name_is_resolved_as_a_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = root.to_str().unwrap();
+        for c in ['*', '?', '[', ']', '{', '}', ','] {
+            let real = format!("{root}/real{c}x");
+            let link = format!("{root}/home{c}x");
+            std::fs::create_dir(&real).unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let text = |p: &str| patterns::escaped(p).into_owned();
+            assert_eq!(
+                real_spelling(&format!("{}/a/**", text(&link))),
+                Some(format!("{}/a/**", text(&real))),
+                "{c}"
+            );
+            assert_eq!(real_path(&format!("{link}/a")), format!("{real}/a"), "{c}");
+        }
     }
 }

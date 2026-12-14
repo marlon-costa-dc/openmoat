@@ -33,4 +33,5 @@ pub(super) const WEEKLY: Weekly = Weekly {
         ..WeeklyRun::BASE
     }]),
     env: &[("OPENCLAW_STATE_DIR", "{HOME}/.openclaw")],
+    confined_run_checked: crate::contract::ConfinedRunChecked::NONE,
 };

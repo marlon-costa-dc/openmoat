@@ -26,7 +26,7 @@ Installers, Homebrew and the full guide: the
 | `openmoat replay` · `openmoat report` | per-session timeline · verdict totals, hosts, top rules, reviews per active hour |
 | `openmoat audit export \| verify \| report \| evidence \| anchor` | export the log as JSON Lines with chain hashes, verify an export, report over several machines, evidence per framework control for a window, record the log's head in a git repository or file you keep (anchor: terminal only) |
 | `openmoat allow [--last \| <command> --host … --session …] [--always]` | grant one command to a session, or add a permanent allow rule (terminal only) |
-| `openmoat allow --site <host> \| --dir <path> \| --remove <id>` · `openmoat edit` | allow a site or a directory, or take such a rule out · edit the policy with a diff before applying (terminal only) |
+| `openmoat allow --site <host> \| --dir <path> \| --remove <id>` · `openmoat policy edit` | allow a site or a directory, or take such a rule out · edit the policy with a diff before applying (terminal only) |
 | `openmoat secret add gh` · `openmoat secret add <id> --host … (--env NAME \| --file PATH) [--tls-terminate --allow 'METHOD /path']…` · `openmoat secret list` | keep a token from the agent: add a brokered secret, show the diff, re-pin and sync (terminal only); with `--tls-terminate`, `openmoat run`'s proxy injects it inside HTTPS, and only into the requests the `--allow` rules name |
 | `openmoat allowed [--format json]` | list permanent allow rules, session grants and trusted repositories, each with how to take it back |
 | `openmoat trust [<repo>] [--revoke]` | let a repository's `.moat/policy.yaml` allow, until the file changes (terminal only) |

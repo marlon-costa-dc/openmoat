@@ -82,6 +82,49 @@ fn a_tunnel_to_an_address_that_is_not_tls_is_closed_unforwarded() {
     assert_eq!(h.rows()[0].rules, ["proxy-sni"]);
 }
 
+/// The weekly job's fake model API (`plain_tunnel_ok`) takes plain HTTP in a
+/// tunnel, for agents whose client tunnels every request (ADR-136).
+#[test]
+fn a_plain_tunnel_reaches_only_an_address_listed_for_it() {
+    let h = start_plain_tunnel();
+    let mut s = h.connect();
+    let get = "GET /v1/models HTTP/1.0\r\n\r\n";
+    write!(s, "CONNECT 127.0.0.1:{} HTTP/1.1\r\n\r\n{get}", h.port()).unwrap();
+    let reply = read_all(&mut s);
+    assert!(reply.ends_with("ok"), "{reply}");
+    assert_eq!(h.received.recv_timeout(WAIT).unwrap(), get.as_bytes());
+    let rows = h.rows();
+    assert_eq!((rows.len(), rows[0].verdict), (1, Verdict::Allow));
+}
+
+/// The listing is by address and port: the same server named by a host name
+/// that resolves to it, or the same address on another port, still needs a
+/// `ClientHello` (attack checks for the relaxed SNI rule).
+#[test]
+fn a_plain_tunnel_by_name_or_to_another_port_is_still_refused() {
+    let h = start_plain_tunnel();
+    // By name: `allowed.test` resolves to the listed server.
+    let mut s = h.connect();
+    write!(
+        s,
+        "CONNECT allowed.test:{} HTTP/1.1\r\n\r\nGET / HTTP/1.0\r\n\r\n",
+        h.port()
+    )
+    .unwrap();
+    let reply = read_all(&mut s);
+    assert_eq!(reply, "HTTP/1.1 200 Connection Established\r\n\r\n");
+    assert!(h.nothing_forwarded());
+    assert_eq!(h.rows()[0].rules, ["proxy-sni"]);
+    // Another port on the listed address: refused before any tunnel opens.
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = other.local_addr().unwrap().port();
+    let reply = h.exchange(&format!(
+        "CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\nGET / HTTP/1.0\r\n\r\n"
+    ));
+    assert!(!reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(h.rows().iter().skip(1).all(|r| r.verdict != Verdict::Allow));
+}
+
 #[test]
 fn a_connection_that_cannot_be_recorded_is_refused() {
     let failing: &'static FailingRecorder = Box::leak(Box::default());

@@ -29,6 +29,15 @@ impl Proxy<'_> {
         let (Some(sessions), Some(session)) = (self.sessions, turn.session) else {
             return None;
         };
+        // A connection the session opened before it ended is closed at the
+        // next check (ADR-150); new ones were refused at the credential.
+        if sessions.ended(session) {
+            return Some(Decision::single(
+                Verdict::Deny,
+                PROXY_SESSION,
+                "the session has ended, so the proxy serves its credential no more",
+            ));
+        }
         let taint = match max_age {
             Some(age) => sessions.taint_within(session, age),
             None => sessions.taint(session),

@@ -441,7 +441,7 @@ fn denied_literals(ir: &Enforcement) -> Vec<(String, Kind, bool)> {
     let mut found: Vec<(String, Kind, bool)> = Vec::new();
     for (access, kind) in [(&ir.fs.read, Kind::FsRead), (&ir.fs.write, Kind::FsWrite)] {
         for pattern in denials(access).filter(|p| p.starts_with('/')) {
-            let Some(path) = literal_tree(pattern).map(links::real_path) else {
+            let Some(path) = literal_tree(pattern).map(|p| links::real_path(&p)) else {
                 continue;
             };
             let path = path.as_str();

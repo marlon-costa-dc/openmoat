@@ -68,7 +68,7 @@ pub const ALLOWED_IN_SHARED_TESTS: &[(&str, usize)] = &[
     ("mcp.rs", 6),
     ("mcp_init_wrap.rs", 2),
     ("mcp_startup.rs", 2),
-    ("moatbench.rs", 1),
+    ("moatbench.rs", 0),
     ("project_settings_writes.rs", 17),
     ("protection.rs", 14),
     ("relay_token.rs", 1),
@@ -80,7 +80,7 @@ pub const ALLOWED_IN_SHARED_TESTS: &[(&str, usize)] = &[
     ("run_guard.rs", 1),
     ("sandbox.rs", 4),
     ("sandbox_exec.rs", 7),
-    ("sandbox_sync.rs", 10),
+    ("sandbox_sync.rs", 7),
     ("session_code.rs", 1),
     ("uninstall.rs", 9),
 ];

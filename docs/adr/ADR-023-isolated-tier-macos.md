@@ -1,6 +1,6 @@
 # ADR-023: Isolated tier on macOS: an Apple Virtualization guest, built on Apple's `containerization`
 
-Status: accepted · Date: 2026-10-09 · Decided by the maintainer · Refines ADR-018 for macOS; implementation of #175
+Status: accepted, choice superseded by [ADR-146](ADR-146-macos-vm-boundary.md) (option (a), Virtualization.framework from the `openmoat` binary, replaces option (c)) · Date: 2026-10-09 · Decided by the maintainer · Refines ADR-018 for macOS; implementation of #175
 
 ## Context
 

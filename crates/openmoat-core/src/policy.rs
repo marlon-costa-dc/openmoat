@@ -68,12 +68,13 @@ impl Defaults {
 use serde::{Deserialize, Serialize};
 
 use crate::kind::Kind;
-use crate::pattern::{GlobPattern, ShellPattern};
+use crate::pattern::{Checked, GlobPattern, ShellPattern};
 use crate::secret::{self, Secret};
 use crate::staging::{self, StagingSettings};
 use crate::taint::{self, TaintSettings};
 use crate::verdict::Verdict;
 
+mod approval;
 mod env_name;
 mod error;
 mod hook_only;
@@ -82,7 +83,8 @@ mod require;
 mod schema;
 mod text;
 
-pub use env_name::env_name_problem;
+pub use approval::Approval;
+pub use env_name::{RunEnv, env_name_problem};
 pub use error::PolicyError;
 pub use require::{Require, RequiredBy, RequiredLevel, Requirement, RunBoundary};
 pub(crate) use schema::check as check_version;
@@ -142,6 +144,11 @@ pub struct RuleGroup {
     /// with `net` or `fetch`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hook_only: bool,
+    /// Argument conditions (ADR-113): the group matches a call only when one
+    /// of its patterns does and every condition holds. `deny` and `review`
+    /// groups only, so a condition can only narrow what the group holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub when: Vec<crate::predicate::Predicate>,
 }
 
 impl RuleGroup {
@@ -173,12 +180,17 @@ impl RuleGroup {
     /// # Errors
     /// [`PolicyError::Rule`] for the first pattern that does not parse.
     pub fn check_patterns(&self) -> Result<(), PolicyError> {
+        self.check_patterns_in(&mut Checked::default())
+    }
+
+    /// [`Self::check_patterns`], not building again what `checked` holds.
+    fn check_patterns_in(&self, checked: &mut Checked) -> Result<(), PolicyError> {
         for kind in Kind::ALL {
             for p in self.patterns(kind) {
                 let compiled = if kind == Kind::Shell {
-                    ShellPattern::compile(p).map(drop)
+                    ShellPattern::check(p, checked)
                 } else {
-                    GlobPattern::compile(p, false).map(drop)
+                    GlobPattern::check(p, checked)
                 };
                 compiled.map_err(|e| rule_err(&self.id, &e))?;
             }
@@ -202,52 +214,6 @@ impl Default for Scope {
     fn default() -> Self {
         Self {
             project_roots: default_roots(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ApprovalChannel {
-    Terminal,
-    Telegram,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RememberScope {
-    Once,
-    Session,
-    Permanent,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Approval {
-    #[serde(default = "default_channel")]
-    pub channel: ApprovalChannel,
-    #[serde(default = "default_remember")]
-    pub remember: RememberScope,
-    #[serde(default = "default_timeout")]
-    pub timeout_s: u32,
-}
-
-fn default_channel() -> ApprovalChannel {
-    ApprovalChannel::Terminal
-}
-fn default_remember() -> RememberScope {
-    RememberScope::Session
-}
-fn default_timeout() -> u32 {
-    300
-}
-
-impl Default for Approval {
-    fn default() -> Self {
-        Self {
-            channel: default_channel(),
-            remember: default_remember(),
-            timeout_s: default_timeout(),
         }
     }
 }
@@ -338,6 +304,13 @@ pub struct Policy {
     /// does not parse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unattended: Option<Unattended>,
+    /// What a new or changed hook command, plugin hook or git program no
+    /// person accepted does to the calls of the agent that loads it
+    /// (`hooks.foreign`, ADR-109). Absent, the default: only one whose
+    /// command the policy denies changes them. Only the person's own policy
+    /// holds it: a repository policy or a pack with the key does not parse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<HookSettings>,
     /// The `require:` sections of the repository policy and the packs merged
     /// in ([`Policy::add_requirement`]), read with [`Self::require`] by
     /// [`Policy::required_for`], which takes the strictest: they raise a
@@ -358,6 +331,10 @@ pub struct Policy {
 }
 
 /// The `sandbox:` section (ADR-018, ADR-019).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is an independent `true`/`false` key of the policy file the person writes"
+)]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxSettings {
@@ -382,14 +359,28 @@ pub struct SandboxSettings {
     /// and other local processes cannot use the proxy. `moat run` ignores it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub proxy_serve_without_credential: bool,
+    /// Let `moat proxy` decrypt HTTPS to the hosts of `tls: terminate`
+    /// secrets for Claude Code sessions it gave the proxy CA, and put the
+    /// value in there (ADR-141 §4). Off, only `moat run` does. Read from the
+    /// person's own policy alone: a repository policy or a pack has no
+    /// `sandbox:`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proxy_tls_sessions: bool,
     /// Days a package version must have been published before the package
     /// managers `moat run` starts install it (ADR-030); `0` turns this off,
     /// absent is 7 days ([`Policy::package_min_release_age_days`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_min_release_age_days: Option<u16>,
+    /// Whether `openmoat run` passes on the whole environment it is started
+    /// from or only its allowlist (ADR-105); absent, [`RunEnv::DEFAULT`].
+    /// `require.run: full-boundary` scrubs whatever this says. Read from the
+    /// person's own policy alone: a repository policy or a pack has no
+    /// `sandbox:`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<RunEnv>,
     /// Names of inherited environment variables `openmoat run` passes on
-    /// under `require.run: full-boundary`, beyond its own list and the
-    /// agent's (ADR-077). Names only, never a pattern. Read from the person's
+    /// when it scrubs the environment, beyond its own list and the agent's
+    /// (ADR-077, ADR-105). Names only, never a pattern. Read from the person's
     /// own policy alone: a repository policy or a pack has no `sandbox:`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_allow: Vec<String>,
@@ -410,6 +401,18 @@ pub struct SandboxSettings {
     /// policy or a pack has no `sandbox:`.
     #[serde(default, skip_serializing_if = "ProjectHookOff::is_refuse")]
     pub project_hook_off: ProjectHookOff,
+    /// `openmoat run` starts only when every kernel feature of its protection
+    /// score is in force (ADR-108): planned before the start, confirmed after
+    /// it, so a missing Landlock step, a port-only network or the Lightweight
+    /// tier refuses the run (fail closed). Read from the person's own policy
+    /// alone: a repository policy or a pack has no `sandbox:`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict: bool,
+    /// The guest image and size of `openmoat run`'s VM boundary (ADR-128,
+    /// ADR-146; on macOS a preview, elsewhere not built). Read from the
+    /// person's own policy alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm: Option<crate::vm::VmSettings>,
 }
 
 /// `sandbox.project_hook_off` (ADR-098).
@@ -474,6 +477,12 @@ pub struct McpSettings {
     /// review.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flow_trusted: Vec<String>,
+    /// Pass a wrapped server's sampling requests (`sampling/createMessage`,
+    /// as a request or in a 2026-07-28 result's `inputRequests`) to the host,
+    /// which would have the model write text for the server. Off by default:
+    /// `openmoat mcp proxy` refuses them (ADR-114).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_sampling: bool,
 }
 
 /// `mcp.browser_open`: the kind a read-only page open of an MCP tool is decided as.
@@ -500,6 +509,32 @@ pub enum Unattended {
     Review,
 }
 
+/// The `hooks:` section (ADR-109).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookSettings {
+    /// What a hook the foreign-hook ledger finds new or changed does to the
+    /// agent's calls; absent, [`ForeignHooks::Warn`].
+    #[serde(default)]
+    pub foreign: ForeignHooks,
+}
+
+/// `hooks.foreign`: what a new or changed hook command, plugin hook or git
+/// program no person accepted does to the calls of the agent that loads it
+/// (ADR-109).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ForeignHooks {
+    /// `openmoat status`, `doctor` and `watch` name it; the calls change only
+    /// while its command is one the policy denies, which denies them. The
+    /// default.
+    #[default]
+    Warn,
+    /// Every one holds the calls for review (a deny where its command is
+    /// denied) until a person accepts it.
+    Hold,
+}
+
 /// The release age `moat run` requires of new package versions when the policy
 /// does not say (ADR-030).
 pub const DEFAULT_PACKAGE_MIN_RELEASE_AGE_DAYS: u16 = 7;
@@ -513,6 +548,24 @@ impl Policy {
             .as_ref()
             .and_then(|s| s.package_min_release_age_days)
             .unwrap_or(DEFAULT_PACKAGE_MIN_RELEASE_AGE_DAYS)
+    }
+
+    /// What the person's own policy says `openmoat run` passes on of its
+    /// environment (`sandbox.env`, ADR-105); `None` when it says nothing,
+    /// which means [`RunEnv::DEFAULT`]. `require.run: full-boundary` scrubs
+    /// whatever this says.
+    #[must_use]
+    pub fn run_env(&self) -> Option<RunEnv> {
+        self.sandbox.as_ref().and_then(|s| s.env)
+    }
+
+    /// Whether `openmoat proxy` terminates TLS for `tls: terminate` secrets
+    /// for the Claude Code sessions it gave the proxy CA
+    /// (`sandbox.proxy_tls_sessions`, ADR-141 §4); off unless the person's
+    /// own policy says so.
+    #[must_use]
+    pub fn proxy_tls_sessions(&self) -> bool {
+        self.sandbox.as_ref().is_some_and(|s| s.proxy_tls_sessions)
     }
 
     /// What `openmoat run` without a network namespace grants at the project's
@@ -537,11 +590,27 @@ impl Policy {
             .unwrap_or_default()
     }
 
+    /// Whether `openmoat run` refuses to start without its whole protection
+    /// score (`sandbox.strict`, ADR-108); `false` unless the person's own
+    /// policy says so.
+    #[must_use]
+    pub fn sandbox_strict(&self) -> bool {
+        self.sandbox.as_ref().is_some_and(|s| s.strict)
+    }
+
     /// What a `defer` becomes in an agent mode that asks no person
     /// (`unattended:`, ADR-102): `defer` unless the policy says `review`.
     #[must_use]
     pub fn unattended(&self) -> Unattended {
         self.unattended.unwrap_or_default()
+    }
+
+    /// What a new or changed foreign hook does to the agent's calls
+    /// (`hooks.foreign`, ADR-109): [`ForeignHooks::Warn`] unless the person's
+    /// own policy says `hold`.
+    #[must_use]
+    pub fn foreign_hooks(&self) -> ForeignHooks {
+        self.hooks.map(|h| h.foreign).unwrap_or_default()
     }
 
     /// Whether `moat mcp proxy` pins a new server's tools without a person
@@ -564,6 +633,13 @@ impl Policy {
     pub fn mcp_flow_trusted(&self) -> &[String] {
         self.mcp.as_ref().map_or(&[], |m| m.flow_trusted.as_slice())
     }
+
+    /// Whether `openmoat mcp proxy` passes a server's sampling requests on
+    /// (`mcp.allow_sampling`, ADR-114).
+    #[must_use]
+    pub fn allow_mcp_sampling(&self) -> bool {
+        self.mcp.as_ref().is_some_and(|m| m.allow_sampling)
+    }
 }
 
 fn default_verdict() -> Defaults {
@@ -573,9 +649,15 @@ fn default_verdict() -> Defaults {
 impl Policy {
     /// Parse and lint a policy document. Pure: takes the YAML text.
     pub fn parse(yaml: &str) -> Result<Self, PolicyError> {
-        schema::check(yaml)?;
+        // One deserialize, then the errors in the order they always came:
+        // the schema version first, then the old names, then the parse error.
+        let parsed: Result<Self, _> = crate::yaml::from_str(yaml);
+        match &parsed {
+            Ok(policy) => schema::check_parsed(policy.version)?,
+            Err(_) => schema::check(yaml)?,
+        }
         let old_names = old_names::find(yaml)?;
-        let mut policy: Self = crate::yaml::from_str(yaml).map_err(PolicyError::Parse)?;
+        let mut policy = parsed.map_err(PolicyError::Parse)?;
         policy.old_names = old_names;
         policy.lint()?;
         Ok(policy)
@@ -585,7 +667,9 @@ impl Policy {
     /// and every pattern's syntax ([`RuleGroup::check_patterns`]).
     pub fn lint(&self) -> Result<(), PolicyError> {
         self.lint_structure()?;
-        self.groups().try_for_each(RuleGroup::check_patterns)
+        let mut checked = Checked::default();
+        self.groups()
+            .try_for_each(|group| group.check_patterns_in(&mut checked))
     }
 
     /// [`Self::lint`] without parsing each pattern again, for a policy that
@@ -618,6 +702,17 @@ impl Policy {
             }
             text::check(group)?;
         }
+        let narrowing = self
+            .deny
+            .iter()
+            .chain(&self.repo_review)
+            .chain(&self.review);
+        for group in narrowing {
+            crate::predicate::check(group, true)?;
+        }
+        for group in self.allow.iter().chain(&self.defer) {
+            crate::predicate::check(group, false)?;
+        }
         hook_only::check(self)?;
         for (name, paths) in &self.executables {
             if paths.is_empty() {
@@ -645,6 +740,7 @@ impl Policy {
             }
         }
         taint::check(self.taint.as_ref())?;
+        crate::vm::check(self.sandbox.as_ref().and_then(|s| s.vm.as_ref()))?;
         staging::check(self.staging.as_ref())?;
         crate::diffscan::check(self.check_diff.as_ref())?;
         require::check(self.require.as_ref())?;

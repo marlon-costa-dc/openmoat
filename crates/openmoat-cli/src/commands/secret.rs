@@ -97,7 +97,7 @@ pub fn add(args: &SecretAddArgs) -> Result<Code> {
         .any(|s| s.id == secret.id)
     {
         bail!(
-            "the policy already brokers a secret `{}`; `openmoat edit` changes it",
+            "the policy already brokers a secret `{}`; `openmoat policy edit` changes it",
             secret.id
         );
     }
@@ -141,6 +141,11 @@ pub fn add(args: &SecretAddArgs) -> Result<Code> {
              certificate authority (`openmoat proxy ca init`).",
             secret.host
         )?;
+        writeln!(
+            out,
+            "`openmoat proxy` does it for the agent sessions it gives that certificate \
+             authority only with `sandbox.proxy_tls_sessions: true` in your policy."
+        )?;
     }
     if !secret.allow.is_empty() {
         writeln!(
@@ -161,7 +166,7 @@ pub fn add(args: &SecretAddArgs) -> Result<Code> {
         out.finish()?;
         return Ok(Code::Ok);
     }
-    super::edit::apply(&home, &before, &after, &mut out)?;
+    super::edit::apply(&home, "openmoat secret add", &before, &after, &mut out)?;
     out.finish()?;
     super::sandbox::sync()?;
     if secret.terminates() {
@@ -210,10 +215,11 @@ fn secret(args: &SecretAddArgs) -> Result<Secret> {
         port: None,
         tls: args.tls_terminate.then_some(SecretTls::Terminate),
         allow: args.allow.clone(),
+        helper: None,
     })
 }
 
-/// Lint `text` as `moat edit` does, in the state directory agents cannot write.
+/// Lint `text` as `openmoat policy edit` does, in the state directory agents cannot write.
 fn lint_draft(home: &Home, text: &str) -> Result<openmoat_core::Policy> {
     let draft = home.root().join("policy.secret.yaml");
     write_private(&draft, text.as_bytes())?;
@@ -230,7 +236,9 @@ fn with_source_deny(policy: &str, secret: &Secret) -> Result<Option<(String, Str
     let (kind, value) = match &secret.source {
         SecretSource::Env(name) => ("env.read", name),
         SecretSource::File(path) => ("fs.read", path),
-        SecretSource::Keychain { .. } | SecretSource::Command(_) => return Ok(None),
+        SecretSource::Keychain { .. } | SecretSource::Command(_) | SecretSource::Mint(_) => {
+            return Ok(None);
+        }
     };
     let id = format!("secret-{}", secret.id);
     let lines: Vec<&str> = policy.lines().collect();
@@ -293,7 +301,7 @@ fn with_entry(policy: &str, secret: &Secret) -> Result<String> {
             .map_or("  ", |l| &l[..l.len() - l.trim_start().len()]),
         "[]" => "  ",
         _ => bail!(
-            "the policy's `secrets:` is not a block list; add the secret with `openmoat edit`"
+            "the policy's `secrets:` is not a block list; add the secret with `openmoat policy edit`"
         ),
     };
     let mut out = String::new();

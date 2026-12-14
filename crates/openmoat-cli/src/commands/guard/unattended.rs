@@ -1,10 +1,11 @@
 //! `unattended: review` (ADR-102): in a mode in which the agent runs a call
-//! the hook defers with no person asked (Claude Code's `bypassPermissions`
-//! and `auto`, pi without a screen, Hermes Agent's YOLO mode, Antigravity
-//! CLI's `always-proceed`; in `acceptEdits` a file edit and the file commands
-//! it approves), a `defer` is held for review. Whether that review reaches a
+//! the hook defers with no person asked (Claude Code's `bypassPermissions`,
+//! pi without a screen, Hermes Agent's YOLO mode, Antigravity CLI's
+//! `always-proceed`; in `acceptEdits` a file edit and the file commands it
+//! approves), a `defer` is held for review. Claude Code's `auto` is not such
+//! a mode: its own checker sees every call there. Whether that review reaches a
 //! person is the host's as always: a prompt where its hook can still ask
-//! (Claude Code's `auto` and `acceptEdits`), a deny that says how to approve
+//! (Claude Code's `acceptEdits`), a deny that says how to approve
 //! it, or the approvals channel, where no one is asked (`bypassPermissions`,
 //! pi without a screen, an agent that approves reviews unseen). Absent or
 //! `defer`, nothing here changes a decision.
@@ -68,35 +69,56 @@ mod tests {
     }
 
     fn in_mode(host: Host, mode: &str) -> HookRequest {
+        in_mode_running(host, mode, "npm install left-pad")
+    }
+
+    fn in_mode_running(host: Host, mode: &str, command: &str) -> HookRequest {
         let payload = serde_json::json!({
             "session_id": "s",
             "cwd": "/p",
             "hook_event_name": "PreToolUse",
             "permission_mode": mode,
             "tool_name": "Bash",
-            "tool_input": { "command": "npm install left-pad" },
+            "tool_input": { "command": command },
         });
         host.parse_request(&payload.to_string()).unwrap()
     }
 
-    /// In a mode whose hook still asks (Claude Code's `auto`), the review is
-    /// put to the person; where it cannot (`bypassPermissions`), it is a deny.
+    /// In a mode whose hook still asks (Claude Code's `acceptEdits` for a
+    /// file command), the review is put to the person; where it cannot
+    /// (`bypassPermissions`), it is a deny.
     #[test]
     fn the_review_reaches_a_person_where_the_mode_still_asks() {
         let host = Host::ALL
             .into_iter()
             .find(|h| {
                 let reviews = &h.spec().reviews;
-                reviews.unattended_modes.contains(&"auto")
-                    && !reviews.prompt_free_modes.contains(&"auto")
+                reviews.edit_modes.contains(&"acceptEdits")
+                    && reviews.edit_mode_commands.contains(&"mkdir")
             })
             .unwrap();
-        let mut req = in_mode(host, "auto");
+        let mut req = in_mode_running(host, "acceptEdits", "mkdir build");
         let mut decision = defer();
         apply(host, Unattended::Review, &mut req, &mut decision);
         assert_eq!(decision.verdict, Verdict::Review);
         assert_eq!(req.event, HookEvent::PreToolUse);
         assert_eq!(host.answer(&req.event, &decision).verdict, Verdict::Review);
+    }
+
+    /// Claude Code's `auto` runs its own checker on every call and still
+    /// asks the person a hook's question: a deferred call there is left to
+    /// it, as in `default`, so an uncovered call such as `sleep 10` is no prompt.
+    #[test]
+    fn a_mode_with_its_own_checker_is_not_unattended() {
+        let host = Host::ALL
+            .into_iter()
+            .find(|h| h.spec().reviews.edit_modes.contains(&"acceptEdits"))
+            .unwrap();
+        let mut req = in_mode_running(host, "auto", "sleep 10");
+        assert!(!req.unattended);
+        let mut decision = defer();
+        apply(host, Unattended::Review, &mut req, &mut decision);
+        assert_eq!(decision.verdict, Verdict::Defer);
     }
 
     fn defer() -> Decision {

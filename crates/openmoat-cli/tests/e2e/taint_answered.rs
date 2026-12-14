@@ -129,7 +129,7 @@ fn a_secret_the_session_read_is_not_answered_by_a_later_grant() {
          review:\n  - id: secrets-paths\n    fs.read: ['~/.ssh/**']\n",
     )
     .unwrap();
-    let accept = sb.moat_as_person(&["doctor", "--accept"]);
+    let accept = sb.accept_policy();
     assert!(text(&accept).contains("re-pinned"), "{}", text(&accept));
     let sync = sb.moat_as_person(&["sandbox", "sync"]);
     assert_eq!(sync.status.code(), Some(OK), "{}", text(&sync));
@@ -161,7 +161,7 @@ fn a_secret_the_session_read_is_not_answered_by_a_later_grant() {
     let (verdict, reason) = send();
     assert_eq!(verdict, "ask", "{reason}");
     assert!(
-        reason.contains("[session-taint]") && reason.contains(".ssh/id_rsa"),
+        reason.contains("[session-taint, lethal-trifecta]") && reason.contains(".ssh/id_rsa"),
         "{reason}"
     );
 }

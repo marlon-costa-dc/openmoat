@@ -36,11 +36,13 @@ mod backdoor;
 mod ci;
 mod files;
 mod hosts;
+mod installed;
 mod keys;
 mod lockfile;
 mod manifest;
 
 pub use hosts::new_hosts;
+pub use installed::{installed, requirement_includes};
 
 /// How much a content finding holds up a merge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

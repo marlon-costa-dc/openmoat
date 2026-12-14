@@ -1,6 +1,6 @@
 [package]
 name = "openmoat"
-description = "Policy checks for AI coding agents: decides allow, defer, review or deny for each tool call the hook of Claude Code, Codex, Cursor, Gemini CLI, GitHub Copilot CLI and seven more agents reports, configures Claude Code's, Codex's and Cursor's own OS sandboxes from the same policy, and keeps a local audit log."
+description = "Policy checks for AI coding agents: decides allow, defer, review or deny for each tool call the hook of Claude Code, Codex, Cursor, Gemini CLI, GitHub Copilot CLI and nine more agents reports, configures Claude Code's, Codex's and Cursor's own OS sandboxes from the same policy, and keeps a local audit log."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -27,6 +27,11 @@ path = "src/bin/moat.rs"
 # payload into `OPENMOAT_CAPTURE_DIR` (commands/guard/capture.rs), for the
 # adapters' captured fixtures. Never on by default, so no release reads it.
 capture-payloads = []
+# The weekly latest-agents job's build only: `openmoat run`'s proxy reaches the
+# one loopback fake model API `OPENMOAT_CONFINED_FAKE_MODEL` names
+# (commands/proxy/fake_model.rs, ADR-136), so a real agent can make a model
+# call under the run's boundary. Never on by default, so no release reads it.
+confined-fake-model = []
 
 [dependencies]
 openmoat-core.workspace = true
@@ -48,6 +53,11 @@ similar.workspace = true
 # the proxy already uses, so no new crate enters the build.
 rustls.workspace = true
 rustls-native-certs.workspace = true
+# HMAC-SHA-1 for the possession gate's one-time codes (RFC 6238, ADR-117); RS256 for
+# GitHub App and Google service-account JWTs and HMAC-SHA256 for AWS SigV4 in minted
+# secrets (ADR-118, `secrets/mint/`). The `ring` the TLS stack and the audit
+# checkpoints already build, so no new crate enters the build.
+ring = { workspace = true, features = ["alloc"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
@@ -57,15 +67,40 @@ rustix.workspace = true
 # Already built on every Unix through rustix and getrandom.
 libc.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# The VM boundary's monitor (ADR-146, `commands/run/vm/macos/vz.rs`): the
+# Virtualization framework's boot loader, devices, virtiofs shares and vsock
+# listeners, and the run loop the machine's callbacks arrive on.
+objc2.workspace = true
+block2.workspace = true
+objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSDate", "NSError", "NSFileHandle", "NSObject", "NSRunLoop", "NSString", "NSURL"] }
+objc2-virtualization = { workspace = true, features = ["std", "block2", "VZBootLoader", "VZLinuxBootLoader", "VZDirectorySharingDeviceConfiguration", "VZDirectoryShare", "VZSingleDirectoryShare", "VZSharedDirectory", "VZVirtioFileSystemDeviceConfiguration", "VZStorageDeviceAttachment", "VZDiskImageStorageDeviceAttachment", "VZStorageDeviceConfiguration", "VZVirtioBlockDeviceConfiguration", "VZSocketDeviceConfiguration", "VZVirtioSocketDeviceConfiguration", "VZSocketDevice", "VZVirtioSocketDevice", "VZVirtioSocketListener", "VZVirtioSocketConnection", "VZSerialPortConfiguration", "VZVirtioConsoleDeviceSerialPortConfiguration", "VZSerialPortAttachment", "VZFileHandleSerialPortAttachment", "VZEntropyDeviceConfiguration", "VZVirtioEntropyDeviceConfiguration", "VZNetworkDeviceConfiguration", "VZVirtualMachine", "VZVirtualMachineConfiguration"] }
+
 [target.'cfg(windows)'.dependencies]
 # The state directory's access list through Win32 calls, not `icacls` or
 # PowerShell, whose start-up cost seconds per `init` (ADR-083,
-# `state_acl/windows/win32.rs`).
+# `state_acl/windows/win32.rs`); and `openmoat run`'s write-restricted token
+# and job object, which std cannot start a process under (ADR-115,
+# `commands/run/windows/win32.rs`); and the agent account of ADR-129
+# (`commands/run/windows/account/`): the account and its groups
+# (NetManagement), its logon rights (the LSA, Authentication_Identity), its
+# password encrypted with DPAPI (Cryptography), its place off the sign-in
+# screen (Registry), its profile's removal (`DeleteProfileW`, UI_Shell) and
+# its network filters (WindowsFilteringPlatform; `FwpmEngineOpen0` takes
+# the RPC authentication service, Rpc).
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
     "Win32_Security",
+    "Win32_Security_Authentication_Identity",
     "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_System_JobObjects",
+    "Win32_System_Registry",
+    "Win32_System_Rpc",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

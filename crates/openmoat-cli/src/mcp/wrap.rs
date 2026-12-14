@@ -1,5 +1,6 @@
 //! `moat mcp wrap` and `unwrap`: point a stdio server's definition at
-//! `moat mcp proxy`, and back.
+//! `moat mcp proxy`, and back; a remote server's at `openmoat mcp remote`
+//! (`remote.rs`, ADR-137).
 //!
 //! Wrapping replaces the program and its arguments and nothing else:
 //! `{"command": "npx", "args": ["-y", "pkg"]}` becomes
@@ -19,6 +20,7 @@
 //! records every wrapped definition for `moat uninstall`.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -26,14 +28,17 @@ use anyhow::{Context as _, Result, bail};
 use openmoat_hosts::{Host, McpCommandForm, McpSyntax};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use toml_edit::{Array, DocumentMut, value};
 
 use super::servers::{self, Server, Source};
 use crate::home::{Home, write_private};
 use crate::install::Recorded;
 
+mod edit;
 mod form;
 mod preview;
+pub mod remote;
+
+use edit::{edit_json, edit_toml, edit_value};
 
 pub use form::{cannot_wrap_advice, not_wrappable};
 pub use preview::preview;
@@ -89,7 +94,8 @@ pub fn wrapped_as(
     form: McpCommandForm,
 ) -> Option<Value> {
     let (command, args) = form::parts(entry, form)?;
-    if original(&command, &args).is_some() {
+    // Wrapped already, or OpenMoat's gateway for a remote server.
+    if original(&command, &args).is_some() || remote::gateway_url(entry, form).is_some() {
         return None;
     }
     let mut proxy: Vec<String> = ["mcp", "proxy", "--server", name]
@@ -117,6 +123,15 @@ pub fn proxy_args(entry: &Value, form: McpCommandForm) -> Option<Vec<String>> {
     let (command, args) = form::parts(entry, form)?;
     original(&command, &args)?;
     Some(args)
+}
+
+/// The command line `entry`, a definition in `form`, starts its server with:
+/// the original one of a wrapped definition. `None` when it starts no local
+/// program.
+pub fn server_command(entry: &Value, form: McpCommandForm) -> Option<Vec<String>> {
+    let (command, args) = form::parts(entry, form)?;
+    let (program, rest) = original(&command, &args).unwrap_or((command, args));
+    Some(std::iter::once(program).chain(rest).collect())
 }
 
 /// Wrapped `entry` given the arguments `args` for the proxy.
@@ -286,10 +301,10 @@ fn rendered(path: &Path, syntax: McpSyntax, dones: &[&Done]) -> Result<Rendered>
                 "{} is YAML, which `openmoat mcp {}` does not rewrite; set these by hand, \
                  then run `openmoat mcp accept`:\n{}",
                 path.display(),
-                if dones
-                    .iter()
-                    .any(|d| original_of(&d.entry, d.server.form).is_some())
-                {
+                if dones.iter().any(|d| {
+                    original_of(&d.entry, d.server.form).is_some()
+                        || remote::gateway_url(&d.entry, d.server.form).is_some()
+                }) {
                     "wrap"
                 } else {
                     "unwrap"
@@ -318,51 +333,58 @@ fn by_hand(dones: &[&Done]) -> String {
     dones
         .iter()
         .map(|done| {
-            let key = form::program_key(done.server.form);
-            let line = format!(
-                "  {}: {key}: {}, args: {}",
-                done.server.name,
-                done.entry[key],
-                done.entry.get("args").unwrap_or(&Value::Null)
-            );
+            let form = done.server.form;
+            let gateway = remote::gateway_url(&done.entry, form).is_some()
+                || remote::gateway_url(&done.server.entry, form).is_some();
+            let line = if gateway {
+                changed_keys(done)
+            } else {
+                let key = form::program_key(form);
+                format!(
+                    "  {}: {key}: {}, args: {}",
+                    done.server.name,
+                    done.entry.get(key).unwrap_or(&Value::Null),
+                    done.entry.get("args").unwrap_or(&Value::Null)
+                )
+            };
             crate::render::clean(&line).into_owned()
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-fn edit_json(text: &str, dones: &[&Done]) -> Result<String> {
-    edit_value(serde_json::from_str(text).context("parsing JSON")?, dones)
-}
-
-fn edit_value(mut root: Value, dones: &[&Done]) -> Result<String> {
-    for done in dones {
-        let slot = root
-            .pointer_mut(&done.server.pointer)
-            .with_context(|| format!("no server at {}", done.server.pointer))?;
-        *slot = done.entry.clone();
+/// What a remote entry put behind the gateway, or back, sets and removes:
+/// it loses its URL and headers, or its command, and gains the others.
+fn changed_keys(done: &Done) -> String {
+    let (old, new) = (&done.server.entry, &done.entry);
+    let set: Vec<String> = new
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, v)| old.get(k.as_str()) != Some(*v))
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect();
+    let removed: Vec<&str> = old
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| new.get(k.as_str()).is_none())
+        .map(|(k, _)| k.as_str())
+        .collect();
+    let mut line = format!("  {}: set {}", done.server.name, set.join(", "));
+    if !removed.is_empty() {
+        line.push_str("; remove ");
+        line.push_str(&removed.join(", "));
     }
-    Ok(serde_json::to_string_pretty(&root)? + "\n")
-}
-
-fn edit_toml(text: &str, dones: &[&Done]) -> Result<String> {
-    let mut doc: DocumentMut = text.parse().context("parsing TOML")?;
-    for done in dones {
-        let table = doc
-            .get_mut("mcp_servers")
-            .and_then(|t| t.get_mut(&done.server.name))
-            .with_context(|| format!("no [mcp_servers.{}]", done.server.name))?;
-        let command = done.entry["command"].as_str().unwrap_or_default();
-        let args: Array = done.entry["args"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        table["command"] = value(command);
-        table["args"] = value(args);
+    // Set by hand, the URL is pinned by the person's own command.
+    if let Some(url) = remote::gateway_url(new, done.server.form) {
+        let _ = write!(
+            line,
+            "; then pin its URL with `openmoat mcp login {} --url {url}`",
+            done.server.name
+        );
     }
-    Ok(doc.to_string())
+    line
 }
 
 /// Record `done` as wrapped (`true`) or no longer wrapped in `hosts.json`.

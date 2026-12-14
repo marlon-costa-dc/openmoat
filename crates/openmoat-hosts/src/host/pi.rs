@@ -72,6 +72,14 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         on_pre_tool_use: None,
         on_no_prompt: Some("pi runs without a screen to prompt on (print or JSON mode)"),
         defer_is_review_on_no_prompt: false,
+        modes: crate::Modes {
+            payload: Some("`hasUI: false` (print and JSON mode)"),
+            not_shown: "",
+            sources: &[
+                "https://github.com/earendil-works/pi/blob/main/packages/coding-agent/CHANGELOG.md",
+            ],
+            refusal: None,
+        },
         ..Reviews::BASE
     },
     on_hook_failure: "blocks the call when OpenMoat's extension throws (pi's `tool_call` \
@@ -127,7 +135,22 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         user_reader: &McpServersJson,
         project_files: &[(".pi/mcp.json", &McpServersJson)],
         tool_names: &mcp::Underscored,
+        call_ids: None,
         auto_start: None,
+        // A `url` is Streamable HTTP; `type`, when given, is `stdio`, `http`
+        // or `streamable-http`.
+        remote: Some(crate::contract::McpRemoteForm {
+            url_keys: &[("url", crate::contract::McpTransport::StreamableHttp)],
+            kind_key: "type",
+            kinds: &[
+                ("http", crate::contract::McpTransport::StreamableHttp),
+                ("streamable-http", crate::contract::McpTransport::StreamableHttp),
+            ],
+            kind_required: false,
+            remote_keys: &["headers", "oauth"],
+            stdio_kind: None,
+            source: "https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/mcp.md",
+        }),
     }),
     // A trusted project's `.pi/settings.json` can turn the user's extensions
     // off and add packages, and its `.pi/extensions/` load with the agent's
@@ -209,6 +232,20 @@ pub(crate) static SPEC: HostSpec = HostSpec {
     weekly: weekly::WEEKLY,
     hook_off: hook_off::HOOK_OFF,
     plugin: crate::contract::Plugin::Package(&plugin::SPEC),
+    // pi loads every `*.ts` and `*.js` in `extensions/`, and `index.ts` or
+    // a `package.json`'s `pi.extensions` in each folder there, one level
+    // deep (`docs/extensions.md`, "Extension locations"). OpenMoat's own
+    // `extensions/openmoat.js` is the lock's pinned hook file, left out
+    // (ADR-138).
+    ledger: crate::Ledger {
+        code_dirs: &[crate::CodeDir::new(
+            &["extensions"],
+            "extension (code it loads at start)",
+            "https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md",
+        )
+        .with_files()],
+        ..crate::Ledger::BASE
+    },
     ..HostSpec::BASE
 };
 

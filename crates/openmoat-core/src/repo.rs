@@ -51,7 +51,21 @@ impl RepoPolicy {
     /// Parse and lint a repository policy. Pure: takes the YAML text.
     pub fn parse(yaml: &str) -> Result<Self, PolicyError> {
         crate::policy::check_version(yaml)?;
-        let repo: Self = crate::yaml::from_str(yaml).map_err(PolicyError::Parse)?;
+        let repo: Self = crate::yaml::from_str(yaml).map_err(|e| {
+            // Named, so the reason is not only "unknown field `sandbox`": it
+            // would make the person's own Claude Code sessions trust the
+            // proxy CA (ADR-141 §4).
+            if Policy::parse(yaml).is_ok_and(|p| p.proxy_tls_sessions()) {
+                PolicyError::Rule {
+                    rule: "sandbox.proxy_tls_sessions".to_owned(),
+                    problem: "a repository policy or a pack cannot set it: whether `openmoat \
+                              proxy` decrypts HTTPS belongs in your own policy"
+                        .to_owned(),
+                }
+            } else {
+                PolicyError::Parse(e)
+            }
+        })?;
         // Every key it has is a policy key, so the policy lint checks the
         // version, the ids and every pattern the same way.
         Policy::parse(yaml)?;
@@ -323,6 +337,11 @@ mod tests {
             // Nor start an agent over a project file that turns its hook off
             // (ADR-098).
             "version: 1\nsandbox:\n  project_hook_off: start\n",
+            // A repository can neither turn strict mode on nor off (ADR-108):
+            // it is the person's choice for their own machine.
+            "version: 1\nsandbox:\n  strict: false\n",
+            // Nor have the person's sessions trust the proxy CA (ADR-141 §4).
+            "version: 1\nsandbox:\n  proxy_tls_sessions: true\n",
             "version: 1\nrepo_review: []\n",
             "version: 2\n",
             "version: 1\ndeny:\n  - id: a\n",
@@ -335,5 +354,16 @@ mod tests {
         ] {
             assert!(RepoPolicy::parse(bad).is_err(), "{bad} must be rejected");
         }
+    }
+
+    #[test]
+    fn a_repository_that_sets_proxy_tls_sessions_is_told_why() {
+        let err = RepoPolicy::parse("version: 1\nsandbox: { proxy_tls_sessions: true }\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("sandbox.proxy_tls_sessions") && err.contains("your own policy"),
+            "{err}"
+        );
     }
 }

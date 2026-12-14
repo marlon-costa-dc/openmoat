@@ -73,7 +73,7 @@ A CLI that prints a short-lived token (an example: `vault token create -ttl=15m
 lifetime you set and runs it again before it ends, and refuses a request rather than send
 an expired token. The policy entry, and the deny rule that keeps the agent from changing
 the program, are in [POLICY.md §2.2](POLICY.md#22-short-lived-values-from-a-program-source-command-preview).
-`openmoat secret add` does not write this form; add it with `openmoat edit`.
+`openmoat secret add` does not write this form; add it with `openmoat policy edit`.
 
 ## Limits
 

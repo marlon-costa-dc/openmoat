@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::digest::ReadOnce;
-use super::{Drift, Lock, key, keys};
+use super::{Drift, Lock, key, keys, keys_of};
 use crate::home::Home;
 
 /// The pin of a state file that was missing when a person re-pinned: one
@@ -65,8 +65,13 @@ impl Kept {
 /// its pin from the bytes that matched instead of from disk.
 pub fn verify_state(home: &Home, lock: &Lock) -> (Vec<Drift>, Home) {
     let mut files = super::state_files(home);
-    files.push(home.packs_path());
-    let (drift, kept) = lock.verify_keeping(&files, &[home.packs_dir()]);
+    files.extend([home.packs_path(), home.team_path()]);
+    let dirs = [
+        home.packs_dir(),
+        home.team_dir(),
+        crate::team::rules_dir(home),
+    ];
+    let (drift, kept) = lock.verify_keeping(&files, &dirs);
     (drift, home.keeping(kept))
 }
 
@@ -78,11 +83,18 @@ impl Lock {
     /// once, so a caller that parses these bytes uses exactly what was checked,
     /// even when the file changes after the check.
     pub fn verify_keeping(&self, files: &[PathBuf], dirs: &[PathBuf]) -> (Vec<Drift>, Kept) {
-        let wanted: BTreeMap<String, &PathBuf> = files.iter().map(|p| (key(p), p)).collect();
         // A directory's key is its canonical form, as the key of a file in it has.
+        let probes: Vec<PathBuf> = dirs.iter().map(|d| d.join("x")).collect();
+        let mut keys = keys_of(files.iter().chain(&probes).map(PathBuf::as_path)).into_iter();
+        let wanted: BTreeMap<String, &PathBuf> = files
+            .iter()
+            .zip(keys.by_ref())
+            .map(|(p, k)| (k, p))
+            .collect();
         let dirs: Vec<(PathBuf, &PathBuf)> = dirs
             .iter()
-            .filter_map(|d| Some((PathBuf::from(key(&d.join("x"))).parent()?.to_owned(), d)))
+            .zip(keys)
+            .filter_map(|(d, k)| Some((PathBuf::from(k).parent()?.to_owned(), d)))
             .collect();
         let requested = |stored: &str| -> Option<PathBuf> {
             if let Some(path) = wanted.get(stored) {
@@ -103,7 +115,7 @@ impl Lock {
                 drift.push(Drift::Modified(PathBuf::from(stored)));
                 continue;
             }
-            match self.check_one(Path::new(stored), expected) {
+            match self.check_one(stored, expected) {
                 Ok(read) => {
                     if let (Some(path), Some(read)) = (requested(stored), read) {
                         kept.intact.insert(path, read.contents);
@@ -142,45 +154,46 @@ impl Lock {
         })
     }
 
-    /// The pinned file at `path`, read once and matching `expected` (`None`
-    /// for a file pinned as [`ABSENT`] that is still missing), or how it
-    /// differs with what was read, if it could be.
+    /// The file pinned under `stored`, read once and matching `expected`
+    /// (`None` for a file pinned as [`ABSENT`] that is still missing), or how
+    /// it differs with what was read, if it could be.
+    ///
+    /// `stored` is the file's key in [`Lock::entries`], which the caller
+    /// checked still names it ([`key`]); the file's owner and form are looked
+    /// up under that key, not under one worked out again. Its metadata is
+    /// read once, and its digests are computed only until one matches.
     pub(super) fn check_one(
         &self,
-        path: &Path,
+        stored: &str,
         expected: &str,
     ) -> Result<Option<ReadOnce>, (Drift, Option<ReadOnce>)> {
-        if fs::symlink_metadata(path).is_err() {
+        let path = Path::new(stored);
+        let Ok(meta) = fs::symlink_metadata(path) else {
             if expected == ABSENT {
                 return Ok(None);
             }
             return Err((Drift::Missing(path.to_path_buf()), None));
-        }
-        let read = ReadOnce::from(path).map_err(|e| {
+        };
+        let read = ReadOnce::with(path, &meta).map_err(|e| {
             (
                 Drift::Unreadable(path.to_path_buf(), format!("{e:#}")),
                 None,
             )
         })?;
-        if read
-            .digests(self.unpinned(&key(path)), self.form(&key(path)))
-            .iter()
-            .any(|d| d == expected)
-        {
+        if read.matches(self.unpinned(stored), self.form(stored), expected) {
             Ok(Some(read))
         } else {
-            Err((
-                self.modified(path.to_path_buf(), &read.contents),
-                Some(read),
-            ))
+            Err((self.modified(stored, &read.contents), Some(read)))
         }
     }
 
-    /// [`Drift::KeysChanged`] when the pin recorded the file's top-level keys
-    /// and some differ in `contents`, else [`Drift::Modified`].
-    fn modified(&self, path: PathBuf, contents: &[u8]) -> Drift {
-        let now = keys::key_digests_of(&path, contents, self.unpinned(&key(&path)));
-        let pinned = self.keys.get(&key(&path));
+    /// [`Drift::KeysChanged`] when the pin recorded the top-level keys of the
+    /// file pinned under `stored` and some differ in `contents`, else
+    /// [`Drift::Modified`].
+    fn modified(&self, stored: &str, contents: &[u8]) -> Drift {
+        let path = PathBuf::from(stored);
+        let now = keys::key_digests_of(&path, contents, self.unpinned(stored));
+        let pinned = self.keys.get(stored);
         match pinned.zip(now).and_then(|(p, n)| keys::describe(p, &n)) {
             Some(keys) => Drift::KeysChanged(path, keys),
             None => Drift::Modified(path),

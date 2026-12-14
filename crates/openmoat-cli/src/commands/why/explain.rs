@@ -261,7 +261,7 @@ fn change(event: &Event, rules: &[Rule], newest_review: bool) -> Vec<String> {
         Verdict::Deny => rules.iter().map(deny_change).collect(),
         _ => vec![
             "nothing was blocked; to hold such calls for review, add a `review:` rule with \
-             `openmoat edit`"
+             `openmoat policy edit`"
                 .to_owned(),
         ],
     }
@@ -272,7 +272,7 @@ fn deny_change(rule: &Rule) -> String {
     match (rule.origin.as_str(), &rule.source) {
         ("your policy", Some(at)) => format!(
             "`{id}` is a deny rule of your policy ({at}); only you can change it, with \
-             `openmoat edit`. An allow rule never overrides a deny"
+             `openmoat policy edit`. An allow rule never overrides a deny"
         ),
         ("repository policy", at) => format!(
             "`{id}` comes from the repository's policy{}; its owners can change it",
@@ -286,7 +286,7 @@ fn deny_change(rule: &Rule) -> String {
             "run `openmoat doctor` in your terminal to see what OpenMoat found".to_owned()
         }
         _ => built_in_step(rule)
-            .unwrap_or_else(|| format!("`{id}`: change your policy with `openmoat edit`")),
+            .unwrap_or_else(|| format!("`{id}`: change your policy with `openmoat policy edit`")),
     }
 }
 

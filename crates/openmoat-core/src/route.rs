@@ -48,7 +48,7 @@ pub struct Route {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Segment {
+pub(crate) enum Segment {
     Literal(String),
     /// `*`: exactly one non-empty segment.
     One,
@@ -113,6 +113,11 @@ impl Route {
             method: method.to_owned(),
             segments,
         })
+    }
+
+    /// The method and segments, for the never-widen proof (ADR-143).
+    pub(crate) fn parts(&self) -> (&str, &[Segment]) {
+        (&self.method, &self.segments)
     }
 
     /// Whether a `method` request for `path` matches this rule.

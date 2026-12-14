@@ -129,7 +129,7 @@ fn the_environment_report_agrees_with_the_snapshot_that_may_be_written() {
     }
     assert!(!super::state::environment_changed(&home, None, false, true));
     for dry_run in [true, false] {
-        super::state::state(
+        super::state::write(
             &home,
             dry_run,
             true,
@@ -140,7 +140,7 @@ fn the_environment_report_agrees_with_the_snapshot_that_may_be_written() {
         .unwrap();
         assert_eq!(Snapshot::load(&home.environment_path()).unwrap(), recorded);
     }
-    super::state::state(
+    super::state::write(
         &home,
         false,
         true,

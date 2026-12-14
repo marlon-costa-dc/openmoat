@@ -9,7 +9,7 @@ use crate::expand::Expansion;
 use crate::host::web;
 use crate::paths;
 use crate::realpath::{PathResolver, physical};
-use crate::shell::{ParseOutcome, ShellContext, Unparsed, classify_globs};
+use crate::shell::{ParseOutcome, ShellContext, Unparsed, classify_globs, powershell};
 
 mod urls;
 
@@ -30,6 +30,17 @@ fn classify_action(
     let outcome = match action {
         Action::Shell { command } => {
             return classify_globs(
+                command,
+                &ShellContext {
+                    home: &ctx.home,
+                    cwd: &[Some(ctx.cwd.clone())],
+                },
+            );
+        }
+        // PowerShell is read as the POSIX commands it does the same as, and
+        // stays `unparseable` whatever it reads (ADR-116)
+        Action::ForeignShell { shell, command } if powershell::is_powershell(shell) => {
+            return powershell::classify(
                 command,
                 &ShellContext {
                     home: &ctx.home,
@@ -67,7 +78,7 @@ fn classify_action(
                 .collect(),
         ),
         // every host a client may read the URL as reaching (`host::web`)
-        Action::Net { url } | Action::Fetch { url } => match web::readings(url) {
+        Action::Net { url } => match web::readings(url) {
             hosts if hosts.is_empty() => ParseOutcome::Unparseable {
                 reason: format!("no host in url `{url}`"),
                 atoms: Vec::new(),
@@ -76,13 +87,43 @@ fn classify_action(
             hosts => ParseOutcome::Parsed(
                 hosts
                     .into_iter()
-                    .map(|host| match action {
-                        Action::Fetch { .. } => AtomicAction::Fetch { host },
-                        _ => AtomicAction::Net { host },
-                    })
+                    .map(|host| AtomicAction::Net { host })
                     .collect(),
             ),
         },
+        // a fetch tool opens one page, read as a browser call that only opens
+        // one (ADR-047, ADR-112): a domain name is a `fetch`, an address in
+        // any spelling `net`, and the URLs inside it are judged too. Each
+        // `net` host stays a `fetch` as well, so a `fetch` rule that named it
+        // still applies; strictest wins
+        Action::Fetch { url } => {
+            let mut atoms = Vec::new();
+            let unparsed = urls::opened(url, true, "fetch", ctx, &mut atoms);
+            let fetches: Vec<AtomicAction> = atoms
+                .iter()
+                .filter_map(|atom| match atom {
+                    AtomicAction::Net { host } => Some(AtomicAction::Fetch { host: host.clone() }),
+                    _ => None,
+                })
+                .collect();
+            atoms.extend(fetches);
+            match unparsed {
+                Some(Unparsed {
+                    reason,
+                    needs_review,
+                }) => ParseOutcome::Unparseable {
+                    reason,
+                    atoms,
+                    needs_review,
+                },
+                None if atoms.is_empty() => ParseOutcome::Unparseable {
+                    reason: format!("no host in url `{url}`"),
+                    atoms,
+                    needs_review: false,
+                },
+                None => ParseOutcome::Parsed(atoms),
+            }
+        }
         Action::WebSearch { query } => ParseOutcome::Parsed(vec![AtomicAction::WebSearch {
             query: query.clone(),
         }]),
@@ -170,7 +211,7 @@ impl Named<'_> {
             note(urls::named(url, what, ctx, &mut atoms));
         }
         for url in self.opens {
-            note(urls::opened(url, opens_as.as_fetch, ctx, &mut atoms));
+            note(urls::opened(url, opens_as.as_fetch, what, ctx, &mut atoms));
         }
         let mut globs = Vec::new();
         let cwd = [Some(ctx.cwd.clone())];
@@ -218,7 +259,27 @@ pub(super) fn checked_atoms(
     opens_as: Opens,
     paths: &dyn PathResolver,
 ) -> (Vec<AtomicAction>, Option<Unparsed>) {
+    let (atoms, unparsed, _) = checked_atoms_and_globs(action, ctx, opens_as, paths);
+    (atoms, unparsed)
+}
+
+/// [`checked_atoms`], and the argv of every command with a word the shell
+/// expands as a glob (`gh auth tok*`), which the engine matches against the
+/// words that glob may become (`crate::shell::classify_globs`).
+pub(super) fn checked_atoms_and_globs(
+    action: &Action,
+    ctx: &EvalContext,
+    opens_as: Opens,
+    paths: &dyn PathResolver,
+) -> (Vec<AtomicAction>, Option<Unparsed>, Vec<Vec<String>>) {
     let (outcome, globs) = classify_action(action, ctx, opens_as);
+    let glob_commands = globs
+        .iter()
+        .filter_map(|(atom, _)| match atom {
+            AtomicAction::Shell { argv } => Some(argv.clone()),
+            _ => None,
+        })
+        .collect();
     let (mut atoms, unparsed) = outcome.into_parts();
     let mut expansion = Expansion::new(paths);
     for (glob, dot_dirs) in &globs {
@@ -248,7 +309,7 @@ pub(super) fn checked_atoms(
         (why, None) => why,
     };
     let atoms = with_environ_reads(with_resolved_paths(atoms, paths));
-    (atoms, unparsed)
+    (atoms, unparsed, glob_commands)
 }
 
 /// The read atoms of the paths an MCP call's values only look like

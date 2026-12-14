@@ -17,6 +17,7 @@ pub fn row() -> Row {
         checks_unknown_tools: true,
         unknown_event: notification,
         ungoverned: &[|_| fixture("claude-code/skill.json")],
+        benign: Some(|sb| crate::common::bash_payload("s1", &sb.project(), "git status --short")),
         // MCP servers: `mcp.rs`.
         ..PRE_TOOL_USE
     }

@@ -24,7 +24,7 @@ fn require(sb: &Sandbox, section: &str) {
     policy.push('\n');
     policy.push_str(section);
     fs::write(&path, policy).unwrap();
-    let out = sb.moat_as_person(&["doctor", "--accept"]);
+    let out = sb.accept_policy();
     assert!(text(&out).contains("re-pinned"), "{}", text(&out));
 }
 
@@ -233,7 +233,7 @@ fn removing_the_requirement_without_a_person_is_caught_by_the_lock() {
 fn run_refuses_a_program_below_the_required_level() {
     // Outside `/tmp` on Linux, as every home `openmoat run` tests use.
     let parent = if cfg!(target_os = "linux") {
-        Sandbox::worktree_temp_root()
+        std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
     } else {
         std::env::temp_dir()
     };

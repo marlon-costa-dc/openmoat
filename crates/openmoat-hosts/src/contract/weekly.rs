@@ -17,6 +17,11 @@ pub struct Weekly {
     /// `(name, value)`, the value with `{HOME}` and `{ROOT}` (the throwaway
     /// root) in it.
     pub env: &'static [(&'static str, &'static str)],
+    /// Where the weekly job's confined step passed with the real agent
+    /// started as `openmoat confine` starts it (ADR-136): `openmoat init`
+    /// offers sandboxed start with a default of yes only on these runners'
+    /// systems, and only where the score is 100.
+    pub confined_run_checked: ConfinedRunChecked,
 }
 
 impl Weekly {
@@ -25,7 +30,35 @@ impl Weekly {
     pub const BASE: Weekly = Weekly {
         runs: WeeklyRuns::NotRun(""),
         env: &[],
+        confined_run_checked: ConfinedRunChecked::NONE,
     };
+}
+
+/// The evidence that the real agent works under `openmoat run` and that the
+/// run's boundary refused what it promises to (ADR-136): the runners on
+/// which the weekly job's confined step passed, and the run that showed it.
+/// Set by hand from a run's results, never by the job itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfinedRunChecked {
+    /// The runners whose confined step passed.
+    pub runners: &'static [Runner],
+    /// The run that passed (`actions/runs/<id>` of the `latest agents`
+    /// workflow), required with any runner.
+    pub run: Option<&'static str>,
+}
+
+impl ConfinedRunChecked {
+    /// No real run passed yet: `init`'s question defaults to no.
+    pub const NONE: Self = Self {
+        runners: &[],
+        run: None,
+    };
+
+    /// Whether the confined step passed on `runner`.
+    #[must_use]
+    pub fn on(self, runner: Runner) -> bool {
+        self.runners.contains(&runner)
+    }
 }
 
 /// The weekly job's records for a host.
@@ -219,6 +252,19 @@ pub enum Runner {
 }
 
 impl Runner {
+    /// The runner whose system this build runs on, for the facts recorded
+    /// per runner; `None` on a system the weekly job has no runner for.
+    #[must_use]
+    pub const fn this_system() -> Option<Self> {
+        if cfg!(target_os = "linux") {
+            Some(Self::Linux)
+        } else if cfg!(target_os = "macos") {
+            Some(Self::Mac)
+        } else {
+            None
+        }
+    }
+
     /// The runner's label.
     #[must_use]
     pub const fn label(self) -> &'static str {

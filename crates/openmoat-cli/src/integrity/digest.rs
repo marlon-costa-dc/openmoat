@@ -47,6 +47,12 @@ impl ReadOnce {
     pub fn from(path: &Path) -> Result<Self> {
         let meta =
             fs::symlink_metadata(path).with_context(|| format!("reading {}", path.display()))?;
+        Self::with(path, &meta)
+    }
+
+    /// Read the file at `path`, whose `symlink_metadata` the caller just read
+    /// as `meta`, so the file is not asked for it twice.
+    pub fn with(path: &Path, meta: &fs::Metadata) -> Result<Self> {
         let mut link = Vec::new();
         if meta.file_type().is_symlink() {
             let target =
@@ -65,21 +71,37 @@ impl ReadOnce {
 
     /// [`digests`] of these bytes.
     pub fn digests(&self, unpinned: &[&str], form: Option<Form>) -> Vec<String> {
-        let link = self.link.as_slice();
-        let contents = self.contents.as_slice();
-        let mut out = Vec::new();
-        let settings = !unpinned.is_empty();
-        if settings && let Some(canonical) = without(contents, unpinned) {
-            out.push(sha256_hex(&[link, &canonical].concat()));
-        }
-        if !settings
-            && let Some(form) = form
-            && let Some(canonical) = pinned_form(contents, form)
-        {
-            out.push(sha256_hex(&[link, &canonical].concat()));
-        }
-        out.push(sha256_hex(&[link, contents].concat()));
-        out
+        self.candidates(unpinned, form).collect()
+    }
+
+    /// Whether one of [`Self::digests`] is `expected`. Each is computed only
+    /// when the ones before it differ: a settings file whose canonical form
+    /// matches is not hashed whole as well.
+    pub fn matches(&self, unpinned: &[&str], form: Option<Form>, expected: &str) -> bool {
+        self.candidates(unpinned, form).any(|d| d == expected)
+    }
+
+    /// [`Self::digests`], in their order, each computed when it is asked for.
+    fn candidates<'a>(
+        &'a self,
+        unpinned: &'a [&'a str],
+        form: Option<Form>,
+    ) -> impl Iterator<Item = String> + 'a {
+        let (link, contents) = (self.link.as_slice(), self.contents.as_slice());
+        // A settings file's canonical form, else the form of its host, if any.
+        let canonical = move || {
+            if unpinned.is_empty() {
+                form.and_then(|form| pinned_form(contents, form))
+            } else {
+                without(contents, unpinned)
+            }
+        };
+        std::iter::once_with(canonical)
+            .flatten()
+            .map(move |canonical| sha256_hex_of(&[link, &canonical]))
+            .chain(std::iter::once_with(move || {
+                sha256_hex_of(&[link, contents])
+            }))
     }
 }
 
@@ -114,7 +136,17 @@ fn without(contents: &[u8], keys: &[&str]) -> Option<Vec<u8>> {
 
 /// Lowercase hex SHA-256, as pinned in the lock and shown by `status`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
+    sha256_hex_of(&[bytes])
+}
+
+/// [`sha256_hex`] of `parts` one after the other, without joining them first.
+fn sha256_hex_of(parts: &[&[u8]]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    hasher
+        .finalize()
         .iter()
         .fold(String::with_capacity(64), |mut hex, b| {
             use std::fmt::Write as _;

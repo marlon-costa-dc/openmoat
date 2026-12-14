@@ -74,6 +74,28 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         on_pre_tool_use: Some("goose hooks cannot prompt"),
         on_no_prompt: None,
         defer_is_review_on_no_prompt: false,
+        // `GOOSE_MODE=auto` runs every tool with no approval, and a variable
+        // wins over goose's settings (environment variables guide); the
+        // hook's process inherits it from goose. `approve` and
+        // `smart_approve` ask before the hook runs.
+        unseen: Some(crate::Unseen {
+            env: &[],
+            env_values: &[("GOOSE_MODE", "auto")],
+            file: None,
+            config: None,
+        }),
+        modes: crate::Modes {
+            payload: None,
+            not_shown: "autonomous mode when no `GOOSE_MODE` variable sets it: goose's \
+                        default, a mode saved with `goose configure` and the in-session \
+                        `/mode auto`, so a call OpenMoat defers usually runs unasked whether or \
+                        not a person watches",
+            sources: &[
+                "https://github.com/block/goose/blob/main/documentation/docs/guides/managing-tools/goose-permissions.md",
+                "https://github.com/block/goose/blob/main/documentation/docs/guides/environment-variables.md",
+            ],
+            refusal: None,
+        },
         ..Reviews::BASE
     },
     on_hook_failure: "blocks the call when the hook cannot start (goose runs it with `sh`, on \
@@ -111,6 +133,17 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         hooks: HOOKS,
         hook_file: HookLayout::Entries(&hook_file::Goose),
         location: Location::Custom(&location::LOCATE),
+        // goose 1.10.0 and later keep every session in
+        // `<data dir>/sessions/sessions.db`, not a file each
+        // (https://block.github.io/goose/docs/guides/sessions/session-management).
+        liveness: Some(crate::Liveness {
+            settings: &[],
+            sessions: crate::Sessions::Unknown(
+                "goose keeps its sessions in one database in its data directory, which \
+                 commands that run no session open too",
+            ),
+            started: None,
+        }),
         ..InstallSpec::BASE
     }),
     // `extensions` in `config.yaml` (`config/extensions.rs`); goose reads no
@@ -120,7 +153,23 @@ pub(crate) static SPEC: HostSpec = HostSpec {
         user_reader: &mcp::Extensions,
         project_files: &[],
         tool_names: &mcp::GooseNames,
+        call_ids: None,
         auto_start: None,
+        // `type: streamable_http` (or the older `sse`) with a `uri`; a stdio
+        // extension is `type: stdio` with `cmd` and `args`. The file is YAML,
+        // which `openmoat mcp wrap` names what to set in rather than rewrites.
+        remote: Some(crate::contract::McpRemoteForm {
+            url_keys: &[("uri", crate::contract::McpTransport::StreamableHttp)],
+            kind_key: "type",
+            kinds: &[
+                ("streamable_http", crate::contract::McpTransport::StreamableHttp),
+                ("sse", crate::contract::McpTransport::Sse),
+            ],
+            kind_required: true,
+            remote_keys: &["headers"],
+            stdio_kind: Some("stdio"),
+            source: "https://github.com/block/goose/blob/main/crates/goose/src/agents/extension.rs",
+        }),
     }),
     // `enabledPlugins` and `disabledPlugins` in `.config/goose/settings.json`
     // and `settings.local.json` of the directory goose starts in, over the
@@ -159,6 +208,16 @@ pub(crate) static SPEC: HostSpec = HostSpec {
             crate::RunWrite::Home(".local/state/goose"),
         ],
     },
+    // Read, never written (ADR-147): its configuration directory, which
+    // `PermissionManager::new` (`config/permission.rs`) creates at start when
+    // `permission.yaml` is missing and panics when it cannot, and which the
+    // Isolated tier's mounts otherwise hide; and the plugins directory that
+    // holds OpenMoat's hook. Writing `config.yaml` or a plugin would turn the
+    // hook off, so neither is a `--write`.
+    run_reads: &[
+        crate::RunWrite::ConfigDir,
+        crate::RunWrite::Home(".agents/plugins"),
+    ],
     run_env: &["GOOSE_PROVIDER", "GOOSE_MODEL", "GOOSE_PROVIDER__API_KEY"],
     weekly: weekly::WEEKLY,
     hook_off: hook_off::HOOK_OFF,

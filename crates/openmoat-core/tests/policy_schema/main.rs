@@ -105,9 +105,15 @@ fn check_choice(schemas: &Schemas, file: &str, steps: &[Step], failures: &mut Ve
     let (_, node) = walk::at(schemas, file, steps);
     let (bad, declared): (Value, BTreeSet<String>) = if node.get("oneOf").is_some() {
         let branches = node["oneOf"].as_array().unwrap();
+        // A struct variant's name is its one key, a unit variant's its `const`.
         let names = branches
             .iter()
             .flat_map(|b| keys(b, "properties"))
+            .chain(
+                branches
+                    .iter()
+                    .filter_map(|b| b["const"].as_str().map(str::to_owned)),
+            )
             .collect();
         (json!({ UNKNOWN: "x" }), names)
     } else {
@@ -282,6 +288,18 @@ fn the_schemas_refuse_what_the_model_refuses() {
         ),
         (REPO, json!({ "version": 1, "defaults": "deny" })),
         (REPO, json!({ "version": 1, "unattended": "review" })),
+        (
+            POLICY,
+            json!({ "version": 1, "hooks": { "foreign": "ask" } }),
+        ),
+        (
+            POLICY,
+            json!({ "version": 1, "hooks": { "other": "hold" } }),
+        ),
+        (
+            REPO,
+            json!({ "version": 1, "hooks": { "foreign": "hold" } }),
+        ),
         (
             REPO,
             json!({ "version": 1, "requests": [{ "id": "a", "host": "h", "allow": ["GET /"] }] }),

@@ -86,7 +86,7 @@ fn the_installed_policy_is_migrated_and_the_lock_re_pinned() {
         old.contains("\nask:"),
         "the default policy has a top-level `review:`"
     );
-    let accepted = sb.moat_as_person(&["doctor", "--accept"]);
+    let accepted = sb.accept_policy();
     assert!(text(&accepted).contains("re-pinned"), "{}", text(&accepted));
 
     let out = sb.moat_as_person(&["policy", "migrate", "--yes"]);

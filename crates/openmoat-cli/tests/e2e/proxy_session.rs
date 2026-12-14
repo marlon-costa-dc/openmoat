@@ -47,12 +47,17 @@ fn session_start(session: &str, cwd: &Path) -> String {
 /// Run the `SessionStart` hook for `session` with `env_file` as
 /// `CLAUDE_ENV_FILE`.
 fn start(sb: &Sandbox, session: &str, cwd: &Path, env_file: Option<&Path>) -> std::process::Output {
+    hook(sb, &session_start(session, cwd), env_file)
+}
+
+/// Run Claude Code's hook on `payload`, with `env_file` as `CLAUDE_ENV_FILE`.
+fn hook(sb: &Sandbox, payload: &str, env_file: Option<&Path>) -> std::process::Output {
     let mut cmd = sb.command();
     cmd.args(["guard", "--host", Host::ClaudeCode.id()]);
     if let Some(file) = env_file {
         cmd.env("CLAUDE_ENV_FILE", file);
     }
-    crate::common::output(&mut cmd, Some(&session_start(session, cwd)))
+    crate::common::output(&mut cmd, Some(payload))
 }
 
 /// The proxy URL the hook wrote for the session's commands.
@@ -273,6 +278,9 @@ fn a_credential_of_session_a_does_not_open_session_b() {
     assert!(rows(&sb, SESSION_B).iter().all(|r| r["host"] != "proxy"));
 }
 
+/// A credential replayed after its session ended (ADR-150).
+mod ended;
+
 /// HMAC-SHA-256, for a credential the hook would not issue: one that expired.
 fn hmac(key: &[u8], message: &[u8]) -> String {
     let mut block = [0u8; 64];
@@ -414,7 +422,7 @@ fn proxy_held_rules_and_ca(sb: &Sandbox) {
         openmoat_core::yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     policy["requests"][0]["hook_only"] = false.into();
     std::fs::write(&path, openmoat_core::yaml::to_string(&policy).unwrap()).unwrap();
-    let accepted = sb.moat_as_person(&["doctor", "--accept"]);
+    let accepted = sb.accept_policy();
     assert!(text(&accepted).contains("re-pinned"), "{}", text(&accepted));
     let mut cmd = sb.command();
     cmd.args(["proxy", "ca", "init"])

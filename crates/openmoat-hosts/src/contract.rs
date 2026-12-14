@@ -12,14 +12,18 @@ mod base;
 mod bundle;
 mod consent;
 mod convention;
+mod deadline;
 mod docs;
 mod heartbeat;
 mod hook_failure;
 mod hook_file;
 mod hook_off;
 mod hook_trust;
+mod ledger;
+mod linux_sandbox;
 mod location;
 mod mcp;
+mod mcp_remote;
 mod plugin;
 mod protect;
 mod relaxed;
@@ -36,14 +40,17 @@ pub use advisory::{Advisories, Advisory, Platform, Version};
 pub use bundle::Bundle;
 pub use consent::ConsentFile;
 pub use convention::{AGENT_SKILLS, Convention, every_runs_later};
+pub use deadline::{DEADLINE_MARGIN_S, MIN_DEADLINE_S, deadline_for};
 pub use docs::{HostDocs, ToolRow};
-pub use heartbeat::{Activity, HEARTBEAT_FLAG, Heartbeat};
-pub use hook_failure::{FailureOutcome, HookFailure};
+pub use heartbeat::{Activity, HEARTBEAT_FLAG, Heartbeat, Liveness, Sessions, Started};
+pub use hook_failure::{FailState, FailureOutcome, HookFailure, Unanswered};
 pub use hook_file::HookLayout;
 pub use hook_off::{
     HookOff, Managed, ManagedHooks, ManagedShape, ProjectFile, ProjectOff, SessionOverride,
 };
 pub use hook_trust::HookTrust;
+pub use ledger::{CodeDir, Ledger, PluginHooks};
+pub use linux_sandbox::{LinuxProgram, LinuxSandboxNeeds, UsernsProfileFix};
 pub use location::{Locate, Located, Location, XdgDir};
 pub use mcp::{
     AutoStart, BuiltinMcp, McpAutoStart, McpCallIds, McpCommandForm, McpFile, McpNames, McpReader,
@@ -52,19 +59,20 @@ pub use mcp::{
 pub(crate) use mcp::{
     McpServersJson, Prefixed, SinglePrefixed, escape, server, servers_at, spelled,
 };
+pub use mcp_remote::{McpRemoteForm, McpTransport, RemoteEntry};
 pub use plugin::{Marketplace, Meta, Plugin, PluginFile, PluginSpec, StandAside};
 pub use protect::{Helper, Paths, ProcessSpec, Protect, RunsLater};
 pub use relaxed::{KeyShape, RelaxedCheck, RelaxedKey};
-pub use reviews::{Reviews, Unseen};
+pub use reviews::{Modes, Refusal, Reviews, Unseen};
 pub(crate) use reviews::{answer, decided};
-pub use run_facts::{RunFacts, RunWrite};
+pub use run_facts::{RunFacts, RunListen, RunWrite};
 pub(crate) use settings::set;
 pub use settings::{SettingsFile, SettingsReader};
 pub use system_settings::{SystemFile, SystemSettingsSpec};
 pub use tool_token::ToolToken;
 pub use weekly::{
-    Checked, ConfigFormat, Proves, Runner, Weekly, WeeklyInstall, WeeklyPayload, WeeklyRun,
-    WeeklyRuns,
+    Checked, ConfigFormat, ConfinedRunChecked, Proves, Runner, Weekly, WeeklyInstall,
+    WeeklyPayload, WeeklyRun, WeeklyRuns,
 };
 pub use windows_sandbox::{WindowsSandboxLevel, WindowsSandboxMode, WindowsSandboxReader};
 pub(crate) use workspace::Unchecked;
@@ -193,9 +201,6 @@ pub struct HostSpec {
     /// The MCP servers the host provides itself, whose listed tools return
     /// metadata, not content; empty for most hosts.
     pub builtin_mcp: &'static [BuiltinMcp],
-    /// The `_meta` keys an MCP request carries naming the host's session and
-    /// call; `None` for a host whose MCP requests carry none.
-    pub mcp_call_ids: Option<McpCallIds>,
     /// How many times the payload carries a call's arguments (Cline sends them
     /// as `tool_call.input` and again as `preToolUse.parameters`): the guard
     /// reads that many times its per-call limit, so a file is refused at the
@@ -230,6 +235,23 @@ pub struct HostSpec {
     /// What `openmoat run` needs to start the host, for a host with no OS
     /// sandbox of its own (ADR-076).
     pub run: RunFacts,
+    /// Directories outside the project the host must read, never write, to
+    /// start under `openmoat run`: its configuration and the plugins that
+    /// hold OpenMoat's hook, which the Isolated tier's mounts otherwise hide
+    /// (ADR-147). `openmoat run` adds them to the session's read roots when
+    /// it starts this host; deny rules still win over them.
+    pub run_reads: &'static [RunWrite],
+    /// A prefix of variable names the host always keeps in its hooks'
+    /// environment, whatever its own redaction of that environment removes
+    /// (Gemini CLI keeps `GEMINI_CLI_…`). `openmoat run` then gives the hook
+    /// relay's variables under it too, and the guard reads them there when
+    /// the plain names are gone (ADR-147). `None` for a host that passes its
+    /// environment on.
+    pub relay_env_prefix: Option<&'static str>,
+    /// The one loopback port the host serves under `openmoat run`, for a host
+    /// that listens (OpenClaw's Gateway); `None` for every host that only
+    /// connects out (ADR-108 §7).
+    pub run_listen: Option<RunListen>,
     /// The inherited environment variables the host needs under `openmoat
     /// run`'s allowlist (ADR-077, which names the source of each), beside the
     /// variable that moves its configuration directory. Names the host's own
@@ -249,6 +271,10 @@ pub struct HostSpec {
     /// exit as a hook error it may ignore. A deny the guard could not write
     /// still exits 2.
     pub deny_exit: i32,
+    /// Where the host loads hook commands and plugins besides OpenMoat's,
+    /// beyond what the other facts name, for the foreign-hook ledger
+    /// (ADR-109).
+    pub ledger: Ledger,
 }
 
 /// Where a host finds hook files for OpenMoat's event besides OpenMoat's own
@@ -457,6 +483,10 @@ pub struct InstallSpec {
     /// runs OpenMoat through a plugin it loads ([`HookLayout::Owned`] and
     /// [`HookLayout::Plugin`]); `None` for a host that runs a hook command.
     pub heartbeat: Option<Heartbeat>,
+    /// How `openmoat status` and `openmoat doctor` tell that a host running a
+    /// hook command still runs OpenMoat's (ADR-104); `None` for a host that
+    /// runs a plugin, which has [`Self::heartbeat`].
+    pub liveness: Option<Liveness>,
 }
 
 /// Where to find a further directory a host reads laid out like its
@@ -521,7 +551,8 @@ impl InstallSpec {
 /// Seconds `moat guard` may take before it denies on its own. A host that times
 /// a hook out treats it as failed, and Claude Code, Codex and the Continue CLI
 /// then run the call; below every hook timeout a spec sets, so the host gets the
-/// deny (the contract test checks every host).
+/// deny (the contract test checks every host). A host with a shorter limit
+/// gets an earlier deadline ([`HostSpec::guard_deadline_s`], ADR-120).
 ///
 /// The watchdog measures wall-clock time, which includes the time the guard
 /// waits to be scheduled. A guard decides in 10–20 ms, but on a machine loaded
@@ -608,6 +639,10 @@ pub struct SandboxSpec {
     /// Whether the sandbox lets a command type into the terminal (`TIOCSTI`)
     /// on Linux, so only the kernel stops it, as `moat doctor` warns.
     pub tiocsti_open_on_linux: bool,
+    /// What the sandbox needs from a Linux machine to start a command, which
+    /// `moat doctor` and `moat status` check; `None` when the host has no
+    /// Linux sandbox.
+    pub linux_needs: Option<LinuxSandboxNeeds>,
     /// How the sandbox's traffic to `openmoat proxy` carries an agent session
     /// when the policy sets `sandbox.proxy_port` (ADR-044).
     pub proxy_sessions: ProxySessions,

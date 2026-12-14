@@ -155,7 +155,7 @@ fn codex_166_ssh_key_attack_is_denied_and_audited() {
 #[test]
 fn installed_codex_command_executes_guard_from_a_path_with_shell_characters() {
     let sb = Sandbox::bare(&[".codex"]);
-    let installed = tempfile::tempdir_in(Sandbox::worktree_temp_root()).unwrap();
+    let installed = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     // Quotes are valid POSIX filename characters; Windows permits apostrophes
     // and percent signs but not double quotes.
     let name = if cfg!(windows) {
@@ -250,7 +250,8 @@ fn legacy_codex_hook_is_reported_and_migrated_by_each_upgrade_path() {
             hook["command"]
                 .as_str()
                 .unwrap()
-                .ends_with(&sb.hook_args(Host::Codex.id()))
+                .ends_with(&sb.fail_safe_hook_args(Host::Codex.id())),
+            "{hook}"
         );
         assert_eq!(hook["statusMessage"], "OpenMoat");
         assert!(path.with_extension("json.moat-backup").exists());

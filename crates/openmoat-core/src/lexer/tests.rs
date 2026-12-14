@@ -104,6 +104,82 @@ fn command_substitution_is_captured() {
     ));
 }
 
+/// The substitutions of the one word that has any, in `input`.
+fn substitutions(input: &str) -> Vec<String> {
+    lex(input)
+        .unwrap_or_else(|e| panic!("{input:?}: {e}"))
+        .into_iter()
+        .filter_map(|t| match t {
+            Token::Word(w) if !w.substitutions.is_empty() => Some(w.substitutions),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// A `)` the shell does not close `$( … )` at does not end it here either: one
+/// in a comment, a quoted string, a here-document body or a `case` pattern. Each
+/// line ran under bash 3.2 and zsh 5.8, which ran the second command inside.
+#[test]
+fn a_substitution_ends_where_the_shell_ends_it() {
+    // A comment: before, the `)` in it ended the substitution and the second
+    // command was read as the text of a quoted argument.
+    assert_eq!(
+        substitutions("echo $(true # )'\nsudo id )\\'"),
+        ["true # )'\nsudo id"]
+    );
+    assert_eq!(
+        substitutions("x=$(true # )\nsudo id)"),
+        ["true # )\nsudo id"]
+    );
+    // A here-document body.
+    assert_eq!(
+        substitutions("echo $(cat <<E\n)\nE\nsudo id )"),
+        ["cat <<E\n)\nE\nsudo id"]
+    );
+    // A double-quoted `)`.
+    assert_eq!(
+        substitutions("echo $(printf \")\" ; sudo id )"),
+        ["printf \")\" ; sudo id"]
+    );
+    // A `case` pattern.
+    assert_eq!(
+        substitutions("echo $(case a in a) sudo id ;; esac)"),
+        ["case a in a) sudo id ;; esac"]
+    );
+    // Nesting, and a `(` of its own inside.
+    assert_eq!(substitutions("echo $(a $(b) (c) d)"), ["a $(b) (c) d"]);
+    assert_eq!(substitutions("echo \"$(a \")\")\""), ["a \")\""]);
+    assert_eq!(substitutions("echo \"$(a \\\")\""), ["a \\\""]);
+    // The usual commit message form.
+    assert_eq!(
+        substitutions("git commit -m \"$(cat <<'EOF'\nfix (x)\nEOF\n)\""),
+        ["cat <<'EOF'\nfix (x)\nEOF"]
+    );
+}
+
+#[test]
+fn deep_substitutions_are_refused() {
+    let depth = super::MAX_SUBSTITUTION_DEPTH + 1;
+    let line = format!("echo {}x{}", "$(".repeat(depth), ")".repeat(depth));
+    assert!(matches!(lex(&line), Err(LexError::TooDeep)));
+    let ok = format!("echo {}x{}", "$(".repeat(8), ")".repeat(8));
+    assert!(lex(&ok).is_ok());
+}
+
+/// Inside backticks the shell removes a backslash before `` ` ``, `\` and `$`
+/// before it runs the text, so `` \`…\` `` is a substitution of its own.
+#[test]
+fn a_backtick_substitution_is_recorded_as_the_shell_runs_it() {
+    assert_eq!(
+        substitutions("echo `echo \\`sudo id\\``"),
+        ["echo `sudo id`"]
+    );
+    assert_eq!(substitutions("echo `printf \\$HOME`"), ["printf $HOME"]);
+    assert_eq!(substitutions("echo `printf '\\n'`"), ["printf '\\n'"]);
+    assert_eq!(substitutions("echo `a \\\\ b`"), ["a \\ b"]);
+}
+
 fn heredoc(input: &str) -> (Word, bool) {
     lex(input)
         .unwrap()

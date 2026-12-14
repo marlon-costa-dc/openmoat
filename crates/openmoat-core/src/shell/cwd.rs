@@ -9,9 +9,17 @@
 //! when it closes, and `$( … )`, `sh -c` and other nested commands start from
 //! the set in effect where they appear.
 //!
-//! A target that cannot be known (`cd "$DIR"`, `cd -`, `cd s*`, `popd`, and
-//! `eval` or `source`, which can run a `cd` of their own) adds an unknown
-//! directory: relative paths after it cannot be resolved and the command needs review.
+//! A glob target (`cd ~/.ss?`) is kept as written: a relative path after it is
+//! a glob below it, and the engine checks every directory it names
+//! (`crate::expand`), so `cd ~/.ss?; cat id_rsa` reads `~/.ssh/id_rsa`.
+//!
+//! A target that cannot be known (`cd "$DIR"`, `cd -`, `popd`, and `eval` or
+//! `source`, which can run a `cd` of their own) adds an unknown directory:
+//! relative paths after it cannot be resolved. Each is an `@unknown-path
+//! <word>` atom, which the `secret-names` rule holds for review when the word
+//! is a secret's file name (`cd "$X"; cat id_rsa`), and the line is otherwise
+//! decided as one the classifier did not read in full (ADR-025: the policy's
+//! catch-all, so `source .venv/bin/activate && python x.py` is not held).
 //! Entering a directory reads nothing, so `cd` adds no action of its own beyond
 //! what any argument gets (a path-looking target is still an `fs.read`, as
 //! before); what is read after it is checked at its resolved location.
@@ -69,45 +77,42 @@ pub(super) fn targets(words: &[Word], ctx: &ShellContext<'_>) -> Vec<Option<Stri
         None if program == "cd" => vec![Some(ctx.home.to_owned())],
         // `cd -P` resolves links before `..`, so the directory is also kept
         // in the form with its `..` for the engine to follow (`paths::traversal`)
-        Some(word) if word.text != "-" && !word.text.starts_with('+') => {
-            directory(word, ctx, physical)
-        }
+        Some(word) if knowable(word) => ctx.paths(&word.text).map_or_else(
+            |_| vec![None],
+            |paths| {
+                let traversals = physical.then(|| ctx.traversals(&word.text));
+                paths
+                    .into_iter()
+                    .chain(traversals.into_iter().flatten())
+                    .map(Some)
+                    .collect()
+            },
+        ),
         _ => vec![None],
     }
 }
 
-/// Resolve a directory word without a command's option or directory-stack
-/// syntax. env's chdir uses `-`, `-P`, `--` and `+name` as literal pathnames.
-pub(super) fn directory(
-    word: &Word,
-    ctx: &ShellContext<'_>,
-    physical: bool,
-) -> Vec<Option<String>> {
-    if !word.substitutions.is_empty() || word.text.contains(['$', '`', '*', '?', '[']) {
-        return vec![None];
-    }
-    let target = if word.literal_tilde() {
-        format!("./{}", word.text)
-    } else {
-        word.text.clone()
-    };
-    ctx.paths(&target).map_or_else(
-        |_| vec![None],
-        |paths| {
-            let traversals = physical.then(|| ctx.traversals(&target));
-            paths
-                .into_iter()
-                .chain(traversals.into_iter().flatten())
-                .map(Some)
-                .collect()
-        },
-    )
+/// A target whose text is the directory, or a glob naming it: no expansion,
+/// not `-` and not a `pushd +N` stack index. A glob (`cd ~/.ss?`) stays a
+/// glob in the directories kept: a path relative to it is a glob too
+/// ([`ShellContext::under_glob`]), which the engine expands as the shell
+/// does (`crate::expand`).
+fn knowable(word: &Word) -> bool {
+    word.substitutions.is_empty()
+        && word.text != "-"
+        && !word.text.starts_with('+')
+        && !word.text.contains(['$', '`'])
+}
+
+/// Whether `dir`, a directory `cd` moved to, is a glob the shell expanded.
+pub(super) fn is_glob(dir: &str) -> bool {
+    dir.contains(['*', '?', '['])
 }
 
 /// Whether `command`, run in a shell that stays open for later commands (an
 /// agent host's persistent shell session), may leave that shell in a directory
 /// that cannot be known from the command alone: a `cd` or `pushd` to a target
-/// that is not written out (`cd "$X"`, `cd -`), `popd`, or `eval`, outside a
+/// that is not written out (`cd "$X"`, `cd -`, `cd s*`), `popd`, or `eval`, outside a
 /// subshell. `source` and `.` are not counted: what a sourced file runs is
 /// unchecked anyway, as any script's commands are, and counting them would hold
 /// on every `source .venv/bin/activate`. A later command
@@ -129,7 +134,12 @@ pub fn leaves_unknown_directory(command: &str) -> bool {
             .iter()
             .find(|w| assignment_name(&w.text).is_none())
             .map(|w| w.text.as_str());
-        !matches!(program, Some("source" | ".")) && targets(words, &ctx).contains(&None)
+        // a glob target is checked by the classifier, but which directory it
+        // names is not known from the command alone
+        !matches!(program, Some("source" | "."))
+            && targets(words, &ctx)
+                .iter()
+                .any(|dir| dir.as_deref().is_none_or(is_glob))
     };
     let mut subshells = 0_usize;
     let mut words: Vec<Word> = Vec::new();
@@ -212,45 +222,6 @@ mod tests {
     }
 
     #[test]
-    fn env_changes_only_its_childs_directory() {
-        for cmd in [
-            "env -C ~/.ssh cat id_rsa",
-            "env --chdir ~/.ssh env cat id_rsa",
-            "env -C /tmp -C ~/.ssh cat id_rsa",
-            "env -C /tmp -S '-C /Users/me/.ssh cat' id_rsa",
-            "env --split-string='-C /Users/me/.ssh cat' id_rsa",
-            "env -C ~/.ssh -S 'cat' id_rsa",
-        ] {
-            let r = reads(cmd);
-            assert!(
-                r.contains(&"/Users/me/.ssh/id_rsa".to_owned()),
-                "{cmd}: {r:?}"
-            );
-        }
-        for cmd in [
-            "env -C '~/.ssh' cat id_rsa",
-            "env --chdir=~/.ssh cat id_rsa",
-            "env -S '-C ~/.ssh cat' id_rsa",
-            "env -S '--chdir=~/.ssh cat' id_rsa",
-        ] {
-            let r = reads(cmd);
-            assert!(r.contains(&"/p/~/.ssh/id_rsa".to_owned()), "{cmd}: {r:?}");
-            assert!(
-                !r.contains(&"/Users/me/.ssh/id_rsa".to_owned()),
-                "{cmd}: {r:?}"
-            );
-        }
-        for target in ["-P", "--", "-", "+name"] {
-            let cmd = format!("env -C {target} cat id_rsa");
-            let r = reads(&cmd);
-            assert!(r.contains(&format!("/p/{target}/id_rsa")), "{cmd}: {r:?}");
-            assert!(!r.contains(&"/Users/me/id_rsa".to_owned()), "{cmd}: {r:?}");
-        }
-        let r = reads("env -C ~/.ssh true; cat id_rsa");
-        assert!(!r.contains(&"/Users/me/.ssh/id_rsa".to_owned()), "{r:?}");
-    }
-
-    #[test]
     fn subshells_restore_and_nothing_else_moves() {
         for cmd in ["(cd ~/.ssh); cat id_rsa", "/bin/cd ~/.ssh; cat id_rsa"] {
             let r = reads(cmd);
@@ -267,7 +238,6 @@ mod tests {
             "cd \"$DIR\" && cat id_rsa",
             "cd - && cat id_rsa",
             "cd $(dirname x) && cat id_rsa",
-            "cd s* && cat id_rsa",
             "popd; cat id_rsa",
             "pushd && cat id_rsa",
             "pushd +1 && cat id_rsa",
@@ -282,6 +252,98 @@ mod tests {
         reads("cd \"$DIR\" && cat /etc/hosts && cargo test");
     }
 
+    /// A relative path after an unknown `cd` names its word in an
+    /// `@unknown-path` atom, which `secret-names` holds when it is a secret's
+    /// file name; the line is still one not read in full, not one to review.
+    #[test]
+    fn unknown_targets_name_the_relative_word() {
+        for cmd in [
+            "cd \"$X\"; cat id_rsa",
+            "cd -; cat id_rsa",
+            "popd; cat id_rsa",
+        ] {
+            let ParseOutcome::Unparseable {
+                atoms,
+                needs_review,
+                ..
+            } = classified(cmd)
+            else {
+                panic!("{cmd}: parsed");
+            };
+            let tag = AtomicAction::Shell {
+                argv: vec!["@unknown-path".to_owned(), "id_rsa".to_owned()],
+            };
+            assert!(atoms.contains(&tag), "{cmd}: {atoms:?}");
+            assert!(!needs_review, "{cmd}");
+        }
+    }
+
+    /// The three tilde forms a shell word may start with: `~+` is the
+    /// working directory, read where it is; `~-` is the previous one, not
+    /// known, so the word is an `@unknown-path` atom on a line not read in
+    /// full, never one to review; `~alice` is another user's home, an
+    /// `@other-home` atom. Each keeps its own tag, so `secret-names` and
+    /// `other-home` decide them and the catch-all decides the rest.
+    #[test]
+    fn tilde_forms_keep_their_atoms() {
+        assert_eq!(reads("cat ~+/notes.txt"), ["/p/notes.txt"]);
+        for (cmd, tag, word) in [
+            ("cat ~-/notes.txt", "@unknown-path", "~-/notes.txt"),
+            ("cat ~-/.ssh/id_rsa", "@unknown-path", "~-/.ssh/id_rsa"),
+            ("cat ~alice/notes.txt", "@other-home", "~alice/notes.txt"),
+        ] {
+            let ParseOutcome::Unparseable {
+                atoms,
+                needs_review,
+                ..
+            } = classified(cmd)
+            else {
+                panic!("{cmd}: parsed");
+            };
+            let tagged = AtomicAction::Shell {
+                argv: vec![tag.to_owned(), word.to_owned()],
+            };
+            assert!(atoms.contains(&tagged), "{cmd}: {atoms:?}");
+            assert!(!needs_review, "{cmd}");
+        }
+    }
+
+    /// `cd ~/.ss?` moves to whichever directory the glob names: a path
+    /// relative to it is that glob below it, listed for the engine to expand.
+    #[test]
+    fn glob_targets_make_relative_paths_globs() {
+        let cwd = [Some("/p".to_owned())];
+        let ctx = ShellContext {
+            home: "/Users/me",
+            cwd: &cwd,
+        };
+        for (cmd, path) in [
+            ("cd ~/.ss?; cat id_rsa", "/Users/me/.ss?/id_rsa"),
+            ("cd ~/.s*h && cat ./id_rsa", "/Users/me/.s*h/id_rsa"),
+            ("cd s* && cat main.rs", "/p/s*/main.rs"),
+            ("cd ~/.ss?; echo x > id_rsa", "/Users/me/.ss?/id_rsa"),
+        ] {
+            let (outcome, globs) = crate::shell::classify_globs(cmd, &ctx);
+            let ParseOutcome::Parsed(atoms) = outcome else {
+                panic!("{cmd}: {outcome:?}");
+            };
+            assert!(
+                atoms.iter().any(|a| a.subject() == Some(path)),
+                "{cmd}: {atoms:?}"
+            );
+            assert!(
+                globs.iter().any(|(a, _)| a.subject() == Some(path)),
+                "{cmd}: {globs:?}"
+            );
+        }
+        // an absolute path does not depend on the directory
+        let (_, globs) = crate::shell::classify_globs("cd ~/.ss?; cat /etc/hosts", &ctx);
+        assert!(
+            !globs.iter().any(|(a, _)| a.subject() == Some("/etc/hosts")),
+            "{globs:?}"
+        );
+    }
+
     /// A persistent shell keeps the directory a command leaves it in: one that
     /// cannot be known is reported, one in a subshell or written out is not.
     #[test]
@@ -289,6 +351,7 @@ mod tests {
         for cmd in [
             "cd \"$HOME/.ssh\"",
             "cd -",
+            "cd s*",
             "ls && cd $(dirname x)",
             "popd",
             "pushd",

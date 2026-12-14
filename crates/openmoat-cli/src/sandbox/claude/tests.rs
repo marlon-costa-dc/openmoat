@@ -98,6 +98,8 @@ fn linux_adds_working_directory_rules_for_wildcard_denies() {
             "Read(./**/.moat/proxy-ca/**)",
             "Read(./**/.moat/remote)",
             "Read(./**/.moat/remote/**)",
+            "Read(./**/.moat/mcp-remote)",
+            "Read(./**/.moat/mcp-remote/**)",
             "Edit(./.env)",
             "Edit(./.envrc)",
             "Edit(./.moat)",
@@ -210,6 +212,25 @@ fn network_lists_domains_and_keeps_addresses_denied() {
     assert!(denied.contains(&"metadata.google.internal".to_owned()));
     assert!(!denied.iter().any(|h| h.contains("169.254")));
     assert_eq!(out.sandbox["network"]["strictAllowlist"], json!(true));
+}
+
+/// An empty allowlist is written as an empty `allowedDomains` with
+/// `strictAllowlist` on, never left out (ADR-108): Claude Code's sandbox
+/// runtime once applied no network restriction when the list was empty,
+/// and a missing key would leave the choice to its defaults.
+#[test]
+fn an_empty_allowlist_is_written_as_no_domains_never_as_none() {
+    for yaml in [
+        "version: 1\n",
+        "version: 1\ndefaults: { net: deny }\nallow: []\n",
+        "version: 1\ndefaults: { \"*\": review }\n",
+    ] {
+        let out = generated(yaml);
+        let network = &out.sandbox["network"];
+        assert_eq!(network["allowedDomains"], json!([]), "{yaml:?}: {network}");
+        assert_eq!(network["strictAllowlist"], json!(true), "{yaml:?}");
+        assert!(network.get("allowAllUnixSockets").is_none(), "{network}");
+    }
 }
 
 #[test]
@@ -504,4 +525,33 @@ fn a_secret_bound_to_a_port_is_left_to_the_proxy() {
             .iter()
             .any(|l| l.rule == "secrets.dev" && l.to_string().contains("port 8080"))
     );
+}
+
+/// Claude Code's sandbox denies its commands the proxy CA's folder, which
+/// holds the CA key, and the key session credentials are signed with (and the
+/// temporary files they are written through), on macOS and Linux alike.
+#[test]
+fn the_proxy_keys_are_denied_to_sandboxed_commands() {
+    let home = crate::home::Home::at("/Users/me/.moat".into());
+    let ca_folder = crate::proxy_ca::key_path(&home)
+        .parent()
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
+    // macOS and Linux settings, built on any test host: `/` even on Windows.
+    let session_key = format!(
+        "{}*",
+        crate::proxy_session::key_path(&home)
+            .to_string_lossy()
+            .replace('\\', "/")
+    );
+    for linux in [false, true] {
+        let deny = list(
+            &generated_for(DEFAULT_POLICY, linux),
+            "/filesystem/denyRead",
+        );
+        for expected in [&ca_folder, &session_key] {
+            assert!(deny.contains(expected), "{expected}: {deny:?}");
+        }
+    }
 }

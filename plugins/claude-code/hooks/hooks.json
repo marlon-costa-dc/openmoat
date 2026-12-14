@@ -55,6 +55,23 @@
         "matcher": "Bash|Monitor|PowerShell|Edit|Write|MultiEdit|NotebookEdit|Read|Glob|Grep|LSP|SendFile|WebFetch|WebSearch|ReadMcpResourceTool|EnterWorktree|Skill|Artifact|ArtifactData|mcp__.*"
       }
     ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "args": [
+              "guard",
+              "--host",
+              "claude-code"
+            ],
+            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/openmoat-guard",
+            "timeout": 60,
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ],
     "SessionStart": [
       {
         "hooks": [

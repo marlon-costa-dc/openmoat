@@ -24,7 +24,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: crocodile-labs/openmoat@1dd88d81246a60ffa318f619375628128d5b7ece # v0.23.0
+      - uses: crocodile-labs/openmoat@21ec7dcbb3b0706b3bdf45b0b738618d0e12b7e2 # v0.30.0
         with:
-          version: 0.23.0
+          version: 0.30.0
           fail-on: deny

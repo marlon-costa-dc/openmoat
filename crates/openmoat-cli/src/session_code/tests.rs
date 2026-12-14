@@ -69,6 +69,7 @@ impl Fixture {
             content,
             edits: &[],
             untrusted: None,
+            taint: &openmoat_core::Taint::default(),
         };
         let seen = observe(&self.store, &self.compiled(), &call).unwrap();
         seen.write(&self.store, id, Host::GeminiCli.id(), session)
@@ -102,6 +103,7 @@ impl Fixture {
             content: None,
             edits: &[],
             untrusted: None,
+            taint: &openmoat_core::Taint::default(),
         };
         let seen = observe(&self.store, &compiled, &call).unwrap();
         let code = Call {

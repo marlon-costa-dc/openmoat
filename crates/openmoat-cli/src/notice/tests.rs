@@ -281,3 +281,59 @@ fn a_call_reads_as_its_command_or_its_tool_and_target() {
         "mcp__github__create_issue"
     );
 }
+
+#[test]
+fn a_compound_deny_keeps_other_parts_and_a_persons_next_step() {
+    let policy = Policy::parse(POLICY).unwrap();
+    let ctx = openmoat_core::EvalContext {
+        home: "/h".into(),
+        project: Some("/p".into()),
+        real_home: None,
+        real_project: None,
+        moved_dirs: Vec::new(),
+        cwd: "/p".into(),
+        case_insensitive_paths: false,
+    };
+    let action = Action::Shell {
+        command: "git push; cat ~/.ssh/id".into(),
+    };
+    let d = openmoat_core::evaluate(&policy, &ctx, &action).unwrap();
+    assert_eq!(d.verdict, Verdict::Deny);
+    assert!(d.context.iter().any(|part| part.contains("git push")));
+    let notice = of(&d, &Titles::of(&policy, &d), None, &KnownSecrets::default()).unwrap();
+    let detail = notice.detail.as_deref().unwrap();
+    assert!(
+        detail.contains("other sub-actions in this call: shell \"git push\""),
+        "{detail}"
+    );
+    assert!(
+        !detail.contains("allowed sub-actions"),
+        "a review was not allowed: {detail}"
+    );
+    assert!(
+        notice.next.as_deref().is_some_and(|next| next.contains(
+            "one part of this compound call triggered the rule above; if you need that part, do it yourself in your own terminal"
+        )),
+        "{notice:?}"
+    );
+}
+
+#[test]
+fn a_notice_keeps_a_longer_call_and_its_pattern_explanation() {
+    let policy = Policy::parse(POLICY).unwrap();
+    let command = format!("printf {}", "x".repeat(180));
+    let action = Action::Shell {
+        command: command.clone(),
+    };
+    let reason = format!("{} [pattern `~/.ssh/**`]", "r".repeat(450));
+    let d = Decision::single(Verdict::Deny, "keys", &reason);
+    let notice = of(
+        &d,
+        &Titles::of(&policy, &d),
+        Some(("Bash", Some(&action))),
+        &KnownSecrets::default(),
+    )
+    .unwrap();
+    assert_eq!(notice.call.as_deref(), Some(command.as_str()));
+    assert_eq!(notice.detail.as_deref(), Some(reason.as_str()));
+}

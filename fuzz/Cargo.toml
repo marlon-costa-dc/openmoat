@@ -79,6 +79,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "tunnel_exchange"
+path = "fuzz_targets/tunnel_exchange.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "openclaw_json5"
 path = "fuzz_targets/openclaw_json5.rs"
 test = false

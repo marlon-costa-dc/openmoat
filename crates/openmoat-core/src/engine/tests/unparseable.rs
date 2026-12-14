@@ -3,17 +3,6 @@
 
 use super::*;
 
-#[test]
-fn an_approved_unparseable_command_still_needs_review() {
-    let pattern = crate::literal_shell_pattern("sh -ee.a").unwrap();
-    let p = policy(&format!(
-        "version: 1\ndefaults: deny\nallow:\n  - id: approved\n    shell: [\"{pattern}\"]\n"
-    ));
-    let d = evaluate(&p, &ctx(), &shell("sh -ee.a")).unwrap();
-    assert_eq!(d.verdict, Verdict::Review);
-    assert_eq!(d.rules, ["unparseable"]);
-}
-
 /// Padding a line until the classifier stops cannot turn a deny into the
 /// default policy's `defer`: past the atom limit or the length limit the call
 /// needs review (`MAX_ATOMS`, `MAX_COMMAND_BYTES`).
@@ -145,11 +134,23 @@ fn unparseable_is_never_allowed() {
     )
     .unwrap();
     assert_eq!(d.verdict, Verdict::Defer);
+    // A PowerShell line with a part the reader does not read (a script block)
+    // stays `unparseable`; one it reads in full is decided as its POSIX
+    // reading (ADR-144).
     let powershell = Action::ForeignShell {
         shell: "PowerShell".into(),
-        command: "Get-ChildItem".into(),
+        command: "Get-ChildItem | ForEach-Object { $_.Name }".into(),
     };
     let d = evaluate(&p, &ctx(), &powershell).unwrap();
+    assert_eq!(
+        (d.verdict, d.rules),
+        (Verdict::Defer, vec!["unparseable".to_owned()])
+    );
+    let unknown = Action::ForeignShell {
+        shell: "cmd".into(),
+        command: "dir".into(),
+    };
+    let d = evaluate(&p, &ctx(), &unknown).unwrap();
     assert_eq!(
         (d.verdict, d.rules),
         (Verdict::Defer, vec!["unparseable".to_owned()])

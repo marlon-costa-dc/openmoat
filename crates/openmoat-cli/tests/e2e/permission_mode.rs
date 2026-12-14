@@ -51,36 +51,63 @@ fn a_review_under_bypass_permissions_is_a_deny_a_person_can_approve() {
     assert_eq!(out.status.code(), Some(OK));
     assert_eq!(hook_output(&out)["permissionDecision"], "ask");
 
-    // A call no rule matches is left to Claude Code, whatever its mode.
-    let out = guard(
-        &sb,
-        &bash(&sb, "s3", "bypassPermissions", "npm install left-pad"),
-    );
+    // A call no rule matches is left to Claude Code in a mode that asks
+    // (the default policy's `unattended: review` holds it under
+    // `bypassPermissions`, below).
+    let out = guard(&sb, &bash(&sb, "s3", "default", "npm install left-pad"));
     assert_eq!(out.status.code(), Some(OK), "{}", stderr(&out));
     assert!(stdout(&out).trim().is_empty(), "{}", stdout(&out));
 }
 
-/// `sb`'s user policy with `unattended: review`, re-pinned as a person would.
-fn unattended_review(sb: &Sandbox) {
+/// `sb`'s user policy with `unattended: <value>` in place of the default's
+/// `unattended: review`, re-pinned as a person would.
+fn set_unattended(sb: &Sandbox, value: &str) {
     let path = sb.home.join(".moat/policy.yaml");
-    let mut policy = std::fs::read_to_string(&path).unwrap();
-    policy.push_str("\nunattended: review\n");
+    let policy = std::fs::read_to_string(&path).unwrap();
+    // the default policy file has CRLF line endings where Git checks it out
+    // that way (Windows CI)
+    let eol = if policy.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let line = format!("{eol}unattended: review{eol}");
+    assert!(policy.contains(&line), "the default holds it");
+    let policy = policy.replace(&line, &format!("{eol}unattended: {value}{eol}"));
     std::fs::write(&path, policy).unwrap();
-    let out = sb.moat_as_person(&["doctor", "--accept"]);
+    let out = sb.accept_policy();
     assert_eq!(out.status.code(), Some(OK), "{}", stderr(&out));
 }
 
-/// `unattended: review` (ADR-102): in `bypassPermissions` and `auto`, where
-/// Claude Code runs a deferred call with no one asked, the defer is held for
-/// review. In `bypassPermissions` no one sees a prompt, so it reaches Claude
-/// Code as a deny that says how to approve it; in `auto` Claude Code puts a
-/// hook's `ask` to the person, so it is asked; in `acceptEdits` only a file
-/// edit or a file command is held, as an `ask`; in a mode that asks, the defer
-/// stays Claude Code's to decide.
+/// A person who sets `unattended: defer` gets the agent's own flow back: a
+/// deferred call under `bypassPermissions` runs, while a `review` there is
+/// still a deny (that never depended on the setting).
+#[test]
+fn unattended_defer_leaves_a_deferred_call_to_the_agent() {
+    let sb = installed();
+    set_unattended(&sb, "defer");
+    let out = guard(
+        &sb,
+        &bash(&sb, "d1", "bypassPermissions", "npm install left-pad"),
+    );
+    assert_eq!(out.status.code(), Some(OK), "{}", stderr(&out));
+    assert!(stdout(&out).trim().is_empty(), "{}", stdout(&out));
+    let out = guard(
+        &sb,
+        &bash(&sb, "d1", "bypassPermissions", "git config core.pager less"),
+    );
+    assert_eq!(out.status.code(), Some(DENY), "{}", stderr(&out));
+}
+
+/// `unattended: review`, the default (ADR-102, ADR-134): in `bypassPermissions`,
+/// where Claude Code runs a deferred call with no one asked, the defer is held
+/// for review; no one sees a prompt, so it reaches Claude Code as a deny that
+/// says how to approve it. In `acceptEdits` only a file edit or a file command
+/// is held, as an `ask`. In `auto`, where Claude Code's own checker sees every
+/// call, and in a mode that asks, the defer stays Claude Code's to decide.
 #[test]
 fn unattended_review_holds_a_defer_in_a_mode_that_asks_no_one() {
     let sb = installed();
-    unattended_review(&sb);
     let command = "npm install left-pad";
     let out = guard(&sb, &bash(&sb, "u1", "bypassPermissions", command));
     assert_eq!(out.status.code(), Some(DENY), "{}", stderr(&out));
@@ -94,9 +121,12 @@ fn unattended_review_holds_a_defer_in_a_mode_that_asks_no_one() {
     let out = guard(&sb, &bash(&sb, "u1", "bypassPermissions", command));
     assert_eq!(out.status.code(), Some(OK), "{}", stderr(&out));
 
-    let out = guard(&sb, &bash(&sb, "u2", "auto", command));
-    assert_eq!(out.status.code(), Some(OK), "{}", stderr(&out));
-    assert_eq!(hook_output(&out)["permissionDecision"], "ask");
+    // `auto`: Claude Code's checker decides a call no rule names, unasked by OpenMoat
+    for uncovered in [command, "sleep 10"] {
+        let out = guard(&sb, &bash(&sb, "u2", "auto", uncovered));
+        assert_eq!(out.status.code(), Some(OK), "{}", stderr(&out));
+        assert!(stdout(&out).trim().is_empty(), "{}", stdout(&out));
+    }
 
     // `acceptEdits`: a file command is held as an `ask`, other commands are not
     let out = guard(
@@ -121,7 +151,6 @@ fn unattended_review_holds_a_defer_in_a_mode_that_asks_no_one() {
 #[test]
 fn a_repository_policy_cannot_set_unattended() {
     let sb = installed();
-    unattended_review(&sb);
     let project = sb.project();
     std::fs::create_dir_all(project.join(".moat")).unwrap();
     std::fs::write(

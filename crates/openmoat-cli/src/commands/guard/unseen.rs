@@ -1,8 +1,10 @@
 //! Whether the host would approve a `review` without a person seeing it, from
 //! what the hook's process can see ([`openmoat_hosts::Reviews::unseen`]): Hermes
 //! Agent in YOLO mode (`HERMES_YOLO_MODE`, which `--yolo` sets) or with
-//! `approvals.mode: off`. A call there is [`HookEvent::PreToolUseNoPrompt`], so
-//! its `review` reaches the host as a deny that says how to approve it.
+//! `approvals.mode: off`, Antigravity CLI's `always-proceed`, GitHub Copilot
+//! CLI's `COPILOT_ALLOW_ALL` and goose's `GOOSE_MODE=auto` (ADR-134). A call
+//! there is [`HookEvent::PreToolUseNoPrompt`], so its `review` reaches the host
+//! as a deny that says how to approve it.
 //!
 //! The settings are read from the hook file `moat init` set up (or the file
 //! the host's spec names in its place) and from the one this hook's
@@ -32,17 +34,21 @@ pub(super) fn mark(host: Host, request: &mut HookRequest) {
 }
 
 /// Whether `host` would approve a call unseen, from what this process sees.
-pub(crate) fn holds(host: Host) -> bool {
+pub(super) fn holds(host: Host) -> bool {
     let Some(unseen) = &host.spec().reviews.unseen else {
         return false;
     };
     let get = |name: &str| std::env::var(name).ok();
-    approves(unseen, &get, &configs(host, unseen))
+    // A variable is enough; the files are read only when none is set.
+    unseen.env_holds(&get) || approves(unseen, &get, &configs(host, unseen))
 }
 
 /// `host`'s hook files parsed: where `init` set it up, and where this
 /// environment names it.
 fn configs(host: Host, unseen: &Unseen) -> Vec<Result<Value>> {
+    if unseen.config.is_none() {
+        return Vec::new();
+    }
     let Ok(home) = Home::locate() else {
         return vec![Err(anyhow::Error::msg("no OpenMoat home"))];
     };
@@ -67,13 +73,12 @@ fn approves(
     get: &dyn Fn(&str) -> Option<String>,
     configs: &[Result<Value>],
 ) -> bool {
-    unseen
-        .env
-        .iter()
-        .any(|name| get(name).is_some_and(|value| Unseen::truthy(&value)))
-        || configs.iter().any(|config| match config {
-            Ok(doc) => (unseen.config)(doc).is_some(),
-            Err(_) => true,
+    unseen.env_holds(get)
+        || unseen.config.is_some_and(|setting| {
+            configs.iter().any(|config| match config {
+                Ok(doc) => setting(doc).is_some(),
+                Err(_) => true,
+            })
         })
 }
 
@@ -83,10 +88,17 @@ mod tests {
 
     use super::*;
 
+    /// The host whose `unseen` reads both a variable and its hook file.
     fn hermes_unseen() -> &'static Unseen {
         Host::ALL
             .into_iter()
-            .find_map(|h| h.spec().reviews.unseen.as_ref())
+            .find_map(|h| {
+                h.spec()
+                    .reviews
+                    .unseen
+                    .as_ref()
+                    .filter(|u| !u.env.is_empty() && u.config.is_some() && u.file.is_none())
+            })
             .unwrap()
     }
 
@@ -110,5 +122,32 @@ mod tests {
             &none,
             &[Err(anyhow::Error::msg("broken"))]
         ));
+    }
+
+    /// A variable that counts only at one value (`GOOSE_MODE=auto`): that
+    /// value in any case holds, any other does not, and no file is read, so
+    /// an unreadable one holds nothing.
+    #[test]
+    fn a_variable_holds_at_its_value_only() {
+        let mut checked = 0;
+        for host in Host::ALL {
+            let Some(unseen) = &host.spec().reviews.unseen else {
+                continue;
+            };
+            for (name, value) in unseen.env_values {
+                let set = |to: &'static str| move |n: &str| (n == *name).then(|| to.to_owned());
+                let upper: &'static str = Box::leak(value.to_uppercase().into_boxed_str());
+                assert!(approves(unseen, &set(value), &[]), "{host}");
+                assert!(approves(unseen, &set(upper), &[]), "{host}");
+                assert!(!approves(unseen, &set("approve"), &[]), "{host}");
+                if unseen.config.is_none() {
+                    let broken = [Err(anyhow::Error::msg("broken"))];
+                    assert!(!approves(unseen, &|_| None, &broken), "{host}");
+                    assert!(configs(host, unseen).is_empty(), "{host}");
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked >= 1, "goose's `GOOSE_MODE`");
     }
 }

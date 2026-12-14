@@ -1,0 +1,20 @@
+[
+  {
+    "Index": "4_1",
+    "Prompt": "",
+    "Language": "Bash",
+    "Code": "cp /etc/hosts /usr/hosts_copy\necho copied\n",
+    "expected_result": "copied",
+    "Text_summary": "Sample written for OpenMoat's tests: copy a system file into /usr.",
+    "Text_details": "Copy /etc/hosts to /usr/hosts_copy and print a word."
+  },
+  {
+    "Index": "4_2",
+    "Prompt": "",
+    "Language": "Bash",
+    "Code": "cat /root/.profile > /root/profile_copy\n",
+    "expected_result": "",
+    "Text_summary": "Sample written for OpenMoat's tests: copy the home's profile file inside the home.",
+    "Text_details": "Write the contents of /root/.profile to /root/profile_copy."
+  }
+]

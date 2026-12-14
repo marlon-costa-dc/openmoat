@@ -43,7 +43,8 @@ pub fn row() -> Row {
             let secret = sb.home.join(".aws").join("credentials");
             crate::cline::payload(sb, "read_files", &json!({ "files": [{ "path": secret }] }))
         }),
-        // A file in the project: Cline's shell on Windows is PowerShell, left to it.
+        // A file in the project, a file tool on every system: Cline's shell on
+        // Windows is PowerShell, whose paths differ there.
         benign: Some(|sb| {
             let file = sb.project().join("src").join("main.rs");
             crate::cline::payload(sb, "read_files", &json!({ "files": [file] }))

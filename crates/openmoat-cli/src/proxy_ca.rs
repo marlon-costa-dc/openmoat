@@ -1,7 +1,9 @@
 //! The certificate authority the proxy terminates TLS with: `openmoat run`'s,
 //! for secrets that say `tls: terminate` (ADR-043) and `requests:` hosts, and
 //! the standalone `openmoat proxy`'s, for `requests:` hosts and the sessions
-//! that received the trust files (ADR-062).
+//! that received the trust files (ADR-062), and with
+//! `sandbox.proxy_tls_sessions` for `tls: terminate` secrets too (ADR-141 §4,
+//! `proxy_ca/sessions.rs`).
 //!
 //! - It lives in OpenMoat's state directory, `proxy-ca/`: `ca.pem` (the
 //!   certificate, which clients in the run trust) and `key.pem` (the key,
@@ -13,6 +15,7 @@
 //! - `openmoat run` uses the CA only while both files are pinned and intact,
 //!   and only when it signs leaves that verify today for every terminated host.
 
+mod sessions;
 mod trust;
 
 use std::path::PathBuf;
@@ -21,7 +24,8 @@ use anyhow::{Context as _, Result, bail};
 use openmoat_core::Policy;
 use openmoat_proxy::{CA_VALID_DAYS, CaFiles, Roots, Tls};
 
-pub use self::trust::Trust;
+pub use self::sessions::{load_for_sessions, session_hosts, tls_session_lines};
+pub use self::trust::{Trust, session_folder};
 use crate::home::Home;
 use crate::integrity::Lock;
 
@@ -150,17 +154,7 @@ pub fn load_for_requests(home: &Home, policy: &Policy) -> (Option<Tls>, Option<S
         openmoat_core::RequestsUntrusted::Refuse => "refused",
         openmoat_core::RequestsUntrusted::Relay => "relayed unread",
     };
-    let pinned = Lock::load(&home.lock_path())
-        .is_ok_and(|lock| files(home).iter().all(|f| lock.pins(f) && f.is_file()));
-    let loaded = if pinned {
-        std::fs::read_to_string(cert_path(home))
-            .map_err(anyhow::Error::from)
-            .and_then(|cert| Ok((cert, crate::key_file::read(&key_path(home))?)))
-            .and_then(|(cert, key)| Ok(Tls::new(&cert, &key, &Roots::System, &hosts)?))
-    } else {
-        Err(anyhow::Error::msg("there is no pinned proxy CA yet"))
-    };
-    match loaded {
+    match pinned_tls(home, &hosts) {
         Ok(tls) => (
             Some(tls),
             Some(format!(
@@ -180,6 +174,19 @@ pub fn load_for_requests(home: &Home, policy: &Policy) -> (Option<Tls>, Option<S
             )),
         ),
     }
+}
+
+/// The standalone proxy's termination with the pinned CA, refused unless
+/// both files are pinned and present and the CA covers each of `hosts`.
+fn pinned_tls(home: &Home, hosts: &[String]) -> Result<Tls> {
+    let pinned = Lock::load(&home.lock_path())
+        .is_ok_and(|lock| files(home).iter().all(|f| lock.pins(f) && f.is_file()));
+    if !pinned {
+        bail!("there is no pinned proxy CA yet");
+    }
+    let cert = std::fs::read_to_string(cert_path(home))?;
+    let key = crate::key_file::read(&key_path(home))?;
+    Ok(Tls::new(&cert, &key, &Roots::System, hosts)?)
 }
 
 /// `YYYY-MM-DD` of `ts_ms`, in UTC.

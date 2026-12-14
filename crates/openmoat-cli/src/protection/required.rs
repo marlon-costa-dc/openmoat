@@ -154,7 +154,7 @@ fn no_sandbox(host: Host) -> (String, String) {
         // refuses tells the person how to start the agent without it.
         Some(_) => (
             format!("{what}, and `openmoat run` has no OS sandbox on this system"),
-            format!("lower the level of {name} in `require.agents` with `openmoat edit`"),
+            format!("lower the level of {name} in `require.agents` with `openmoat policy edit`"),
         ),
         None => (what, format!("start {name} with {run}")),
     }

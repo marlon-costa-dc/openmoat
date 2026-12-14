@@ -8,22 +8,23 @@
 
 #![cfg(unix)]
 
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Child, ChildStdin, Output, Stdio};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::common::{OK, Sandbox, USAGE, output, stdout, text};
+use crate::common::{FAILED, OK, Sandbox, output, stderr, stdout, text};
 use crate::hosts::dir_of;
 use openmoat_hosts::Host;
 
-mod attribution;
+mod codex;
 mod flow;
 mod injected;
-mod live;
-
-use live::Live;
+mod modern;
+mod shutdown;
 
 const FIXTURES: &str = include_str!("mcp_gateway/fixtures.json");
 
@@ -54,6 +55,7 @@ impl Gateway {
         // (ADR-049): one per mode, each starting the proxy as `docs`.
         for mode in [
             "answer", "silent", "rug", "inject", "fail", "instruct", "sample", "stubborn",
+            "modern", "imposter", "mrtr",
         ] {
             let line = gateway.proxy_line(mode);
             let args: Vec<&str> = line.iter().map(String::as_str).collect();
@@ -166,6 +168,17 @@ impl Gateway {
             })
             .to_owned()
     }
+
+    /// The audit rows the proxy left.
+    fn proxy_rows(&self) -> Vec<Value> {
+        let out = self.sb.moat(&["audit", "export"]);
+        assert_eq!(out.status.code(), Some(OK), "{}", text(&out));
+        stdout(&out)
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|row| row["host"] == "mcp-proxy")
+            .collect()
+    }
 }
 
 fn list(id: u64) -> String {
@@ -184,57 +197,6 @@ fn answer(host: &str, id: u64) -> Value {
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .find(|m| m["id"] == id)
         .unwrap_or_else(|| panic!("no answer to {id}: {host}"))
-}
-
-#[test]
-fn closing_stdin_reaps_an_upstream_that_ignores_eof() {
-    let gateway = Gateway::new();
-    let mut proxy = Live::start(&gateway, "stubborn");
-    let ready = Instant::now() + Duration::from_secs(5);
-    let pid = loop {
-        if let Some(pid) = gateway
-            .received()
-            .first()
-            .and_then(|row| row["pid"].as_u64())
-        {
-            break pid;
-        }
-        assert!(Instant::now() < ready, "server never started");
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    drop(proxy.stdin.take());
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(status) = proxy.child.try_wait().unwrap() {
-            assert!(!status.success(), "forced shutdown must not report success");
-            break;
-        }
-        if Instant::now() >= deadline {
-            let _ = proxy.child.kill();
-            let _ = proxy.child.wait();
-            panic!("upstream {pid} prevented the proxy from exiting after EOF");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
-    assert_eq!(
-        rustix::process::test_kill_process(pid),
-        Err(rustix::io::Errno::SRCH)
-    );
-}
-
-#[test]
-fn an_upstream_that_exits_cleanly_without_a_reply_reports_failure() {
-    let gateway = Gateway::new();
-    let out = gateway.run("silent", &[list(1)]);
-    assert_eq!(out.status.code(), Some(USAGE), "{}", text(&out));
-    assert!(text(&out).contains("closed its output with unanswered requests"));
-    assert_eq!(gateway.received()[0]["id"], 1);
-}
-
-#[test]
-fn attributed_codex_requests_reach_stdio_only_with_their_own_exact_ticket() {
-    attribution::assert_exact_codex_tickets();
 }
 
 #[test]
@@ -345,7 +307,7 @@ fn a_call_held_for_review_after_a_secret_read_and_refused_never_reaches_the_serv
     )
     .unwrap();
     // A person re-pins the edited policy and brings the host sandbox in line.
-    let accept = gw.sb.moat_as_person(&["doctor", "--accept"]);
+    let accept = gw.sb.accept_policy();
     assert!(text(&accept).contains("re-pinned"), "{}", text(&accept));
     let sync = gw.sb.moat_as_person(&["sandbox", "sync"]);
     assert_eq!(sync.status.code(), Some(OK), "{}", text(&sync));
@@ -487,14 +449,29 @@ fn the_relay_fixtures_hold_through_the_binary() {
         }
         gw.forget();
         let out = gw.run("silent", &lines);
-        assert!(
-            out.status.code() == Some(OK)
-                || (out.status.code() == Some(USAGE)
-                    && text(&out).contains("closed its output with unanswered requests")),
+        let received = gw.received();
+        let mut unanswered = Vec::new();
+        for message in received.iter().flat_map(|message| match message {
+            Value::Array(batch) => batch.as_slice(),
+            one => std::slice::from_ref(one),
+        }) {
+            if message["method"] == "notifications/cancelled" {
+                unanswered.retain(|id| *id != &message["params"]["requestId"]);
+            }
+            if message.get("method").is_some()
+                && let Some(id) = message.get("id")
+            {
+                unanswered.push(id);
+            }
+        }
+        let expected = if unanswered.is_empty() { OK } else { FAILED };
+        assert_eq!(out.status.code(), Some(expected), "{id}: {}", text(&out));
+        assert_eq!(
+            stderr(&out).contains("closed its output with unanswered requests"),
+            !unanswered.is_empty(),
             "{id}: {}",
             text(&out)
         );
-        let received = gw.received();
         let recorded = gw.recorded();
         for call in gw.calls() {
             assert_eq!(call["params"]["name"], "search", "{id}: {recorded}");
@@ -541,5 +518,62 @@ fn decide_like_a_host(gw: &Gateway, line: &str) {
                 gw.hook(Host::ClaudeCode.id(), "fixtures", "search", &arguments);
             }
         }
+    }
+}
+
+/// A proxy session driven a line at a time.
+struct Live {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+}
+
+impl Live {
+    fn start(gw: &Gateway, mode: &str) -> Self {
+        let mut child = gw
+            .proxy(mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let (tx, lines) = channel();
+        std::thread::spawn(move || {
+            for line in out.lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            lines,
+        }
+    }
+
+    /// Send `line` and wait for the answer to `id`.
+    fn ask(&mut self, line: &str, id: u64) -> Value {
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+        loop {
+            let got = self
+                .lines
+                .recv_timeout(Duration::from_secs(20))
+                .expect("an answer");
+            if let Ok(message) = serde_json::from_str::<Value>(&got)
+                && message["id"] == id
+            {
+                return message;
+            }
+        }
+    }
+
+    fn end(mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.wait();
     }
 }

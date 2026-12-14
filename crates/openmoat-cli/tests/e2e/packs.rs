@@ -175,7 +175,7 @@ fn require_signed(sb: &Sandbox) {
         ),
     )
     .unwrap();
-    let accepted = sb.moat_as_person(&["doctor", "--accept"]);
+    let accepted = sb.accept_policy();
     assert!(text(&accepted).contains("re-pinned"), "{}", text(&accepted));
 }
 

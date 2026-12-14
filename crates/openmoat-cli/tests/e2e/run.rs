@@ -10,9 +10,15 @@ use crate::common::{OK, Sandbox, USAGE, output, stderr, text};
 /// The run's boundary record: `--print-boundary` and one row per run (ADR-089).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod boundary;
+/// The egress bypasses other sandboxes document, tried from inside (ADR-108).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod bypass;
 /// Files open in the launcher stay out of the sandbox (ADR-088).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod inherited_fds;
+/// `--listen`: one loopback port to serve, and no other bind (ADR-108 §7).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod listen;
 /// Linux: the network reaches only the proxy on loopback.
 #[cfg(target_os = "linux")]
 mod network;
@@ -20,6 +26,8 @@ mod network;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod repo_net;
 
+/// `openmoat agent-account` refused off Windows and unelevated (ADR-129).
+mod agent_account;
 /// An agent's own configuration in the project stays out of commands' reach.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod agent_config;
@@ -39,6 +47,12 @@ mod mcp_boundary;
 /// (ADR-090).
 #[cfg(target_os = "linux")]
 mod project_paths;
+/// The protection score and `sandbox.strict: true` (ADR-108).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod score;
+/// The scrubbed environment: only the allowlist reaches the program (ADR-105).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod scrubbed_env;
 /// Linux without bubblewrap: the port-only path a stock system takes.
 #[cfg(target_os = "linux")]
 mod stock_linux;
@@ -52,6 +66,9 @@ mod temp_dirs;
 /// is shown and on record (ADR-082).
 #[cfg(target_os = "linux")]
 mod unix_sockets;
+/// Windows: the write-restricted token and the job object (ADR-115).
+#[cfg(windows)]
+mod windows_tier;
 
 /// Set for a stock-Linux run, on a machine that has no bubblewrap and keeps
 /// unprivileged user namespaces restricted, as a stock Ubuntu does: there
@@ -132,10 +149,9 @@ pub(crate) fn run_sh_flags(
 }
 
 pub(crate) fn installed_with_secret() -> (Sandbox, PathBuf) {
-    // Linux's test homes stay out of the shared temp directory, as a real home is,
-    // and out of the repository/worktree tree that Codex's Linux sandbox scans.
+    // Linux's test homes stay out of the shared temp directory, as a real home is.
     let parent = if cfg!(target_os = "linux") {
-        Sandbox::worktree_temp_root()
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
     } else {
         std::env::temp_dir()
     };
@@ -177,14 +193,15 @@ fn run_isolated(path: &str) -> Output {
     )
 }
 
-/// The Isolated tier needs a virtual machine on macOS (#175): refused, never
-/// the Lightweight tier instead.
+/// The Isolated tier on macOS is a Linux guest (ADR-146) and needs the
+/// image the policy pins: without `sandbox.vm` it is refused, never the
+/// Seatbelt tier instead.
 #[cfg(target_os = "macos")]
 #[test]
-fn isolate_is_refused_on_macos() {
+fn isolate_without_an_image_is_refused_on_macos() {
     let out = run_isolated("/usr/bin:/bin");
     assert_eq!(out.status.code(), Some(USAGE), "{}", text(&out));
-    assert!(stderr(&out).contains("#175"), "{}", text(&out));
+    assert!(stderr(&out).contains("sandbox.vm.image"), "{}", text(&out));
     assert!(!text(&out).contains("ran\n"), "{}", text(&out));
 }
 
@@ -216,7 +233,7 @@ pub(crate) fn lightweight_notice(out: &Output) -> bool {
     said.contains("as under `--isolate`") || said.contains("granted entry by entry")
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 #[test]
 fn refuses_where_no_sandbox_can_be_generated() {
     let (sb, project) = installed_with_secret();
@@ -385,7 +402,9 @@ pub mod confined {
     }
 
     /// The proxy reads a brokered secret from `moat run`'s environment; the agent
-    /// and its commands never see that variable, only the placeholder.
+    /// and its commands never see its value: the variable holds the
+    /// placeholder (ADR-105), which the proxy swaps for the value on the
+    /// secret's own host only.
     #[test]
     fn an_env_brokered_secret_is_not_in_the_agents_environment() {
         let (sb, project) = installed_with_secret();
@@ -406,7 +425,10 @@ pub mod confined {
             return;
         }
         let shown = text(&out);
-        assert!(stdout(&out).contains("token=unset"), "{shown}");
+        assert!(
+            stdout(&out).contains("token=moat-secret:gh:placeholder"),
+            "{shown}"
+        );
         assert!(!shown.contains(value), "{shown}");
     }
 

@@ -30,7 +30,9 @@ use openmoat_core::{AtomicAction, Kind};
 use super::Rules;
 use crate::sandbox::Report;
 use crate::sandbox::bwrap::{Mount, without_runs_later};
-use crate::sandbox::patterns::{Spot, folders_above, has_glob, is_below, push_unique, split, spot};
+use crate::sandbox::patterns::{
+    Spot, escaped, folders_above, has_glob, is_below, push_unique, split, spot,
+};
 
 /// The loss listed when the project is granted entry by entry.
 pub const ENTRIES_LOSS: &str = "landlock.project-entries";
@@ -114,7 +116,7 @@ fn holders(ir: &Enforcement, project: &[String]) -> Vec<String> {
         for pattern in denied.chain(excepted) {
             let in_project = project
                 .iter()
-                .find_map(|p| pattern.strip_prefix(p.as_str())?.strip_prefix('/'));
+                .find_map(|p| pattern.strip_prefix(escaped(p).as_ref())?.strip_prefix('/'));
             let rest = in_project.or(match spot(pattern) {
                 Spot::Anywhere(rest) => Some(rest),
                 Spot::Project(_) | Spot::Absolute(_) => None,

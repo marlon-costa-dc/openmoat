@@ -432,7 +432,7 @@ fn a_review_hermes_would_approve_unseen_is_a_deny() {
     assert_eq!(reviews.verdict, Verdict::Review);
     let unseen = Host::Hermes.spec().reviews.unseen.as_ref().unwrap();
     assert_eq!(unseen.env, ["HERMES_YOLO_MODE"]);
-    assert!((unseen.config)(&json!({ "approvals": { "mode": "off" } })).is_some());
+    assert!((unseen.config.unwrap())(&json!({ "approvals": { "mode": "off" } })).is_some());
 }
 
 #[test]

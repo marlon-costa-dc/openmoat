@@ -1,4 +1,5 @@
-//! One outbound HTTP `POST` for live audit delivery (ADR-081).
+//! One outbound HTTP `POST` for live audit delivery (ADR-081) and for a
+//! witness's cosignature on an audit checkpoint (ADR-142).
 //!
 //! The person names the endpoint in their delivery configuration, which the
 //! agent cannot write; the request still keeps the proxy's own rules where
@@ -13,8 +14,9 @@
 //!   loopback addresses pass: a collector usually lives there.
 //! - No redirect is followed, no proxy variable is read, and only the
 //!   response's status line and headers are read, up to a limit, and the
-//!   body of an accepted answer, up to [`MAX_BODY`]: an OTLP collector says
-//!   there which records it rejected.
+//!   body of an accepted answer or a `409`, up to [`MAX_BODY`]: an OTLP
+//!   collector says there which records it rejected, a witness which size it
+//!   holds.
 //!
 //! Plain `std::net` and rustls, one connection per request with deadlines,
 //! as the rest of this crate.
@@ -41,6 +43,10 @@ const MAX_HEAD: usize = 16 * 1024;
 
 /// The most response headers read.
 const MAX_RESPONSE_HEADERS: usize = 64;
+
+/// `409 Conflict`, whose body is read too: a C2SP `tlog-witness` witness
+/// says there which tree size it holds (ADR-142).
+const CONFLICT: u16 = 409;
 
 /// Why a request was not made or not answered.
 #[derive(Debug, thiserror::Error)]
@@ -208,9 +214,9 @@ pub struct Answer {
     pub status: u16,
     /// `Retry-After` in seconds, when it gave one in that form.
     pub retry_after_s: Option<u64>,
-    /// The body of a `2xx` answer, read whole, at most [`MAX_BODY`] bytes;
-    /// `None` for any other answer and for a body longer, cut off, badly
-    /// chunked or not read in time.
+    /// The body of a `2xx` or `409` answer, read whole, at most [`MAX_BODY`]
+    /// bytes; `None` for any other answer and for a body longer, cut off,
+    /// badly chunked or not read in time.
     pub body: Option<Vec<u8>>,
 }
 
@@ -378,7 +384,7 @@ pub(crate) fn exchange(
     let mut chunk = [0u8; 2048];
     loop {
         if let Some((mut answer, end, framing)) = parse_head(&buf)? {
-            if answer.accepted() {
+            if answer.accepted() || answer.status == CONFLICT {
                 let after = buf.split_off(end);
                 answer.body = body::read(&mut stream, after, framing);
             }

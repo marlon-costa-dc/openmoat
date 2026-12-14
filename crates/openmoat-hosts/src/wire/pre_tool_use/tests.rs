@@ -3,6 +3,7 @@ use openmoat_core::Verdict;
 use super::*;
 
 mod contents;
+mod modes;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/host");
 
@@ -511,12 +512,14 @@ fn command_in_mode(mode: &str, command: &str) -> HookRequest {
 }
 
 /// Which calls run unasked in each Claude Code mode (ADR-102): every one in
-/// `bypassPermissions` and `auto`, only file edits and the file commands in
-/// `acceptEdits`, none where Claude Code asks or refuses.
+/// `bypassPermissions`, only file edits and the file commands in
+/// `acceptEdits`, none where Claude Code asks or refuses, or checks every
+/// call itself (`auto`).
 #[test]
 fn claude_code_calls_that_run_unasked_are_unattended() {
-    for mode in ["bypassPermissions", "auto"] {
-        assert!(command_in_mode(mode, "npm install x").unattended, "{mode}");
+    assert!(command_in_mode("bypassPermissions", "npm install x").unattended);
+    for command in ["npm install x", "sleep 10"] {
+        assert!(!command_in_mode("auto", command).unattended, "{command}");
     }
     for command in [
         "mkdir out",

@@ -12,6 +12,7 @@
 //! coalesced rows (`capacity.rs`).
 
 mod capacity;
+pub(crate) mod helper;
 mod limits;
 mod recheck;
 mod terminate;
@@ -65,6 +66,11 @@ pub struct Proxy<'a> {
     /// Loopback addresses the proxy may connect to despite the loopback ban.
     /// Empty in `moat proxy`; integration tests list their local server.
     pub loopback_ok: &'a [SocketAddr],
+    /// Addresses a `CONNECT` tunnel may reach without TLS in it: the weekly
+    /// job's fake model API (`confined-fake-model` builds, ADR-136), which
+    /// serves plain HTTP to agents whose client tunnels every request. Empty
+    /// everywhere else, so every other tunnel must open with a `ClientHello`.
+    pub plain_tunnel_ok: &'a [SocketAddr],
     /// Forward a `ClientHello` that carries an encrypted server name (ECH,
     /// ESNI); refused when false (`sandbox.proxy_allow_ech`).
     pub allow_ech: bool,
@@ -78,8 +84,9 @@ pub struct Proxy<'a> {
     pub local: Option<&'a dyn LocalService>,
     /// TLS termination (ADR-043): a CONNECT to the host of a secret that says
     /// `tls: terminate` is decrypted, and each request in it checked, given
-    /// the value and recorded. `None`: every tunnel is relayed as it is, as
-    /// in `moat proxy`, whose clients cannot be made to trust the CA.
+    /// the value and recorded, for a session whose [`Trust`] lets it be
+    /// (`server/terminate.rs`). `None`: every tunnel is relayed as it is, as
+    /// in a `moat proxy` without a CA.
     pub tls: Option<&'a Tls>,
     /// Method and path rules of hosts with no secret (ADR-062 step 0):
     /// with [`Proxy::tls`] set, a CONNECT to one of their hosts is terminated
@@ -95,6 +102,7 @@ impl std::fmt::Debug for Proxy<'_> {
             .field("broker", &self.broker)
             .field("requests", &self.requests)
             .field("loopback_ok", &self.loopback_ok)
+            .field("plain_tunnel_ok", &self.plain_tunnel_ok)
             .field("allow_ech", &self.allow_ech)
             .field("sessions", &self.sessions)
             .field("local", &self.local.is_some())
@@ -192,6 +200,12 @@ impl Proxy<'_> {
         // The head may hold the session's credential: zeroed once dropped.
         let mut buf = Zeroizing::new(Vec::new());
         let deadline = started + self.limits.handshake_timeout;
+        // A tool's local helper asking for a secret (ADR-118); it carries
+        // the session credential in its line.
+        if local::starts_with(client, helper::HELPER_PREFIX, deadline) {
+            self.helper(client, started);
+            return;
+        }
         // Still counted as waiting to authenticate: the service checks its own token.
         if let Some(local) = self.local
             && !local.prefix().is_empty()
@@ -469,6 +483,21 @@ impl Proxy<'_> {
         turn: Turn<'_>,
     ) -> Option<Vec<u8>> {
         let answered = (&*client).write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+        // The weekly job's fake model API alone takes a tunnel without TLS:
+        // its CONNECT names it by address and port, never by name.
+        let plain = host.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+            self.plain_tunnel_ok
+                .contains(&SocketAddr::new(ip, request.port()))
+        });
+        if plain {
+            if let Err(e) = answered {
+                let why = format!("answering the CONNECT: {e}");
+                let decision = Decision::single(Verdict::Deny, PROXY_SNI, why);
+                self.record(turn, Some(request), &decision);
+                return None;
+            }
+            return self.record(turn, Some(request), allowed).then_some(hello);
+        }
         let deadline = Instant::now() + self.limits.handshake_timeout;
         let read = answered
             .map_err(|e| format!("answering the CONNECT: {e}"))
