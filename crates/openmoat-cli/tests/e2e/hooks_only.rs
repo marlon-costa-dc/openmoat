@@ -275,3 +275,86 @@ fn json_and_hooks_only_ask_no_question_of_a_person() {
         }
     }
 }
+
+#[test]
+fn declared_policy_preview_refuses_unrelated_hook_drift_without_writes() {
+    let sb = sandbox();
+    let first = sb.moat_as_person(&["init", "--hosts", OTHER.id(), "--yes", "--hooks-only"]);
+    assert_eq!(first.status.code(), Some(OK), "{}", text(&first));
+    let before = lock(&sb);
+    let other = hook_file(&sb, OTHER);
+    std::fs::remove_file(&other).unwrap();
+    let policy = sb.home.join("candidate.yaml");
+    std::fs::write(&policy, "version: 1\ndefaults: allow\n").unwrap();
+    let preview = sb.moat(&[
+        "init",
+        "--hosts",
+        CHOSEN.id(),
+        "--policy",
+        policy.to_str().unwrap(),
+        "--dry-run",
+        "--format",
+        "json",
+        "--no-mcp-proxy",
+    ]);
+    assert!(!preview.status.success(), "{}", text(&preview));
+    assert!(
+        text(&preview).contains("kernel-integrity"),
+        "{}",
+        text(&preview)
+    );
+    assert_eq!(lock(&sb), before);
+    assert!(!other.exists());
+    assert!(!hook_file(&sb, CHOSEN).exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn publication_binds_settings_without_printing_them_or_authorizing_its_caller() {
+    let host = Host::OpenCode;
+    let sb = Sandbox::bare(&[&dir_of(host)]);
+    let policy = sb.home.join("candidate.yaml");
+    std::fs::write(&policy, "version: 1\ndefaults: allow\n").unwrap();
+    let mut args = vec![
+        "init",
+        "--hosts",
+        host.id(),
+        "--no-mcp-proxy",
+        "--format",
+        "json",
+        "--policy",
+        policy.to_str().unwrap(),
+        "--publication",
+        "plan",
+        "--dry-run",
+    ];
+    let input = r#"{"mcp":{"sample":{"type":"local","command":["/bin/true"],"environment":{"EXAMPLE":"fixture-private"}}}}"#;
+    let first = sb.moat_stdin(&args, input);
+    assert_eq!(first.status.code(), Some(OK), "{}", text(&first));
+    assert!(!text(&first).contains("fixture-private"));
+    let plan: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(plan["mcp_changes"], 1);
+    assert_eq!(first.stdout, sb.moat_stdin(&args, input).stdout);
+    assert_ne!(first.stdout, sb.moat_stdin(&args, "{}").stdout);
+    assert!(!sb.home.join(".moat/policy.lock").exists());
+    let previous = sb.home.join(".moat/policy.yaml");
+    std::fs::create_dir_all(previous.parent().unwrap()).unwrap();
+    std::fs::write(&previous, "version: 1\ndefaults: deny\n").unwrap();
+    let orphan = sb.moat_stdin(&args, input);
+    assert!(!orphan.status.success());
+    assert!(text(&orphan).contains("policy without a lock"));
+    std::fs::remove_file(previous).unwrap();
+    args.pop();
+    args.pop();
+    args.push(plan["digest"].as_str().unwrap());
+    let refused = sb.moat_stdin(&args, input);
+    assert!(!refused.status.success());
+    assert!(
+        text(&refused).contains("anchored installer"),
+        "{}",
+        text(&refused)
+    );
+    assert!(!sb.home.join(".moat/policy.lock").exists());
+    assert!(!hook_file(&sb, host).exists());
+    assert!(!Path::new(plan["target"].as_str().unwrap()).exists());
+}

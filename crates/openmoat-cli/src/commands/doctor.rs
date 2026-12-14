@@ -67,6 +67,8 @@ fn service(report: &mut Report, home: &Home) {
 
 pub fn run(args: &DoctorArgs) -> Result<Code> {
     let home = Home::locate()?;
+    #[cfg(target_os = "linux")]
+    let _generation = crate::integrity::publication::read(&home)?;
     let binary = crate::install::hook_binary()?;
     let as_json = args.format == Format::Json;
     let mut report = Report::new(if as_json || args.bundle.is_some() {

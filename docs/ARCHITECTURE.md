@@ -1306,6 +1306,21 @@ hook; the lock is checked before any decision.
 
 ## 10. Repository layout
 
+The Linux fork's `commands/init/publication.rs` handles OpenCode user settings
+on stdin. With one explicit host, `--policy`, `--no-mcp-proxy` and JSON output,
+`--publication plan --dry-run` reports target paths, a server change count and
+a digest. The digest binds the current installation, executable, search path,
+rendered files and MCP changes. Only the anchored installer can apply that
+digest with the same input. The existing policy review still checks widening.
+An enrolled authenticator requires the interactive workflow.
+
+`integrity/publication.rs` locks the state directory on Linux and stores prior
+bytes in an owner-only undo log before each replacement. Guard, status and
+doctor refuse a pending generation. Removing the log commits the generation.
+After interruption the anchored installer runs `--publication recover` before
+planning again. Recovery re-derives its destinations and refuses a third
+version of any file. Audit history and keys survive a failed publication.
+
 Codex's shell-string hook layout is `openmoat-hosts/src/host/codex/hook_file.rs`.
 The host's `host/codex/trust.rs` interprets its separate approval record through
 `InstallSpec::hook_trust`; the CLI's generic `install/hook_trust.rs` supplies parsed

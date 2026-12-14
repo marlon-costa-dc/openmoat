@@ -31,6 +31,8 @@ mod managed;
 pub(super) mod mcp;
 mod opt_in;
 mod preview;
+#[cfg(target_os = "linux")]
+mod publication;
 mod refuse;
 mod state;
 mod summary;
@@ -50,6 +52,12 @@ pub fn run(args: &InitArgs) -> Result<Code> {
         managed::refuse_unless_person()?;
     }
     let home = Home::locate()?;
+    #[cfg(target_os = "linux")]
+    if let Some(action) = args.publication.as_deref() {
+        return publication::run(&home, args, action);
+    }
+    #[cfg(target_os = "linux")]
+    let _generation = integrity::publication::read(&home)?;
     let binary = crate::install::hook_binary()?;
     // The policy the declared control plane rendered (ADR-104), read and
     // linted. The re-pin review runs on it before it is written, so a
@@ -59,6 +67,11 @@ pub fn run(args: &InitArgs) -> Result<Code> {
     let control_plane = installer::authorized();
     let declared = installer::declared_policy(args.policy.as_deref(), dry_run, control_plane)?;
     refuse_writable_binary(&home, &binary, declared.as_deref())?;
+    // A declared policy can replace the policy, never authorize unrelated
+    // drift. Check the same baseline for preview and anchored publication.
+    let baseline = (declared.is_some() && (dry_run || control_plane))
+        .then(|| integrity::Checkpoint::take(&home))
+        .transpose()?;
     // Why (operator 2026-11-24): the environment snapshot is part of what the
     // install trusts, so the control plane that renders the PATH records it in
     // this same transaction. A person at a terminal may too; every other
@@ -126,6 +139,9 @@ pub fn run(args: &InitArgs) -> Result<Code> {
     // but OpenMoat's own state directory.
     let hosts = choose_hosts(&home, args, &binary, declared.as_deref(), &mut out)?;
 
+    if let Some(baseline) = baseline {
+        baseline.verify(&home, &[])?;
+    }
     if let Some(text) = declared.as_deref().filter(|_| !dry_run) {
         installer::install_declared_policy(&home, text, &mut detail)?;
     }

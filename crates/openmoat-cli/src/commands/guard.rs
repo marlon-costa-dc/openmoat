@@ -383,6 +383,8 @@ fn evaluate(
         .context("parsing hook payload")?;
     fault_point("evaluate");
     let home = Home::locate()?;
+    #[cfg(target_os = "linux")]
+    let _generation = crate::integrity::publication::read(&home)?;
 
     if let HookEvent::SessionStart { .. } = &request.event {
         let env = |name: &str| std::env::var_os(name);
@@ -425,13 +427,13 @@ fn evaluate(
             return Ok((Some(request), decision));
         }
     }
+    let call = required::Call {
+        home: &home,
+        host,
+        drifted: &out.drifted,
+        within_run,
+    };
     let Some(action) = &request.action else {
-        let call = required::Call {
-            home: &home,
-            host,
-            drifted: &out.drifted,
-            within_run,
-        };
         let decision = required::ungoverned(&call, &request, ungoverned(host));
         return Ok((Some(request), decision));
     };
@@ -454,12 +456,6 @@ fn evaluate(
     out.unattended = policy.unattended();
     // An agent below the level the policy requires gets no decision but this
     // deny, on every call (ADR-064); nothing to read when none is required.
-    let call = required::Call {
-        home: &home,
-        host,
-        drifted: &out.drifted,
-        within_run,
-    };
     if let Some(decision) = required::unmet(&call, &policy) {
         return Ok((Some(request), decision));
     }

@@ -47,6 +47,8 @@ impl Shown {
 
 pub fn run(args: &StatusArgs) -> Result<Code> {
     let home = Home::locate()?;
+    #[cfg(target_os = "linux")]
+    let _generation = crate::integrity::publication::read(&home)?;
     let binary = crate::install::hook_binary()?;
     // A newer default policy's changes reach a person only through `moat policy
     // upgrade`; say so wherever the installation is looked at.

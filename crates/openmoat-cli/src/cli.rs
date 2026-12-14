@@ -326,6 +326,12 @@ pub struct InitArgs {
     #[arg(long, value_name = "FILE")]
     pub policy: Option<PathBuf>,
 
+    /// Anchored publication: plan the user settings on stdin, apply a plan
+    /// digest, or recover an interrupted publication.
+    #[cfg(target_os = "linux")]
+    #[arg(long, value_name = "plan|SHA256|recover")]
+    pub publication: Option<String>,
+
     /// Print what would change without writing anything.
     #[arg(long)]
     pub dry_run: bool,

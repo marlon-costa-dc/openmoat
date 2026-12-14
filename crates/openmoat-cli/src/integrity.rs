@@ -31,6 +31,8 @@ mod forms;
 mod kept;
 mod keys;
 mod owner;
+#[cfg(target_os = "linux")]
+pub mod publication;
 mod relaxed;
 mod spec_keys;
 
@@ -158,6 +160,20 @@ pub fn repin_with(
     files: &[PathBuf],
     by_part: &[PathBuf],
 ) -> Result<Lock> {
+    let lock = prepare(home, binary, hooks, files, by_part)?;
+    lock.save(&home.lock_path())?;
+    accepted::record(home, &lock);
+    Ok(lock)
+}
+
+/// Build the pins without publishing an intermediate lock.
+pub fn prepare(
+    home: &Home,
+    binary: &Path,
+    hooks: HookPins<'_>,
+    files: &[PathBuf],
+    by_part: &[PathBuf],
+) -> Result<Lock> {
     let mut paths = state_files(home);
     paths.extend_from_slice(files);
     let mut profiles = by_part.to_vec();
@@ -245,9 +261,6 @@ pub fn repin_with(
         let digest = crate::sandbox::install::part_digest(path)?;
         lock.codex_profiles.insert(key(path), digest);
     }
-    lock.save(&lock_path)?;
-    // What the next re-pin over a changed policy shows the change against.
-    accepted::record(home, &lock);
     Ok(lock)
 }
 
@@ -565,6 +578,10 @@ impl Lock {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
+        write_private(path, self.text()?.as_bytes())
+    }
+
+    pub fn text(&self) -> Result<String> {
         debug_assert!(
             self.pinned_twice().is_none(),
             "{:?} is pinned whole and by the part of it OpenMoat owns",
@@ -576,8 +593,7 @@ impl Lock {
         if let Some(pins) = lock.mcp_servers.as_mut() {
             crate::mcp::pins::scrub(pins);
         }
-        let text = serde_json::to_string_pretty(&lock)? + "\n";
-        write_private(path, text.as_bytes())
+        Ok(serde_json::to_string_pretty(&lock)? + "\n")
     }
 
     /// Compare pinned digests with the files on disk. Empty means intact.
