@@ -80,7 +80,7 @@ pub const ALLOWED_IN_SHARED_TESTS: &[(&str, usize)] = &[
     ("run_guard.rs", 1),
     ("sandbox.rs", 4),
     ("sandbox_exec.rs", 7),
-    ("sandbox_sync.rs", 10),
+    ("sandbox_sync.rs", 7),
     ("session_code.rs", 1),
     ("uninstall.rs", 9),
 ];
