@@ -219,6 +219,15 @@ impl HostConfig {
             .with_home(crate::home::arg_form(&self.state_dir))
     }
 
+    /// User settings can be pinned separately from the agent's hook.
+    pub fn user_settings(&self) -> Option<PathBuf> {
+        self.host
+            .spec()
+            .project_settings
+            .as_ref()
+            .map(|spec| self.dir().join(spec.user_file))
+    }
+
     /// The configuration directory, the one `hosts.json` records.
     pub fn dir(&self) -> &Path {
         &self.dir

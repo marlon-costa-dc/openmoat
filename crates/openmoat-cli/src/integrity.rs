@@ -28,15 +28,19 @@ pub mod binary;
 mod checkpoint;
 mod digest;
 mod forms;
+mod hook_pin_gap;
 mod kept;
 mod keys;
 mod owner;
+#[cfg(target_os = "linux")]
+pub mod publication;
 mod relaxed;
 mod spec_keys;
 
 pub use checkpoint::{Checkpoint, repin_after};
 pub use digest::sha256_hex;
 use digest::{ReadOnce, digests};
+pub use hook_pin_gap::HookPinGap;
 pub use kept::{Kept, verify_state};
 pub use relaxed::{check, split};
 
@@ -158,6 +162,20 @@ pub fn repin_with(
     files: &[PathBuf],
     by_part: &[PathBuf],
 ) -> Result<Lock> {
+    let lock = prepare(home, binary, hooks, files, by_part)?;
+    lock.save(&home.lock_path())?;
+    accepted::record(home, &lock);
+    Ok(lock)
+}
+
+/// Build the pins without publishing an intermediate lock.
+pub fn prepare(
+    home: &Home,
+    binary: &Path,
+    hooks: HookPins<'_>,
+    files: &[PathBuf],
+    by_part: &[PathBuf],
+) -> Result<Lock> {
     let mut paths = state_files(home);
     paths.extend_from_slice(files);
     let mut profiles = by_part.to_vec();
@@ -245,9 +263,6 @@ pub fn repin_with(
         let digest = crate::sandbox::install::part_digest(path)?;
         lock.codex_profiles.insert(key(path), digest);
     }
-    lock.save(&lock_path)?;
-    // What the next re-pin over a changed policy shows the change against.
-    accepted::record(home, &lock);
     Ok(lock)
 }
 
@@ -310,50 +325,6 @@ fn installed_hooks(home: &Home, binary: &Path) -> Result<Vec<HostConfig>> {
         }
     }
     Ok(installed)
-}
-
-/// How this shell's hook files differ from the ones the lock pins.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct HookPinGap {
-    /// Installed here but not pinned: changes to them go unseen until `moat init`.
-    pub unpinned: Vec<PathBuf>,
-    /// Pinned but not this shell's: another environment's hook files, still verified.
-    pub elsewhere: Vec<PathBuf>,
-}
-
-impl HookPinGap {
-    pub fn new(lock: &Lock, home: &Home, installed: &[PathBuf]) -> Self {
-        // A sandbox settings file pinned whole here is pinned, but is no hook file.
-        let mut state = state_files(home);
-        state.extend(signing_files(home));
-        state.extend(crate::sandbox::install::whole_pinned_settings(home).unwrap_or_default());
-        let state: Vec<String> = state.iter().map(|p| key(p)).collect();
-        let here: Vec<String> = installed.iter().map(|p| key(p)).collect();
-        Self {
-            unpinned: installed
-                .iter()
-                .filter(|p| !lock.pins(p))
-                .cloned()
-                .collect(),
-            elsewhere: lock
-                .entries
-                .keys()
-                .filter(|k| !state.contains(k) && !here.contains(k))
-                .map(PathBuf::from)
-                .collect(),
-        }
-    }
-
-    /// Why a pinned hook file may not be this shell's: one of the variables
-    /// that move a host's directory differs. Every host's is named.
-    pub fn moved_by() -> String {
-        let names: Vec<&str> = openmoat_hosts::Host::ALL
-            .iter()
-            .filter_map(|host| host.spec().install.as_ref())
-            .map(|install| install.dir_variable)
-            .collect();
-        format!("one of {} differs", names.join(", "))
-    }
 }
 
 /// `Some(deny)` when the pinned policy or hook files changed since `moat init`.
@@ -565,6 +536,10 @@ impl Lock {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
+        write_private(path, self.text()?.as_bytes())
+    }
+
+    pub fn text(&self) -> Result<String> {
         debug_assert!(
             self.pinned_twice().is_none(),
             "{:?} is pinned whole and by the part of it OpenMoat owns",
@@ -576,8 +551,7 @@ impl Lock {
         if let Some(pins) = lock.mcp_servers.as_mut() {
             crate::mcp::pins::scrub(pins);
         }
-        let text = serde_json::to_string_pretty(&lock)? + "\n";
-        write_private(path, text.as_bytes())
+        Ok(serde_json::to_string_pretty(&lock)? + "\n")
     }
 
     /// Compare pinned digests with the files on disk. Empty means intact.

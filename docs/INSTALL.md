@@ -231,7 +231,7 @@ agent's protection, the steps left to you (only the ones this run needs) and how
 undo:
 
 ```
-OpenMoat 0.32.0-dc1 · protecting the agents on this machine
+OpenMoat 0.32.0-dc2 · protecting the agents on this machine
 
   Each file is backed up first · d shows the full diff · openmoat uninstall undoes it
 
@@ -655,6 +655,13 @@ publication before enabling a host cohort, then deploy again and verify that not
 changes. The
 [13 December rollout decision](https://github.com/datacosmos-br/ai-hub/blob/dev/docs/adr/0030-install-worktree-deploy-published-release.md#amendment-2026-12-13-openmoat-returns-for-opencode-only-permissive-first)
 limits initial activation to OpenCode with a permissive policy; other hosts stay off.
+
+### From 0.32.0-dc1 to 0.32.0-dc2
+
+The anchored installer can publish OpenCode settings and their lock together.
+If interrupted, the installer must recover the pending publication before retrying.
+This fork ships Linux x64 GNU only. Linux arm64, macOS x64 and arm64, and
+Windows x64 are pending native validation and packaging.
 
 ### From 0.32.0 to 0.32.0-dc1
 

@@ -15,7 +15,7 @@ New here? Read the [README](../README.md), then [INSTALL.md](INSTALL.md), then t
 | Document | What it covers |
 |---|---|
 | [README](../README.md) | What OpenMoat does, the one-line install, the first two minutes, every feature group with its command, supported agents and the main limits |
-| [INSTALL.md](INSTALL.md) | Install on macOS, Linux and Windows (the install scripts and what they ask, Homebrew, crates.io, from source), `openmoat init` and its questions, [upgrading](INSTALL.md#upgrading) and [what 0.32.0-dc1 changes](INSTALL.md#from-0320-to-0320-dc1), `openmoat uninstall`, what each agent's hook covers, the proxy as a user service, managed settings for teams, other config directories |
+| [INSTALL.md](INSTALL.md) | Install on macOS, Linux and Windows (the install scripts and what they ask, Homebrew, crates.io, from source), `openmoat init` and its questions, [upgrading](INSTALL.md#upgrading) and [what 0.32.0-dc2 changes](INSTALL.md#from-0320-dc1-to-0320-dc2), `openmoat uninstall`, what each agent's hook covers, the proxy as a user service, managed settings for teams, other config directories |
 | [FEATURES.md](FEATURES.md) | Every feature, which agents and operating systems it works with, how to turn it on and its page; per agent: own sandbox, `openmoat run`, reviews, MCP servers, managed hooks, plugin packages, what happens when the hook fails (agent tables generated) |
 | [IDE.md](IDE.md) | Claude Code in VS Code and JetBrains, and Cursor's editor and Tab: what the hook covers there, the setup and checks, what is not covered |
 | [DEMO.md](DEMO.md) | The demo video, run in a throwaway home |

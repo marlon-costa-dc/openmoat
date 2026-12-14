@@ -60,7 +60,7 @@ fn placed(stored: &Path, host: Host) -> bool {
 
 impl Lock {
     /// [`Self::owners_with`] with no hook file installed here.
-    pub(super) fn owners(&self) -> Vec<(PathBuf, Host)> {
+    pub(crate) fn owners(&self) -> Vec<(PathBuf, Host)> {
         self.owners_with(&[])
     }
 

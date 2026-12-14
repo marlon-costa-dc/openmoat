@@ -8,6 +8,11 @@ view at the end of the file.
 
 ## [Unreleased]
 
+## [0.32.0-dc2] - 2026-12-13
+
+- Publish OpenCode settings and their pins together with interrupted deployment recovery.
+- Check the installed lock before previewing or publishing a declared policy through the anchored installer.
+
 ## [0.32.0-dc1] - 2026-12-13
 
 Fork release on top of upstream v0.32.0.
@@ -1681,7 +1686,8 @@ First beta and first release that is not a GitHub pre-release.
 - Windows: canonical slash-separated paths keep `C:/` and UNC roots.
 - Documentation restructured for the decide-only alpha (#94). New `docs/ROADMAP.md`, `docs/ARCHITECTURE.md`, `docs/THREAT_MODEL.md` and an ADR index (`docs/adr/README.md`). `docs/OVERVIEW.md`, `DESIGN.md`, `STRENGTH.md`, `PROGRESS.md`, `TECH_STACK.md` and `REPO_STRUCTURE.md` are retired; what was still true moved into the new documents. README: `git clone` install step, `CLAUDE_CONFIG_DIR`, examples checked against the default policy. SECURITY.md: supported versions (latest alpha only). `moat --help` says what the operating system does and does not enforce.
 
-[Unreleased]: https://github.com/marlon-costa-dc/openmoat/compare/v0.32.0-dc1...HEAD
+[Unreleased]: https://github.com/marlon-costa-dc/openmoat/compare/v0.32.0-dc2...HEAD
+[0.32.0-dc2]: https://github.com/marlon-costa-dc/openmoat/compare/v0.32.0-dc1...v0.32.0-dc2
 [0.32.0-dc1]: https://github.com/marlon-costa-dc/openmoat/compare/670585b129ac7471b2f18bcc48e38583e759a21a...v0.32.0-dc1
 [0.32.0]: https://github.com/crocodile-labs/openmoat/compare/v0.31.0...v0.32.0
 [0.31.0]: https://github.com/crocodile-labs/openmoat/compare/v0.30.0...v0.31.0

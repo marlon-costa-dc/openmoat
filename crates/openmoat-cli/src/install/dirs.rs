@@ -93,9 +93,12 @@ impl Recorded {
     }
 
     pub fn save(&mut self, home: &Home) -> Result<()> {
+        write_private(&home.hosts_path(), self.text()?.as_bytes())
+    }
+
+    pub fn text(&mut self) -> Result<String> {
         self.version = VERSION;
-        let text = serde_json::to_string_pretty(self)? + "\n";
-        write_private(&home.hosts_path(), text.as_bytes())
+        Ok(serde_json::to_string_pretty(self)? + "\n")
     }
 
     /// Whether OpenMoat created the backup at `path`.

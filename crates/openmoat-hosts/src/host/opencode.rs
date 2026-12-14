@@ -463,3 +463,8 @@ pub(crate) fn render(decision: &Decision) -> String {
 
 #[cfg(test)]
 mod tests;
+
+impl crate::Host {
+    /// The sole host whose settings and plugin the anchored installer publishes together.
+    pub const PUBLICATION_HOST: Self = Self::OpenCode;
+}
