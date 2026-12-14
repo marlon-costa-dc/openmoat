@@ -3401,3 +3401,11 @@ update` refuses a bundle whose `serial` is not above the installed one, and wait
 your answer when the new bundle widens your policy (§8.3). Team deny rules reach the
 host sandboxes at the next `openmoat sandbox sync`, as a pack's do; review rules are
 hook only.
+
+### Hook audit mode
+
+In the user policy, `hooks.audit_only: [opencode]` records ordinary policy
+denials and reviews as allowed, keeping the rule and original outcome in the
+audit reasons. Adding a host widens policy and requires acceptance. The default
+list is empty. This does not change sandboxed runs, integrity failures, kernel
+self-protection, foreign-hook checks, MCP pins or decoy checks.
