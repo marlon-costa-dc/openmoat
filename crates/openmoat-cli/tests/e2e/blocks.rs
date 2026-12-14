@@ -53,7 +53,8 @@ fn a_deny_reaches_claude_code_as_the_block_message() {
     );
     assert_eq!(
         lines[4],
-        "  next   if you need this, do it yourself in your own terminal"
+        "  next   one part of this compound call triggered the rule above; if you need that part, \
+         do it yourself in your own terminal"
     );
     assert!(
         lines[5].starts_with("  more   openmoat why --last · https://openmoat.dev/r/"),
