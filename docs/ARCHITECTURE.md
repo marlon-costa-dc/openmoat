@@ -1313,6 +1313,9 @@ a digest. The digest binds the current installation, executable, search path,
 rendered files and MCP changes. Only the anchored installer can apply that
 digest with the same input. The existing policy review still checks widening.
 An enrolled authenticator requires the interactive workflow.
+The lock pins the whole opencode.json file. Existing settings must have mode
+0600. The plan binds their inode and parent and refuses other hook owners,
+including hooks left behind by a previous engine version.
 
 `integrity/publication.rs` locks the state directory on Linux and stores prior
 bytes in an owner-only undo log before each replacement. Guard, status and

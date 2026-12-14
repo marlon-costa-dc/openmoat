@@ -358,3 +358,50 @@ fn publication_binds_settings_without_printing_them_or_authorizing_its_caller() 
     assert!(!hook_file(&sb, host).exists());
     assert!(!Path::new(plan["target"].as_str().unwrap()).exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn publication_refuses_exposed_settings_and_a_hook_for_an_older_binary() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let host = Host::OpenCode;
+    let sb = Sandbox::bare(&[&dir_of(host), &dir_of(OTHER)]);
+    let policy = sb.home.join("candidate.yaml");
+    std::fs::write(&policy, "version: 1\ndefaults: allow\n").unwrap();
+    let preview = || {
+        sb.moat_stdin(
+            &[
+                "init",
+                "--hosts",
+                host.id(),
+                "--no-mcp-proxy",
+                "--format",
+                "json",
+                "--policy",
+                policy.to_str().unwrap(),
+                "--publication",
+                "plan",
+                "--dry-run",
+            ],
+            "{}",
+        )
+    };
+    let target = sb.home.join(dir_of(host)).join("opencode.json");
+    std::fs::write(&target, "{}").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let exposed = preview();
+    assert!(!exposed.status.success(), "{}", text(&exposed));
+    assert!(text(&exposed).contains("0600"), "{}", text(&exposed));
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(preview().status.success());
+    let prior = sandbox();
+    let init = prior.moat_as_person(&["init", "--hosts", OTHER.id(), "--yes", "--hooks-only"]);
+    assert_eq!(init.status.code(), Some(OK), "{}", text(&init));
+    let hook = std::fs::read_to_string(hook_file(&prior, OTHER)).unwrap();
+    let stale = hook.replace(lock(&prior)["binary"].as_str().unwrap(), "/old/openmoat");
+    assert_ne!(hook, stale);
+    std::fs::write(hook_file(&sb, OTHER), stale).unwrap();
+    let blocked = preview();
+    assert!(!blocked.status.success(), "{}", text(&blocked));
+    assert!(text(&blocked).contains("claude-code"), "{}", text(&blocked));
+    assert!(!sb.home.join(".moat/policy.lock").exists());
+}

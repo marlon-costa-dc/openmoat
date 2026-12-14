@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::io::Read as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -13,7 +14,7 @@ use serde::Serialize;
 use crate::cli::{Format, InitArgs};
 use crate::exit::Code;
 use crate::home::{Home, create_private_dir};
-use crate::install::{HookLayout, HostConfig, Recorded, owned};
+use crate::install::{HookLayout, HookState, HostConfig, Recorded, owned};
 use crate::integrity::publication::{self, Publication, existing};
 use crate::integrity::{self, Checkpoint, HookPins, Lock, sha256_hex};
 use crate::mcp::{self, pins, provenance, servers};
@@ -60,6 +61,43 @@ fn destinations(home: &Home, config: &HostConfig) -> Result<Vec<PathBuf>> {
     ])
 }
 
+fn exclusive_host(home: &Home, binary: &Path, old: Option<&Lock>) -> Result<()> {
+    if let Some(lock) = old {
+        for (_, host) in lock.owners() {
+            ensure!(host == HOST, "another agent is pinned: {host}");
+        }
+    }
+    for host in Host::ALL {
+        if host != HOST {
+            let other = HostConfig::for_host(home, host)?;
+            ensure!(
+                other.state(binary) == HookState::Missing,
+                "cannot exclude an existing hook for {host}"
+            );
+        }
+    }
+    Ok(())
+}
+
+// Bind replacement of an existing parent or settings inode even if the
+// bytes stayed identical. A new configuration directory may be absent.
+fn settings_identity(path: &Path) -> Result<Vec<(u64, u64)>> {
+    let mut identity = Vec::new();
+    for entry in path.ancestors().take(2) {
+        if entry.try_exists()? {
+            let metadata = entry.symlink_metadata()?;
+            if entry == path {
+                ensure!(
+                    metadata.mode() & 0o7777 == 0o600,
+                    "OpenCode settings require mode 0600"
+                );
+            }
+            identity.push((metadata.dev(), metadata.ino()));
+        }
+    }
+    Ok(identity)
+}
+
 fn plan(
     home: &Home,
     config: &HostConfig,
@@ -99,10 +137,7 @@ fn plan(
         );
     }
     super::refuse_writable_binary(home, binary, Some(policy))?;
-    ensure!(
-        mcp::set_up_hosts(home, binary).iter().all(|h| *h == HOST),
-        "another agent is already protected"
-    );
+    exclusive_host(home, binary, old.as_ref())?;
     let HookLayout::Owned(file) = config.layout else {
         bail!("expected an owned hook")
     };
@@ -180,6 +215,7 @@ fn plan(
         .collect::<Vec<_>>();
     let digest = sha256_hex(&serde_json::to_vec(&(
         &paths,
+        settings_identity(&target)?,
         before,
         binary,
         &binary_digest,
@@ -206,6 +242,7 @@ fn plan(
         || old.as_ref().is_none_or(|l| {
             l.binary_sha256.as_ref() != Some(&binary_digest)
                 || !l.pins(&config.settings_path)
+                || !l.pins(&target)
                 || l.mcp_servers.is_none()
         })
     {
@@ -243,7 +280,17 @@ fn publish(
         .map(|(path, _)| path.clone())
         .collect::<Vec<_>>();
     candidate.checkpoint.verify(home, &written)?;
-    let mut lock = integrity::prepare(home, binary, HookPins::Selected(&[HOST]), &[], &[])?;
+    let target = &candidate.receipt.target;
+    settings_identity(target)?;
+    let mut lock = integrity::prepare(
+        home,
+        binary,
+        HookPins::Selected(&[HOST]),
+        std::slice::from_ref(target),
+        &[],
+    )?;
+    exclusive_host(home, binary, Some(&lock))?;
+    ensure!(lock.pins(target), "settings were not pinned");
     ensure!(
         lock.binary_sha256.as_ref() == Some(&candidate.binary_digest),
         "installer binary changed"
