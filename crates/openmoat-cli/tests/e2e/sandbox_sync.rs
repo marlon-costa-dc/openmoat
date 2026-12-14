@@ -10,17 +10,23 @@ use crate::common::{DENY, OK, Sandbox, USAGE, stdout, text};
 use crate::hosts::{dir_of, hook_file, mcp_user_file};
 use openmoat_hosts::Host;
 
-// The binary itself may live under .codex/worktrees. Only the sandbox
-// home's agent directories are relevant to these lock assertions.
+// A build under .codex/worktrees names the checkout in the binary
+// field. Check the pinned files and sandbox profiles by path component.
 fn assert_unpinned(sb: &Sandbox, hosts: &[Host]) {
-    let lock = fs::read_to_string(sb.home.join(".moat/policy.lock")).unwrap();
-    for host in hosts {
-        let dir = sb.home.join(dir_of(*host));
-        let quoted = serde_json::to_string(&dir).unwrap();
-        assert!(
-            !lock.contains(quoted.trim_end_matches('"')),
-            "{dir:?}: {lock}"
-        );
+    let lock: Value =
+        serde_json::from_slice(&fs::read(sb.home.join(".moat/policy.lock")).unwrap()).unwrap();
+    let entries = lock["entries"].as_object().unwrap();
+    let profiles = lock["codex_profiles"].as_object().into_iter().flatten();
+    let home = sb.home.canonicalize().unwrap();
+    for key in entries.keys().chain(profiles.map(|(key, _)| key)) {
+        let path = std::path::Path::new(key);
+        for host in hosts {
+            let dir = dir_of(*host);
+            assert!(
+                !path.starts_with(home.join(&dir)) && !path.starts_with(sb.home.join(&dir)),
+                "{key}: {lock}"
+            );
+        }
     }
 }
 
